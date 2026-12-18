@@ -1,0 +1,305 @@
+	  _       _     ____  _                                             _
+     | | ___ | |_  |  _ \| | __ _ _   _  __ _ _ __ ___  _   _ _ __   __| |
+  _  | |/ _ \| __| | |_) | |/ _` | | | |/ _` | '__/ _ \| | | | '_ \ / _` |
+ | |_| | (_) | |_  |  __/| | (_| | |_| | (_| | | | (_) | |_| | | | | (_| |
+  \___/ \___/ \__| |_|   |_|\__,_|\__, |\__, |_|  \___/ \__,_|_| |_|\__,_|
+                                  |___/ |___/
+
+
+Hello, welcome to Jot. This is a playground to try its commands, and a small manual you can come back to
+with :help (or :tutor) at any time. Try everything: this page cannot be saved, and :e puts it back as it was.
+
+Esc switches between editing and the command bar. A command starts with ":", a search with "/" or "?".
+To follow an entry of the index, press Esc and type the command next to it, for example :33
+
+Index
+	1. Jumping command (:36)
+	2. Find command (:48)
+	3. Indenting and de-indenting lines (:58)
+	4. Replace command (:68)
+	5. Color command (:80)
+	6. Syntax highlighting (:124)
+	7. Settings (:146)
+	8. Configuration files and :source (:171)
+	9. Files and buffers (:188)
+	10. Auto-pairs (:201)
+	11. Matching brackets (:213)
+	12. Multiple cursors (:219)
+	13. Autosave and swap files (:233)
+	14. Keyboard shortcuts (:243)
+	15. Command history (:256)
+	16. Large files (:260)
+	17. Running commands (:266)
+	18. Language servers (:275)
+	19. Quitting (:298)
+
+JUMPING COMMAND
+Jot can jump to a line by its number, which can be absolute or relative to where you are.
+	:42      go to line 42 (past the end goes to the last line)
+	:$       go to the last line
+	:+3      3 lines down from the cursor
+	:-3      3 lines up from the cursor
+	:match   jump to the bracket that matches the one at the cursor (section 11)
+Put the cursor on the next line and type :+2 to jump to the line marked below, then :-2 to come back.
+(start here)
+
+	<-- you should land here. Type :1 to go back to the top of this page.
+
+FIND COMMAND
+Like in most text editors Jot searches with regular expressions.
+	/word    search forward          ?word    search backward
+	F3       next match              Shift+F3 the other direction
+	:noh     hide the highlight until the next search
+	Esc      stops a search that is still running
+Try finding the word Index with /Index and then press F3 a few times.
+The options are :set ignorecase, :set smartcase (ignore case unless the pattern has a capital)
+and :set hlsearch. Each one has a "no" version: :set noignorecase.
+
+INDENTING AND DE-INDENTING LINES
+Select several of the lines below and press Tab to indent them all. Shift+Tab de-indents the selected
+lines, or the line the cursor is on when nothing is selected.
+the first line
+the second line
+the third line
+
+Tab with nothing selected (or inside one line) just types a tab. :set autoindent makes Enter copy the
+indentation of the line you were on.
+
+REPLACE COMMAND
+	:s/old/new/       replaces in the line the cursor is on
+	:%s/old/new/      replaces in the whole file
+Flags go at the end: g replaces every match in a line (not just the first), i ignores case.
+The replacement can use groups from the pattern: :s/(\w+) (\w+)/$2 $1/ swaps two words. Any character
+can replace the "/", so :s#/usr#/opt# works on paths. One Ctrl+Z undoes a whole replace.
+Replace the word "brown" with "orange" in the phrase below with the cursor on its line:
+
+	"The quick brown fox jumps over the lazy dog"
+
+Now try the flags: change every "a" into "A" in this line with :s/a/A/g
+
+COLOR COMMAND
+Jot allows you to customize several colors of its UI. The command has the following syntax:
+	:color <element> <hex-color>
+
+The allowed keywords for the element field are: 
+		- border
+		- background
+		- cborder
+		- cbackground
+		- sbackground
+		- sborder
+		- font
+		- caret
+		- selection
+		- search
+		- cursorline
+		- matchbracket
+		- tab
+		- tabselected
+		- modeedit
+		- modecommand
+		- modefont (the mode label in the status bar: its two backgrounds and its text)
+		- splash (the start screen's text)
+		- error, warning, info, hint (the line under a problem a language server found, section 18)
+		- popup, popupselected, popupfont (the completion list, section 18)
+
+It's also possible to customize colors for syntax highlighting (section 6), these are the keywords for that:
+		- keyword
+		- string
+		- comment
+		- function
+		- type
+		- number
+		- constant
+		- operator
+		- punctuation
+		- variable
+		- property
+
+Only fully opaque colors are allowed, written as six hex digits without a #, for example :color background 1e1e2e
+tab and tabselected also accept "default", which goes back to following the other colors.
+Try picking a color scheme that you enjoy and put the lines in colors.jot, so they are applied every
+time Jot starts (section 8).
+
+SYNTAX HIGHLIGHTING
+Jot colors code with language packs. Nothing is built in: without packs the text stays plain. A pack is a folder in
+the grammars folder of Jot's folder (section 8), one per language:
+	grammars/rust/manifest.jot     ext rs rsx    (the file extensions, or whole file names like Makefile)
+	grammars/rust/rust.dll         the compiled grammar (.so on Linux, .dylib on macOS, any name)
+	grammars/rust/highlights.scm   the highlight query, which says what is a keyword, a string...
+manifest.jot may also say: lib parser.dll and symbol tree_sitter_rust, when the file or the function has another name.
+
+Drop a folder in while Jot is running: it is found within a couple of seconds, and loaded only when you open a file
+that needs it. Take it away and it is not used any more.
+	:syntax                 list the packs and the one this file uses (a pack that failed to load says why)
+	:syntax reload          look at the folder at once
+	:set syntax             use every pack (the default)
+	:set syntax python rust use only these packs (the names of their folders)
+	:set nosyntax           turn it all off
+The colors are the eleven syntax names of section 5, for example :color keyword ff79c6. The defaults are Dracula-like.
+
+Parsing happens on another thread for texts over 64 KB, so typing never waits for it: a big file is plain for a moment
+when it opens, and the newest characters can be a little late. Texts over 16 MB, large files (section 16) and lines
+over 4000 bytes are not colored. A pack that does not load is reported once and the others keep working.
+A pack is a program that Jot runs, so only drop in packs from a source you trust.
+
+SETTINGS
+:set <name> turns something on, :set no<name> turns it off, :set <name>? tells you what it is now.
+	syntax            colors code with the language packs (section 6); :set syntax python rust uses only those
+	lsp               follow files with language servers (section 18); :set nolsp turns them off
+	number            line numbers
+	relativenumber    distances from the cursor line (short: rnu). :set rnu 5 only shows 5 lines each way
+	cursorline        highlight the cursor's line (short: cul), color: :color cursorline
+	wrap              break long lines into rows (not for large files)
+	autoindent        Enter keeps the indentation
+	caret block       or "line": the shape of the cursor
+	showtabs          a tab bar for the open buffers
+	splash            the start screen (on by default); its text is splash.txt in Jot's folder, 
+	                  every paragraph (up to a blank line) is centered,
+	                  color: :color splash
+					  there are a couple of keywords that can be used: {version}, {home}
+	font <file>       a font file from Jot's fonts folder (use a monospace font, see below); cfontsize / sfontsize set the bar sizes
+	number? wrap? rnu? syntax?             ask the state of an option
+
+About :set font: Jot places the caret, the selection, the columns, tabs, wrapping, the splash screen and the tab bar by
+counting characters of one fixed width. Choose a monospace font (a file in Jot's fonts folder). With a proportional
+font the caret and selections may drift from the text, tabs and ASCII art may misalign, and the splash screen may be off-center.
+
+Try :set number, then :set relativenumber and watch the numbers change as you move.
+Ctrl+Plus, Ctrl+Minus and Ctrl+0 (or Ctrl+scroll) change zoom level.
+
+CONFIGURATION FILES AND :SOURCE
+Everything after a ":" is a command, so a file of commands is a configuration. Jot runs settings.jot every time it starts. It is in Jot's folder, a folder called Jot next to the executable (the system's config folder if that one cannot be created). The first time, Jot creates these files there:
+
+	settings.jot      run at startup: it sources the next two, then sets the options you like
+	keybindings.jot   your :map lines (section 14)
+	colors.jot        your :color lines (section 5)
+	servers.jot       your language servers (section 18)
+	a fonts folder for :set font
+	and a grammars folder for the language packs (section 6), with a README.txt that explains them.
+
+Jot never overwrites them. What you set in the command bar lasts until you close Jot, put the line in one of these files to keep it.
+In a file write one command per line (the ":" is optional). A # starts a comment, which is why colors are written without it. The first error stops that file, and the status bar says the file and line.
+
+	:source file    run the commands in a file
+
+Open a configuration file with :e, edit it, and :source it to try the change without restarting. :source is also how to keep several themes: :source ~/themes/light.jot. Files can source files.
+
+FILES AND BUFFERS
+	:e file     open a file in a buffer of its own (or go to it if it is already open)
+	:e          reload the file from disk, :e! throws your changes away
+	:w          save, :w <name> saves under another name
+	:ls         list the buffers          :b 2 or :b name   go to one (Tab completes names)
+	:bn  :bp    next and previous buffer  (or Ctrl+Tab and Ctrl+Shift+Tab)
+	:bd         close the buffer (:bd! throws its changes away)
+	:cd folder  change the working folder, :pwd shows it
+	:source f   run the commands in a file
+	:set showtabs shows the open buffers as tabs at the top. :color tab and :color tabselected paint them.
+There is only one Jot window: a file opened from outside (Open with, a double click, or jot file.txt in a terminal)
+while Jot is running opens as a new buffer in that window, which also keeps the swap files from clashing.
+
+AUTO-PAIRS
+:set autopair types the closing ( [ { " ' or ` for you, steps over it when you type it yourself and
+removes both when you Backspace in an empty pair. Typing a bracket over a selection wraps the selection.
+
+	:set pairs ()[]{}""    replace the list (two characters per pair)
+	:set pairs+=<>          add a pair             :set pairs-=<>   remove it
+	:set pairs&             back to the default list    :set pairs?   show the list
+
+Try it in the line below after :set autopair and :set pairs+=<>
+
+	
+
+MATCHING BRACKETS
+:set matchbracket highlights the bracket at the cursor and its partner (color: :color matchbracket).
+:match or Ctrl+M jumps to the partner. Put the cursor on a bracket here and try both:
+
+	if (a[1] == {b: (2 + 3)}) { return <ok>; }
+
+MULTIPLE CURSORS
+	Ctrl+D            select the word under the cursor, press again to add the next occurrence
+	Ctrl+Alt+Up/Down  add a cursor on the line above / below
+	Alt+click         add a cursor, Alt+click on a cursor removes it
+	Esc               back to one cursor (Ctrl+Z does too)
+
+Everything you type, delete or paste goes to every cursor and Ctrl+Z undoes it in one step. Copying
+with several selections puts one per line, and pasting as many lines as there are cursors gives
+one line to each. Try it: press Ctrl+D on "cat" three times and type "dog".
+
+	the cat sat. a cat ran. one more cat.
+
+This feature is not available on large files (section 16).
+
+AUTOSAVE AND SWAP FILES
+
+	:set swap        keeps a copy of your unsaved text so a crash does not lose it (off by default, put
+	                 the line in settings.jot; every 10 seconds, :set swap 5 changes it, :set noswap turns it off)
+	:set autosave    saves the file itself every 30 seconds while it has changes (off by default)
+	                 :set autosave 60 sets the seconds (5 to 3600), :set noautosave turns it off
+	:recover         after a crash opens what was left over as unsaved buffers, :recover! throws it away
+
+Neither works on large files, and autosave only saves a file that is already on disk (use :w <name> first).
+
+KEYBOARD SHORTCUTS
+
+	:map                  list the shortcuts          :map ctrl+s    show one
+	:map ctrl+s :w<CR>    set one (<CR> at the end runs the command, without it the text waits in the bar)
+	:unmap ctrl+s         remove one                  :mapclear      remove all
+
+Keys are written like ctrl+s, alt+shift+f, f5 or ctrl+pagedown, and need ctrl or alt unless they are an F key. Your shortcuts win over the built-in ones. These are the defaults, the shortcuts Jot starts with (the other keys of this page, like Ctrl+D or Ctrl+Tab, are built in and not in this list):
+
+	ctrl+s :w     ctrl+w :q      ctrl+f /      ctrl+g :       ctrl+h :%s/
+	ctrl+o :e     ctrl+pageup :bp    ctrl+pagedown :bn
+
+The defaults are all changeable: :unmap one, or :map the same keys again. Put your :map and :unmap lines in keybindings.jot and they are applied after the defaults every time Jot starts (section 8).
+
+COMMAND HISTORY
+In the command bar the Up and Down arrows walk through the commands you ran before. Down past the
+newest brings back what you had typed. The history lasts until you close Jot.
+
+LARGE FILES
+Files of 64 MiB or more are not loaded: Jot maps them and reads what is on screen, so they open
+at once. They can be edited and saved, but they never wrap, have one cursor, refuse :%s and have no
+autosave or swap file. The line count appears when the background scan finishes. Files that are not
+valid UTF-8 are refused.
+
+RUNNING COMMANDS
+Jot can run a program of your system, like Vim does. The output comes back in a buffer.
+	:!ls          run it; the output opens in the [Output] buffer (the first line shows the command)
+	:!!           run the last command again (so does :e inside the [Output] buffer)
+	:r !date      run it and insert the output under the cursor's line
+Esc stops a command that is still running. The output appears as it is produced (with :r ! it is inserted
+when the command ends), it is cut at 10 MB, and the command cannot read from the keyboard. :w name saves the [Output] buffer as a file.
+Settings files cannot run commands (section 8); :map a key to one if you want it at hand.
+
+LANGUAGE SERVERS
+A language server is a program (rust-analyzer, clangd, pyright...) that understands a language. Jot talks to it in the
+background, so typing never waits. Name your servers in servers.jot, one line each: the extensions, then the command.
+	lsp rs rust-analyzer
+	lsp py,pyi pyright-langserver --stdio
+	lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio      (ext:languageId when the id is unusual)
+A server starts when the first file it handles is opened, with the nearest folder above that file holding .git, Cargo.toml,
+package.json... as its root. :lsp reload reads servers.jot again. Problems are underlined (colors: section 5).
+The program itself is found by its name in the lsp folder next to servers.jot (or a folder inside it, one per server) before the system's PATH.
+	:def  (:gd)    go to the definition of the word at the cursor, in this file or another
+	:hover         what the server knows about it, in the command bar      :hover!   the whole text, in the [Output] buffer
+	:fmt           format the file (one Ctrl+Z undoes it)
+	:diag          list the problems of this file in the [Output] buffer   :dn  :dp   jump to the next / previous one
+	:lsp           say what the server of this file is doing               :lsp restart   stop them, they start again when needed
+	Ctrl+Space     the completion list for the word at the cursor (it also opens by itself after two letters of a word, a "." or "::")
+	               Up and Down choose, Enter or Tab insert, Esc closes it; typing narrows it, any other character closes it
+	               A function is inserted with its parameters, the first one selected: type its value, Tab selects the next one, Shift+Tab the
+	               previous one, Esc or any move away stops (Tab after the last one leaves the cursor in its place; Ctrl+Z ends it as well)
+The status bar shows how many errors (E) and warnings (W) the file has.
+When the cursor, or the mouse, rests half a second on a problem, a box with the whole message opens under the line; moving or typing closes it.
+Large files (section 16) are never followed. :set nolsp turns it all off. A language server is a program that Jot runs,
+so only name ones you trust. Not there yet: rename and code actions, and the list has no imports or documentation.
+
+QUITTING
+
+	:w        save           :q        close the buffer (and quit on the last one)
+	:q!       close and throw the changes away       :wq   save and close
+	:wa       save every buffer     :qa   quit when nothing is unsaved      :qa!   quit anyway
+	:wqa      save everything and quit
+
+Jot refuses to throw away work: the status bar shows [+] on a buffer with changes.
