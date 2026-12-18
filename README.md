@@ -12,31 +12,41 @@
 
 ## Features
 
-Way too many... This was meant to be a small **2 day** project
+Way too many... This was meant to be a small **2 day** project.
 
-## Install from Source
+Highlights: Something, something Vim-like something...
+
+## Install
+
+### From source
 
 Requires [Rust](https://rustup.rs).
 
 ```bash
 git clone https://github.com/Euq1rneh/Jot.git
 cd Jot
-cargo build --release        # optimized build, in target/release
+cargo build --release
 ```
+
+The executable ends up in `target/release/`.
+
+### From Releases
 
 If you're lazy and don't care about Windows warnings, grab the latest `.exe` from the [Releases](https://github.com/Euq1rneh/Jot/releases) page.
 
 ## Usage
-In command mode 
 
-```bash
+Press `Esc` to switch to command mode, then type:
+
+```
 :help
 ```
 
 ## Configuration
-AGAIN > In command mode 
 
-```bash
+Same trick: press `Esc` for command mode, then:
+
+```
 :help
 ```
 
