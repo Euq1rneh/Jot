@@ -55,7 +55,7 @@ Same trick: press `Esc` for command mode, then:
 - Language servers and shell commands run programs on your machine. Only use ones you trust.
 - Files sourced from `settings.jot` cannot run shell commands.
 
-<h2 align="center">A note on AI</h2>
+<h2 align="center">🤖 A note on AI 🤖</h2>
 
 <p align="center">
   <b>AI was used in the making of this editor.</b>
