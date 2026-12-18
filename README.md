@@ -45,6 +45,10 @@ AGAIN > In command mode
 - Language servers and shell commands run programs on your machine. Only use ones you trust.
 - Files sourced from `settings.jot` cannot run shell commands.
 
-## A note on AI
+<h2 align="center">A note on AI</h2>
 
-AI was used in the making of this editor. It wrote the code. I wrote the bugs.
+<p align="center">
+  <b>AI was used in the making of this editor.</b>
+  <br>
+  It wrote the code. I wrote the bugs.
+</p>
