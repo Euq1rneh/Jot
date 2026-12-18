@@ -3,6 +3,9 @@
 //
 //   <config>/servers.jot     lsp rs rust-analyzer                    one line per server: extensions, then the command
 //                            lsp py,pyi pyright-langserver --stdio   (`ext:languageId` when the id is not the usual one)
+//                            lsp lua lua-language-server --socket={port}   a `{port}` in the command: the server listens on a socket;
+//                                                                    Jot picks a free port, starts it and connects
+//                            lsp gd tcp://127.0.0.1:6005             connects to a server that is already running
 //
 // A server starts when the first file it handles is shown, with the nearest folder above that file that has a
 // .git, Cargo.toml, ... as its root. Only text held in a rope is followed: a memory-mapped large file never is.
@@ -13,12 +16,13 @@
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-//  one server per line of servers.jot with one root (the first file's); a server that died stays dead
+// one server per line of servers.jot with one root (the first file's); a server that died stays dead
 // until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +37,7 @@ use crate::buffer::{Buffer, Change};
 
 pub const SERVERS_FILE: &str = "servers.jot";
 pub const LSP_DIR: &str = "lsp";       // in Jot's folder: the servers can live here (see path_dirs)
+const LISTEN_WAIT: Duration = Duration::from_secs(15);   // how long a server that listens on a socket gets to start listening
 const STOP_WAIT: Duration = Duration::from_millis(400);   // how long a server gets to exit by itself before it is killed
 const MAX_ITEMS: usize = 500;                            // of one completion answer
 const MAX_FRAME: usize = 256 << 20;                       // a message bigger than this is not a server
@@ -170,6 +175,43 @@ struct Tail {
 	done: AtomicBool,        // stderr ended
 }
 
+impl Tail {
+	// the last thing it said (it gets a moment to finish saying it)
+	fn last_words(&self) -> String {
+		let t = Instant::now();
+		while !self.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_millis(150) {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+		lines.last().map(|l| format!(": {l}")).unwrap_or_default()
+	}
+}
+
+fn free_port() -> io::Result<u16> {
+	// the port is free when asked for, and could be taken before the server binds it; Jot then reports it
+	Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+}
+
+// connects, trying again while the server (`child`, when Jot started it) is still starting up
+fn connect(addr: impl ToSocketAddrs, mut child: Option<&mut Child>, tail: &Tail, wait: Duration) -> io::Result<TcpStream> {
+	let addrs: Vec<_> = addr.to_socket_addrs()?.collect();
+	let t = Instant::now();
+	loop {
+		for a in &addrs {
+			if let Ok(s) = TcpStream::connect_timeout(a, Duration::from_millis(500)) {
+				let _ = s.set_nodelay(true);
+				return Ok(s);
+			}
+		}
+		let gone = child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+		if gone.is_some() || t.elapsed() >= wait {
+			let why = gone.map_or_else(|| "nothing is listening there".to_owned(), |st| format!("stopped ({st}) before it listened"));
+			return Err(io::Error::other(format!("{why}{}", tail.last_words())));
+		}
+		std::thread::sleep(Duration::from_millis(50));
+	}
+}
+
 // cmd.exe reads "/" as the start of a switch, so the program's own path needs backslashes; and with /S it strips
 // exactly the outer pair of quotes, so a command that holds quotes of its own (a path with blanks) survives
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -199,7 +241,17 @@ struct Server {
 
 impl Server {
 	// `extra`: folders searched for the command before the system's PATH
+	// Three ways to reach a server: its stdin and stdout (the usual one); a socket it listens on, when the command has a
+	// `{port}` in it (Jot starts it, then connects); `tcp://host:port` as the command (Jot only connects).
 	fn spawn(cmd: &str, root: &Path, extra: &[PathBuf], ctx: Option<egui::Context>) -> io::Result<Self> {
+		let cmd = cmd.trim();
+		let tail = Arc::new(Tail::default());
+		if let Some(addr) = cmd.strip_prefix("tcp://") {
+			let sock = connect(addr, None, &tail, Duration::from_secs(2))?;
+			return Self::wire(None, tail, sock, ctx, cmd.to_owned());
+		}
+		let port = if cmd.contains("{port}") { Some(free_port()?) } else { None };
+		let cmd = &port.map_or_else(|| cmd.to_owned(), |p| cmd.replace("{port}", &p.to_string()));
 		let mut c = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
 		if !extra.is_empty() {
 			let old = std::env::var_os("PATH").unwrap_or_default();
@@ -214,10 +266,9 @@ impl Server {
 		}
 		#[cfg(not(windows))]
 		c.arg("-c").arg(format!("exec {cmd}"));                        // exec: killing it kills the server, not just a shell
-		c.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+		let pipe = if port.is_some() { Stdio::null } else { Stdio::piped };      // a socket server has no use for them
+		c.current_dir(root).stdin(pipe()).stdout(pipe()).stderr(Stdio::piped());
 		let mut child = c.spawn()?;
-		let (mut stdin, stdout) = (child.stdin.take().expect("stdin was piped"), child.stdout.take().expect("stdout was piped"));
-		let tail = Arc::new(Tail::default());
 		if let Some(err) = child.stderr.take() {            // always read: a full pipe would stop the server
 			let tail = tail.clone();
 			std::thread::spawn(move || {
@@ -233,12 +284,38 @@ impl Server {
 				tail.done.store(true, Ordering::Release);
 			});
 		}
+		let name = program_name(cmd);
+		if let Some(p) = port {
+			return match connect(("127.0.0.1", p), Some(&mut child), &tail, LISTEN_WAIT) {
+				Ok(sock) => Self::wire(Some(child), tail, sock, ctx, name),
+				Err(e) => {
+					let _ = child.kill();
+					let _ = child.wait();
+					Err(e)
+				}
+			};
+		}
+		let (stdin, stdout) = (child.stdin.take().expect("stdin was piped"), child.stdout.take().expect("stdout was piped"));
+		Self::start_threads(Some(child), tail, stdout, stdin, None, ctx, name)
+	}
+
+	fn wire(child: Option<Child>, tail: Arc<Tail>, sock: TcpStream, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+		let (r, end) = (sock.try_clone()?, sock.try_clone()?);
+		Self::start_threads(child, tail, r, sock, Some(end), ctx, name)
+	}
+
+	// `end`: a socket is closed when the writer is done, so the reader (and the server) see the end of it
+	fn start_threads(child: Option<Child>, tail: Arc<Tail>, r: impl Read + Send + 'static, mut w: impl Write + Send + 'static,
+		end: Option<TcpStream>, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
 		let (tx, wrx) = mpsc::channel::<Out>();
 		std::thread::spawn(move || {
 			for out in wrx {
-				if stdin.write_all(frame(&out.body()).as_bytes()).and_then(|_| stdin.flush()).is_err() {
+				if w.write_all(frame(&out.body()).as_bytes()).and_then(|_| w.flush()).is_err() {
 					break;
 				}
+			}
+			if let Some(s) = end {
+				let _ = s.shutdown(Shutdown::Both);
 			}
 		});
 		let (rtx, rx) = mpsc::channel();
@@ -248,7 +325,7 @@ impl Server {
 					c.request_repaint();
 				}
 			};
-			read_frames(BufReader::new(stdout), |v| {
+			read_frames(BufReader::new(r), |v| {
 				let ok = rtx.send(v).is_ok();
 				wake();
 				ok
@@ -256,8 +333,7 @@ impl Server {
 			drop(rtx);
 			wake();                      // so the UI notices that the server is gone
 		});
-		let name = program_name(cmd);
-		let mut s = Self::new(Some(child), tx, rx, name);
+		let mut s = Self::new(child, tx, rx, name);
 		s.tail = tail;
 		Ok(s)
 	}
@@ -321,15 +397,9 @@ impl Server {
 		self.request("initialize", params, Pending::Init);
 	}
 
-	// how a dead server ended, for the message
-	// the last thing it said on stderr (it gets a moment to finish saying it)
+	// the last thing it said on stderr, for the message
 	fn last_words(&self) -> String {
-		let t = Instant::now();
-		while !self.tail.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_millis(150) {
-			std::thread::sleep(Duration::from_millis(10));
-		}
-		let lines = self.tail.lines.lock().unwrap_or_else(|e| e.into_inner());
-		lines.last().map(|l| format!(": {l}")).unwrap_or_default()
+		self.tail.last_words()
 	}
 
 	fn exit_note(&mut self) -> String {
