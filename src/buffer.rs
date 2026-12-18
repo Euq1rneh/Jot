@@ -545,7 +545,7 @@ impl Buffer {
 	}
 
 	// Every edit between begin_step and end_step is one undo step (the cursors of a multi-cursor edit).
-	// ponytail: such edits never merge with typing, so each multi-cursor keystroke is its own undo step.
+	//  such edits never merge with typing, so each multi-cursor keystroke is its own undo step.
 	pub fn begin_step(&mut self) {
 		self.step = 1;
 		self.group_open = false;
@@ -653,14 +653,14 @@ impl Buffer {
 	}
 
 	// the position of a byte offset in a line's text
-	// ponytail: in a large file with invalid UTF-8 this is off after the first bad byte; normalize hides it
+	//  in a large file with invalid UTF-8 this is off after the first bad byte; normalize hides it
 	fn to_idx(&self, base: usize, text: &str, byte: usize) -> usize {
 		if self.mapped.is_some() { base + byte } else { base + text[..byte].chars().count() }
 	}
 
 	// Next match after (or before) the caret as (start, end, wrapped).
 	// Searched one line at a time (without the line ending): no match spans lines, ^ and $ are line ends.
-	// ponytail: on a large file this runs on the UI thread and blocks until it finds something;
+	//  on a large file this runs on the UI thread and blocks until it finds something;
 	// move it to a background thread if searching a rare pattern in gigabytes needs to stay responsive.
 	pub fn find(&self, re: &Regex, caret: usize, forward: bool) -> Option<(usize, usize, bool)> {
 		self.find_until(re, caret, forward, &AtomicBool::new(false))

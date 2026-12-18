@@ -260,7 +260,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 impl Mapped {
 	pub fn open(path: &Path) -> io::Result<Self> {
 		let file = File::open(path)?;
-		// ponytail: if another program truncates the file while it is mapped, reading it can crash
+		//  if another program truncates the file while it is mapped, reading it can crash
 		// (SIGBUS). An editor of huge files accepts that; lock the file or copy it if it ever matters.
 		let map = Arc::new(unsafe { Mmap::map(&file)? });
 		let index = Arc::new(Mutex::new(IndexState { checkpoints: vec![0], newlines: 0, done: false }));

@@ -83,7 +83,7 @@ pub fn claim(config: &Path, files: &[PathBuf]) -> Claim {
 	Claim::Alone
 }
 
-// 128 random bits. ponytail: RandomState is seeded from the OS, so no rand crate for this.
+// 128 random bits.  RandomState is seeded from the OS, so no rand crate for this.
 fn new_token() -> String {
 	use std::hash::{BuildHasher, Hasher};
 	(0..2).map(|_| format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())).collect()
@@ -116,7 +116,7 @@ fn send(port: u16, token: &str, files: &[PathBuf]) -> bool {
 	let mut msg = format!("{token}\n");
 	for f in files {
 		let f = f.to_string_lossy();
-		if !f.contains('\n') {      // ponytail: a file name with a line break in it is not sent
+		if !f.contains('\n') {      //  a file name with a line break in it is not sent
 			msg += &f;
 			msg.push('\n');
 		}

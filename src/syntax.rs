@@ -13,7 +13,7 @@
 // on a worker thread that also colors a window of bytes around the screen. Edits that come in meanwhile are applied
 // to the colors and the tree as they are made, and replayed onto the worker's result, so what is on screen stays
 // aligned with the text and only the newest bytes may be a moment late.
-// ponytail: undo / redo / reload parse again from scratch (typing is incremental); on Windows a loaded grammar's
+//  undo / redo / reload parse again from scratch (typing is incremental); on Windows a loaded grammar's
 // dll is locked until Jot exits; no injections (a language inside another).
 
 use std::collections::HashMap;

@@ -13,7 +13,7 @@
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-// ponytail: one server per line of servers.jot with one root (the first file's); a server that died stays dead
+//  one server per line of servers.jot with one root (the first file's); a server that died stays dead
 // until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
