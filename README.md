@@ -3,7 +3,12 @@
   <br>
   Jot
 </h1>
-A text editor heavily inspired by Vim and Neovim, for anyone who's dumb enough to try it.
+
+<p align="center">
+  Originally built in Godot, now rewritten in Rust. A Vim and Neovim-inspired text editor for anyone dumb enough to try it.
+  <br>
+  <sub>🦀 Yes, it's written in Rust. Yes, it's a rewrite. No, I couldn't help myself.</sub>
+</p>
 
 ## Features
 
