@@ -194,6 +194,7 @@ struct Server {
 	name: String,                      // first word of the command, for messages
 	stopped: bool,
 	tail: Arc<Tail>,
+	detached: Vec<String>,             // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
 }
 
 impl Server {
@@ -264,7 +265,7 @@ impl Server {
 	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Value>, name: String) -> Self {
 		Self {
 			child, tx: Some(tx), rx, next_id: 1, ready: false, sync: 2, save: false, save_text: false,
-			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(),
+			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(), detached: Vec::new(),
 		}
 	}
 
@@ -518,6 +519,12 @@ fn root_of(path: &str) -> PathBuf {
 	dir.to_path_buf()
 }
 
+// a rust file with no Cargo.toml (or rust-project.json) in its folder or above it
+fn rust_alone(path: &str) -> bool {
+	let dir = Path::new(path).parent().unwrap_or(Path::new("."));
+	!dir.ancestors().any(|d| d.join("Cargo.toml").exists() || d.join("rust-project.json").exists())
+}
+
 fn change_json(c: &Change) -> Value {
 	json!({
 		"range": {"start": {"line": c.start.0, "character": c.start.1}, "end": {"line": c.end.0, "character": c.end.1}},
@@ -630,6 +637,11 @@ impl Lsp {
 			if d.open && !buf.tracking() {     // the buffer was replaced under this name (:e)
 				s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
 				d.open = false;
+			}
+			if !d.open && lang == "rust" && rust_alone(path) && !s.detached.contains(path) {
+				// rust-analyzer only analyses such a file when it is named in its detachedFiles setting
+				s.detached.push(path.clone());
+				s.notify("workspace/didChangeConfiguration", json!({"settings": {"rust-analyzer": {"detachedFiles": s.detached}}}));
 			}
 			if !d.open {
 				d.version += 1;
@@ -828,7 +840,9 @@ fn handle(s: &mut Server, docs: &HashMap<String, Doc>, msg: Value, out: &mut Vec
 		// the server asks Jot something: it must be answered, or it waits for ever
 		(Some(m), Some(id)) => {
 			let result = match m {
-				"workspace/configuration" => Value::Array(vec![Value::Null; msg["params"]["items"].as_array().map_or(0, Vec::len)]),
+				"workspace/configuration" => Value::Array(msg["params"]["items"].as_array().map_or(vec![], |items| items.iter().map(|i| {
+					if i["section"] == "rust-analyzer" && !s.detached.is_empty() { json!({"detachedFiles": s.detached}) } else { Value::Null }
+				}).collect())),
 				"workspace/workspaceFolders" => json!([{"uri": s.root, "name": "root"}]),
 				"workspace/applyEdit" => json!({"applied": false, "failureReason": "Jot does not apply edits a server sends"}),
 				_ => Value::Null,      // client/registerCapability, window/workDoneProgress/create, ...
@@ -914,387 +928,4 @@ impl Lsp {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use std::io::Cursor;
-
-	// a server that is a pair of channels: what Jot sent comes out of the first, what it says goes into the second
-	fn fake(l: &mut Lsp, slot: usize) -> (Receiver<Out>, Sender<Value>) {
-		let (tx, wrx) = mpsc::channel();
-		let (rtx, rx) = mpsc::channel();
-		let mut s = Server::new(None, tx, rx, "fake".to_owned());
-		s.ready = true;
-		s.root = "file:///tmp".to_owned();
-		l.slots[slot] = Slot::Running(s);
-		(wrx, rtx)
-	}
-
-	fn sent(rx: &Receiver<Out>) -> Vec<Value> {
-		rx.try_iter().map(|o| serde_json::from_str(&o.body()).unwrap()).collect()
-	}
-
-	fn lsp(text: &str) -> Lsp {
-		let mut l = Lsp::default();
-		l.cfgs = parse_servers(text);
-		l.slots = l.cfgs.iter().map(|_| Slot::Off).collect();
-		l
-	}
-
-	#[cfg(not(windows))]
-	const P: &str = "/w/a.rs";
-	#[cfg(windows)]
-	const P: &str = "C:/w/a.rs";
-
-	#[test]
-	fn frames_are_read_whatever_comes_between_them() {
-		let a = r#"{"id":1,"x":"é日"}"#;
-		let b = r#"{"id":2}"#;
-		let wire = format!("banner\n\ncontent-length: {}\r\nContent-Type: x\r\n\r\n{a}{}{b}", a.len(), frame(b));
-		let mut got = Vec::new();
-		read_frames(Cursor::new(wire.into_bytes()), |v| { got.push(v); true });
-		assert_eq!(got.len(), 2);
-		assert_eq!(got[0]["x"], "é日");                 // the length counts bytes, not chars
-		assert_eq!(got[1]["id"], 2);
-		let mut n = 0;
-		read_frames(Cursor::new(format!("{}{}", frame(a), frame(b)).into_bytes()), |_| { n += 1; false });
-		assert_eq!(n, 1);                               // the callback ends the loop
-		read_frames(Cursor::new(b"Content-Length: 99\r\n\r\n{".to_vec()), |_| panic!("a cut message is not a message"));
-		assert_eq!(frame("é"), "Content-Length: 2\r\n\r\né");
-	}
-
-	#[test]
-	fn servers_json_is_parsed_and_matched_to_files() {
-		let l = lsp("# c\nlsp rs rust-analyzer\nlsp .ts:typescript,TSX typescript-language-server --stdio  # x\nlsp bad\nnolsp rs x\nlsp Makefile make-ls\n");
-		assert_eq!(l.cfgs.len(), 3);
-		assert_eq!(l.cfgs[1].name(), "typescript-language-server");
-		assert_eq!(l.cfg_for("/a/b/Main.RS"), Some((0, "rust".to_owned())));
-		assert_eq!(l.cfg_for("/a/x.tsx"), Some((1, "typescriptreact".to_owned())));
-		assert_eq!(l.cfg_for("/a/x.ts"), Some((1, "typescript".to_owned())));
-		assert_eq!(l.cfg_for("/a/Makefile"), Some((2, "makefile".to_owned())));
-		assert_eq!(l.cfg_for("/a/x.txt"), None);
-		assert_eq!(l.cfg_for("/a/xrs"), None);
-	}
-
-	#[test]
-	fn open_edit_and_close_reach_the_server_in_order() {
-		let mut l = lsp("lsp rs fakels\n");
-		let (out, _in) = fake(&mut l, 0);
-		let mut a = Buffer::from_text("fn a() {}\n😀 x\n");
-		let mut b = Buffer::from_text("other");
-		l.sync(true, &mut [(P.to_owned(), &mut a), ("/w/notes.txt".to_owned(), &mut b)]);
-		let m = sent(&out);
-		assert_eq!(m.len(), 1);                         // notes.txt has no server
-		assert_eq!(m[0]["method"], "textDocument/didOpen");
-		assert_eq!(m[0]["params"]["textDocument"]["languageId"], "rust");
-		assert_eq!(m[0]["params"]["textDocument"]["version"], 1);
-		assert_eq!(m[0]["params"]["textDocument"]["text"], "fn a() {}\n😀 x\n");
-		assert!(a.tracking() && !b.tracking());
-		assert_eq!(l.doc_version(P), Some(1));
-
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		assert!(sent(&out).is_empty());                  // notes.txt left, but it was never followed: no didClose for it
-		let mut a = Buffer::from_text("fn a() {}\n😀 x\n");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		let m = sent(&out);                              // a new Buffer under the same name: closed and opened again
-		assert_eq!(m.iter().map(|m| m["method"].as_str().unwrap()).collect::<Vec<_>>(), ["textDocument/didClose", "textDocument/didOpen"]);
-		assert_eq!(l.doc_version(P), Some(2));
-
-		// typing after the emoji: UTF-16 column 3 on line 1, in the text as it was
-		let at = a.idx_at(1, 1);
-		a.edit(at, 0, "ab", at, at + 2, crate::buffer::EditKind::Typing);
-		a.edit(0, 2, "", 0, 0, crate::buffer::EditKind::Other);
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		let m = sent(&out);
-		assert_eq!(m.len(), 1);
-		assert_eq!(m[0]["method"], "textDocument/didChange");
-		assert_eq!(m[0]["params"]["textDocument"]["version"], 3);
-		let ch = &m[0]["params"]["contentChanges"];
-		assert_eq!(ch.as_array().unwrap().len(), 2);
-		assert_eq!(ch[0], json!({"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 2}}, "text": "ab"}));
-		assert_eq!(ch[1], json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "text": ""}));
-
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		assert!(sent(&out).is_empty());                  // nothing changed: nothing sent
-		l.saved(P, &a);
-		assert!(sent(&out).is_empty());                  // this server did not ask for didSave
-		if let Slot::Running(s) = &mut l.slots[0] { s.save = true; }
-		l.saved(P, &a);
-		assert_eq!(sent(&out)[0]["method"], "textDocument/didSave");
-
-		l.sync(true, &mut []);                           // the buffer is gone
-		assert_eq!(sent(&out)[0]["method"], "textDocument/didClose");
-		assert_eq!(l.doc_version(P), None);
-	}
-
-	#[test]
-	fn a_server_that_wants_the_whole_text_gets_it_and_a_large_file_is_left_alone() {
-		let mut l = lsp("lsp rs fakels\n");
-		let (out, _in) = fake(&mut l, 0);
-		if let Slot::Running(s) = &mut l.slots[0] { s.sync = 1; }
-		let mut a = Buffer::from_text("abc");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		a.edit(1, 0, "X", 1, 2, crate::buffer::EditKind::Typing);
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		let m = sent(&out);
-		assert_eq!(m[1]["params"]["contentChanges"], json!([{"text": "aXbc"}]));
-		// a large file: nothing, however it is named
-		let dir = std::env::temp_dir().join("jot_lsp_test");
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("big.rs"), "fn x() {}\n").unwrap();
-		let mut big = Buffer::open_mapped(&dir.join("big.rs")).unwrap();
-		let p = format!("{}/big.rs", dir.to_string_lossy().replace('\\', "/"));
-		l.sync(true, &mut [(P.to_owned(), &mut a), (p, &mut big)]);
-		assert!(sent(&out).is_empty() && !big.tracking());
-		// switched off: everything stops, and the buffers stop recording
-		l.sync(false, &mut [(P.to_owned(), &mut a)]);
-		assert!(!a.tracking() && l.doc_version(P).is_none());
-		assert!(matches!(l.slots[0], Slot::Off));
-	}
-
-	#[test]
-	fn what_a_server_says_becomes_events() {
-		let mut l = lsp("lsp rs fakels\n");
-		let (out, input) = fake(&mut l, 0);
-		let mut a = Buffer::from_text("let x = 1;\n");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		let uri = uri_of(P);
-		let range = |l0: u64, c0: u64, l1: u64, c1: u64| json!({"start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1}});
-		// diagnostics: for the current version, and one for a text that is gone
-		input.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": 1, "diagnostics": [
-			{"range": range(0, 4, 0, 5), "severity": 2, "message": "unused"}, {"range": range(0, 0, 1, 0), "message": "bad"}]}})).unwrap();
-		input.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": 7, "diagnostics": []}})).unwrap();
-		// the server asks Jot things: Jot must answer
-		input.send(json!({"id": 40, "method": "workspace/configuration", "params": {"items": [{}, {}]}})).unwrap();
-		input.send(json!({"id": "x", "method": "client/registerCapability", "params": {}})).unwrap();
-		input.send(json!({"method": "window/showMessage", "params": {"type": 1, "message": "it\nbroke"}})).unwrap();
-		input.send(json!({"method": "window/showMessage", "params": {"type": 3, "message": "chatter"}})).unwrap();
-		let ev = l.poll();
-		assert_eq!(ev.len(), 2);
-		let Event::Diagnostics { path, list } = &ev[0] else { panic!("diagnostics first") };
-		assert_eq!(path, &P.replace('\\', "/"));
-		assert_eq!((list.len(), list[0].severity, list[0].col0, list[1].severity, list[1].end_line), (2, 2, 4, 1, 1));
-		assert!(matches!(&ev[1], Event::Message(m) if m == "fake: it broke"));
-		let m = sent(&out);
-		let answers: Vec<&Value> = m.iter().filter(|m| m.get("result").is_some()).collect();
-		assert_eq!(answers[0], &json!({"jsonrpc": "2.0", "id": 40, "result": [null, null]}));
-		assert_eq!(answers[1]["id"], "x");
-
-		// requests and their answers
-		assert!(l.request(Req::Definition, "/w/none.rs", (0, 0)).is_err());
-		l.request(Req::Definition, P, (0, 4)).unwrap();
-		l.request(Req::Hover { full: false }, P, (0, 4)).unwrap();
-		l.request(Req::Format, P, (0, 0)).unwrap();
-		let m = sent(&out);
-		assert_eq!(m.iter().map(|m| m["method"].as_str().unwrap()).collect::<Vec<_>>(), ["textDocument/definition", "textDocument/hover", "textDocument/formatting"]);
-		assert_eq!(m[0]["params"]["position"], json!({"line": 0, "character": 4}));
-		let (d, h, f) = (m[0]["id"].clone(), m[1]["id"].clone(), m[2]["id"].clone());
-		input.send(json!({"id": d, "result": [{"targetUri": "file:///w/b.rs", "targetRange": range(3, 0, 9, 0), "targetSelectionRange": range(4, 7, 4, 9)}]})).unwrap();
-		input.send(json!({"id": h, "result": {"contents": [{"language": "rust", "value": "fn x()"}, "docs"]}})).unwrap();
-		input.send(json!({"id": f, "result": [{"range": range(0, 0, 0, 3), "newText": "LET"}]})).unwrap();
-		let ev = l.poll();
-		let Event::Definition(locs) = &ev[0] else { panic!("definition") };
-		assert_eq!((locs[0].line, locs[0].col), (4, 7));
-		assert!(locs[0].path.ends_with("/w/b.rs"));
-		assert!(matches!(&ev[1], Event::Hover { text, full: false } if text == "fn x()\n\ndocs"));
-		let Event::Format { version, edits, .. } = &ev[2] else { panic!("format") };
-		assert_eq!((*version, edits.len(), edits[0].text.as_str()), (1, 1, "LET"));
-		// an error, an empty answer, and a server that is gone
-		l.request(Req::Hover { full: true }, P, (0, 0)).unwrap();
-		l.request(Req::Definition, P, (0, 0)).unwrap();
-		let m = sent(&out);
-		input.send(json!({"id": m[0]["id"], "error": {"code": -32601, "message": "no such\nmethod"}})).unwrap();
-		input.send(json!({"id": m[1]["id"], "result": null})).unwrap();
-		let ev = l.poll();
-		assert!(matches!(&ev[0], Event::Message(m) if m == "E: fake: no such method"));
-		assert!(matches!(&ev[1], Event::Message(m) if m == "no definition found"));
-		drop(input);
-		let ev = l.poll();
-		assert!(matches!(&ev[0], Event::Died(m) if m.starts_with("fake stopped")));
-		assert!(l.status(P).contains("stopped"));
-		assert!(l.request(Req::Hover { full: false }, P, (0, 0)).is_err());
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		assert!(!a.tracking(), "nobody reads the edits of a dead server's files");
-	}
-
-	#[test]
-	fn initialize_decides_how_edits_are_sent() {
-		let mut l = lsp("lsp rs fakels\n");
-		let (tx, out) = mpsc::channel::<Out>();
-		let (input, rx) = mpsc::channel();
-		let mut s = Server::new(None, tx, rx, "fake".to_owned());
-		s.init(Path::new("/w"));
-		l.slots[0] = Slot::Running(s);
-		let mut a = Buffer::from_text("abc");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		let m = sent(&out);
-		assert_eq!(m.len(), 1);                          // only initialize: the file waits until it is answered
-		assert_eq!(m[0]["method"], "initialize");
-		assert_eq!(m[0]["params"]["capabilities"]["general"]["positionEncodings"], json!(["utf-16"]));
-		assert!(!a.tracking() && l.status(P).contains("starting"));
-		assert!(l.request(Req::Hover { full: false }, P, (0, 0)).is_err());
-		input.send(json!({"id": m[0]["id"], "result": {"capabilities": {"textDocumentSync": {"change": 2, "save": {"includeText": true}}}}})).unwrap();
-		l.poll();
-		let m = sent(&out);
-		assert_eq!(m[0]["method"], "initialized");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		assert_eq!(sent(&out)[0]["method"], "textDocument/didOpen");
-		l.saved(P, &a);
-		assert_eq!(sent(&out)[0]["params"]["text"], "abc");
-		assert!(l.status(P).contains("ready, this file is followed"));
-		// a number instead of an object, and nothing at all
-		let mut s = Server::new(None, mpsc::channel().0, mpsc::channel().1, "x".to_owned());
-		for (caps, want) in [(json!({"textDocumentSync": 1}), 1), (json!({"textDocumentSync": 0}), 0), (json!({}), 1)] {
-			let id = s.next_id;
-			s.pending.insert(id, Pending::Init);
-			handle(&mut s, &HashMap::new(), json!({"id": id, "result": {"capabilities": caps}}), &mut Vec::new());
-			assert_eq!(s.sync, want);
-		}
-	}
-
-	#[test]
-	fn a_real_process_speaks_the_protocol() {
-		// `cat` echoes what it is sent, which is a request: Jot must see it as a request of the server and answer it
-		if cfg!(windows) { return; }
-		let mut s = Server::spawn("cat", Path::new("/"), &[], None).unwrap();
-		s.notify("x", json!({}));
-		s.send(json!({"jsonrpc": "2.0", "id": 5, "method": "workspace/configuration", "params": {"items": [{}]}}));
-		let got = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-		assert_eq!(got["method"], "x");
-		let got = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-		assert_eq!(got["id"], 5);
-		let t = Instant::now();
-		s.stop();
-		assert!(t.elapsed() < Duration::from_secs(2));   // cat leaves when its input ends
-		// a command that does not exist ends at once: the UI hears of it
-		let mut dead = Server::spawn("jot-no-such-server-xyz", Path::new("/"), &[], None).unwrap();
-		assert!(matches!(dead.rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));
-		assert!(dead.exit_note().contains("127"), "{}", dead.exit_note());
-	}
-
-	#[test]
-	fn a_server_in_the_lsp_folder_is_found_by_its_name() {
-		if cfg!(windows) { return; }
-		use std::os::unix::fs::PermissionsExt;
-		let cfg = std::env::temp_dir().join("jot_lsp_dir_test");
-		let _ = std::fs::remove_dir_all(&cfg);
-		let sub = cfg.join(LSP_DIR).join("fakepack");
-		std::fs::create_dir_all(&sub).unwrap();
-		let exe = sub.join("jot-test-server");
-		std::fs::write(&exe, "#!/bin/sh\nexec cat\n").unwrap();
-		std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-		std::fs::write(cfg.join(SERVERS_FILE), "lsp rs jot-test-server\n").unwrap();
-		let mut l = Lsp::default();
-		assert_eq!(l.load(&cfg), 1);
-		let dirs = path_dirs(&l.dir);
-		assert_eq!(dirs, vec![cfg.join(LSP_DIR), sub]);
-		let mut s = Server::spawn(&l.cfgs[0].cmd, Path::new("/"), &dirs, None).unwrap();
-		s.notify("x", json!({}));
-		assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "x");   // it ran: cat echoed what it was sent
-		s.stop();
-		assert!(path_dirs(Path::new("")).is_empty());
-	}
-
-	#[test]
-	fn starting_a_server_does_not_make_the_caller_wait() {
-		if cfg!(windows) { return; }
-		let dir = std::env::temp_dir().join("jot_start_test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let p = format!("{}/a.rs", dir.to_string_lossy().replace('\\', "/"));
-		let mut l = lsp("lsp rs sh -c 'sleep 0.3; exec cat'\n");         // takes a moment before it is a server
-		let mut a = Buffer::from_text("abc");
-		let t = Instant::now();
-		l.sync(true, &mut [(p.clone(), &mut a)]);
-		assert!(matches!(l.slots[0], Slot::Starting(_)) && l.status(&p).contains("starting"));
-		assert!(!a.tracking());
-		l.sync(true, &mut [(p.clone(), &mut a)]);           // frames go on meanwhile
-		assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
-		while matches!(l.slots[0], Slot::Starting(_)) && t.elapsed() < Duration::from_secs(10) {
-			l.poll();
-			std::thread::sleep(Duration::from_millis(10));
-		}
-		assert!(matches!(l.slots[0], Slot::Running(_)), "{}", l.status(&p));
-		let mut l = lsp("lsp rs\n");
-		assert!(l.cfgs.is_empty());
-		l.cfgs = parse_servers("lsp rs exit 3\n");
-		l.slots = vec![Slot::Off];
-		l.sync(true, &mut [(p.clone(), &mut a)]);
-		let t = Instant::now();
-		let mut ev = Vec::new();
-		while ev.is_empty() && t.elapsed() < Duration::from_secs(10) {
-			ev = l.poll();
-			std::thread::sleep(Duration::from_millis(10));
-		}
-		assert!(matches!(&ev[0], Event::Died(m) if m.starts_with("exit stopped")) || matches!(&ev[0], Event::Message(_)), "a server that ends at once is reported");
-	}
-
-	#[test]
-	fn completion_answers_are_sorted_and_late_ones_are_told_apart() {
-		let mut l = lsp("lsp rs fakels\n");
-		let (out, input) = fake(&mut l, 0);
-		let mut a = Buffer::from_text("fo");
-		l.sync(true, &mut [(P.to_owned(), &mut a)]);
-		sent(&out);
-		l.request(Req::Completion { seq: 7 }, P, (0, 2)).unwrap();
-		let m = sent(&out);
-		assert_eq!(m[0]["method"], "textDocument/completion");
-		assert_eq!(m[0]["params"]["position"], json!({"line": 0, "character": 2}));
-		assert_eq!(m[0]["params"]["context"]["triggerKind"], 1);
-		input.send(json!({"id": m[0]["id"], "result": {"isIncomplete": false, "items": [
-			{"label": "zed()", "kind": 3, "sortText": "2"},
-			{"label": "foo(…)", "kind": 3, "sortText": "1", "filterText": "foo", "textEdit": {"newText": "foo()", "range": {}}},
-			{"label": "fob", "insertText": "fobbed", "kind": 6},
-			{"nolabel": true}]}})).unwrap();
-		let ev = l.poll();
-		let Event::Completion { seq, items } = &ev[0] else { panic!("completion") };
-		assert_eq!(*seq, 7);
-		let got: Vec<(&str, &str, &str, u8)> = items.iter().map(|i| (i.label.as_str(), i.insert.as_str(), i.filter.as_str(), i.kind)).collect();
-		assert_eq!(got, [("foo(…)", "foo()", "foo", 3), ("zed()", "zed()", "zed()", 3), ("fob", "fobbed", "fob", 6)]);   // by sortText, which defaults to the label
-		// a bare array works too, and a server that says "content modified" is not an error to show
-		l.request(Req::Completion { seq: 8 }, P, (0, 2)).unwrap();
-		l.request(Req::Completion { seq: 9 }, P, (0, 2)).unwrap();
-		let m = sent(&out);
-		input.send(json!({"id": m[0]["id"], "error": {"code": -32801, "message": "content modified"}})).unwrap();
-		input.send(json!({"id": m[1]["id"], "result": [{"label": "x"}]})).unwrap();
-		let ev = l.poll();
-		assert_eq!(ev.len(), 1);
-		assert!(matches!(&ev[0], Event::Completion { seq: 9, items } if items.len() == 1));
-	}
-
-	#[test]
-	fn a_server_that_stops_says_why_and_windows_lines_are_fixed() {
-		assert_eq!(windows_line("C:/tools/jdtls/bin/jdtls.bat --x /y"), "\"C:\\tools\\jdtls\\bin\\jdtls.bat --x /y\"");
-		assert_eq!(windows_line("python C:/a/b"), "\"python C:/a/b\"");
-		assert_eq!(windows_line("\"C:/Program Files/x.bat\" -a"), "\"\"C:/Program Files/x.bat\" -a\"");
-		if cfg!(windows) { return; }
-		let dir = std::env::temp_dir().join("jot_stop_test");
-		std::fs::create_dir_all(&dir).unwrap();
-		let p = format!("{}/a.rs", dir.to_string_lossy().replace('\\', "/"));
-		let mut l = lsp("lsp rs sh -c 'echo first >&2; echo Error: no JDK found >&2; exit 3'\n");
-		let mut a = Buffer::from_text("abc");
-		l.sync(true, &mut [(p.clone(), &mut a)]);
-		let t = Instant::now();
-		let mut ev = Vec::new();
-		while !ev.iter().any(|e| matches!(e, Event::Died(_))) && t.elapsed() < Duration::from_secs(10) {
-			ev.extend(l.poll());
-			std::thread::sleep(Duration::from_millis(10));
-		}
-		let Some(Event::Died(m)) = ev.iter().find(|e| matches!(e, Event::Died(_))) else { panic!("it should be reported") };
-		assert!(m.contains("exit status: 3") && m.ends_with(": Error: no JDK found"), "{m}");
-	}
-
-	#[test]
-	fn a_relative_path_is_looked_for_in_the_lsp_folder() {
-		let dir = std::env::temp_dir().join("jot_rel_test").join(LSP_DIR);
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(dir.join("c")).unwrap();
-		std::fs::write(dir.join("c").join("srv"), "x").unwrap();
-		let got = in_lsp_dir("c/srv --flag  x", &dir);
-		assert_eq!(got, format!("\"{}\" --flag  x", dir.join("c").join("srv").to_string_lossy().replace('/', if cfg!(windows) { "\\" } else { "/" })));
-		assert_eq!(in_lsp_dir("c/missing -a", &dir), "c/missing -a");          // not there: as it is
-		assert_eq!(in_lsp_dir("srv -a", &dir), "srv -a");                      // no slash: the PATH does it
-		assert_eq!(in_lsp_dir("\"c/srv\" -a", &dir), "\"c/srv\" -a");           // quoted: the user's own business
-		assert_eq!(program_name("\"C:/Program Files/x/clangd.exe\" -a"), "clangd.exe");
-		assert_eq!(program_name("c/clangd.exe --x"), "clangd.exe");
-		assert_eq!(parse_servers("lsp c c/clangd.exe -a\n")[0].name(), "clangd.exe");
-	}
-}
+mod tests;
