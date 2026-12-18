@@ -5,8 +5,6 @@
 </h1>
 A text editor heavily inspired by Vim and Neovim, for anyone who's dumb enough to try it.
 
-Written in Rust with [egui](https://github.com/emilk/egui).
-
 ## Features
 
 Way too many... This was meant to be a small **2 day** project
@@ -24,18 +22,18 @@ cargo build --release        # optimized build, in target/release
 The executable is unsigned, so Windows SmartScreen or antivirus may show a warning.
 
 ## Usage
-
-Open it and type :help in **command mode**
-
-## Configuration
+In command mode 
 
 ```bash
 :help
 ```
 
-### Syntax highlighting packs
+## Configuration
+AGAIN > In command mode 
 
-Each language is a folder in `grammars/` containing a `manifest.jot` (for example `ext rs`), the compiled tree-sitter grammar (`.dll` on Windows) and a `highlights.scm` query. Drop one in while Jot runs and it is picked up. `:syntax` lists what was found.
+```bash
+:help
+```
 
 ## Notes
 
