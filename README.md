@@ -24,7 +24,7 @@ cd Jot
 cargo build --release        # optimized build, in target/release
 ```
 
-The executable is unsigned, so Windows SmartScreen or antivirus may show a warning.
+If you're lazy and don't care about Windows warnings, grab the latest `.exe` from the [Releases](https://github.com/Euq1rneh/Jot/releases) page.
 
 ## Usage
 In command mode 
