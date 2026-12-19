@@ -268,6 +268,47 @@ fn a_real_process_speaks_the_protocol() {
 }
 
 #[test]
+fn the_log_keeps_what_went_back_and_forth() {
+	if cfg!(windows) { return; }
+	let mut s = Server::spawn("cat", Path::new("/"), &[], None).unwrap();
+	s.notify("textDocument/didOpen", json!({"textDocument": {"uri": "file:///p/a.gd", "text": "x".repeat(3000)}}));
+	let list: Vec<Value> = (0..9).map(|i| json!({"label": format!("l{i}")})).collect();
+	s.send(json!({"id": 3, "result": list}));
+	for _ in 0..2 { s.rx.recv_timeout(Duration::from_secs(5)).unwrap(); }
+	let log = s.log.lines.lock().unwrap().join("\n");
+	assert!(log.contains("-> textDocument/didOpen file:///p/a.gd (") && !log.contains("xxxx"), "{log}");   // named, not dumped
+	assert!(log.contains("<- {\"id\": 3, \"result\": a list of 9 items, the first: {\"label\":\"l0\"}}"), "{log}");
+	s.stop();
+	assert_eq!(Lsp::default().log("/x.rs"), None);
+}
+
+#[test]
+fn lsplog_writes_the_messages_to_a_file_only_when_asked() {
+	if cfg!(windows) { return; }
+	let path = std::env::temp_dir().join("jot_lsplog_test.log");
+	let _ = std::fs::remove_file(&path);
+	let mut s = Server::spawn("cat", Path::new("/"), &[], None).unwrap();
+	s.notify("before", json!({}));
+	s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	assert!(!path.exists(), "nothing is written unless it was asked for");
+	let mut l = Lsp::default();
+	l.set_log_file(Some(path.clone()));                          // starts the file empty
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+	s.log.set_file(Some((path.clone(), "cat".to_owned())));
+	s.notify("after", json!({}));
+	s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	s.stop();
+	let text = std::fs::read_to_string(&path).unwrap();
+	let rows: Vec<&str> = text.lines().collect();
+	assert!(rows.iter().any(|r| r.contains(" cat -> ") && r.contains("\"method\":\"after\"")), "{text}");
+	assert!(rows.iter().any(|r| r.contains(" cat <- ")), "{text}");
+	assert!(!text.contains("before"));
+	assert!(rows[0].as_bytes()[2] == b':' && rows[0].as_bytes()[8] == b'.', "a time of day first: {}", rows[0]);
+	l.set_log_file(None);
+	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_server_in_the_lsp_folder_is_found_by_its_name() {
 	if cfg!(windows) { return; }
 	use std::os::unix::fs::PermissionsExt;
@@ -321,6 +362,12 @@ fn starting_a_server_does_not_make_the_caller_wait() {
 		std::thread::sleep(Duration::from_millis(10));
 	}
 	assert!(matches!(&ev[0], Event::Died(m) if m.starts_with("exit stopped")) || matches!(&ev[0], Event::Message(_)), "a server that ends at once is reported");
+}
+
+#[test]
+fn a_big_completion_answer_is_not_cut_at_a_few_hundred() {
+	let list: Vec<Value> = (0..3000).map(|i| json!({"label": format!("item{i:04}")})).collect();
+	assert_eq!(completions(&json!({"isIncomplete": false, "items": list})).len(), 3000);
 }
 
 #[test]
@@ -392,4 +439,78 @@ fn a_relative_path_is_looked_for_in_the_lsp_folder() {
 	assert_eq!(program_name("\"C:/Program Files/x/clangd.exe\" -a"), "clangd.exe");
 	assert_eq!(program_name("c/clangd.exe --x"), "clangd.exe");
 	assert_eq!(parse_servers("lsp c c/clangd.exe -a\n")[0].name(), "clangd.exe");
+}
+
+// a server that listens on the port it is given (argument 1) and sends back what it is sent
+const ECHO_PY: &str = "import socket,sys\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',int(sys.argv[1])));s.listen(1)\nc,_=s.accept()\nwhile True:\n d=c.recv(4096)\n if not d: break\n c.sendall(d)\n";
+
+fn python() -> bool {
+	Command::new("python3").arg("-V").output().is_ok()
+}
+
+#[test]
+fn a_server_that_listens_on_a_socket_is_started_and_connected() {
+	if cfg!(windows) || !python() { return; }
+	let dir = std::env::temp_dir().join("jot_socket_test");
+	std::fs::create_dir_all(&dir).unwrap();
+	let py = dir.join("echo.py");
+	std::fs::write(&py, ECHO_PY).unwrap();
+	let mut s = Server::spawn(&format!("python3 {} {{port}}", py.display()), Path::new("/"), &[], None).unwrap();
+	s.notify("x", json!({}));
+	assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "x");   // it went there and back over the socket
+	let t = Instant::now();
+	s.stop();
+	assert!(t.elapsed() < Duration::from_secs(2));      // the socket is closed, the server leaves
+	assert!(s.child.is_none());
+}
+
+#[test]
+fn a_socket_server_that_dies_before_it_listens_is_reported() {
+	if cfg!(windows) { return; }
+	let e = Server::spawn("sh -c 'echo no way >&2; exit 3' {port}", Path::new("/"), &[], None).err().unwrap().to_string();
+	assert!(e.contains("stopped") && e.contains("no way"), "{e}");
+}
+
+#[test]
+fn tcp_connects_to_a_server_that_is_already_running() {
+	let l = TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = l.local_addr().unwrap();
+	let echo = std::thread::spawn(move || {
+		let (mut c, _) = l.accept().unwrap();
+		let mut b = [0u8; 4096];
+		while let Ok(n @ 1..) = c.read(&mut b) {
+			c.write_all(&b[..n]).unwrap();
+		}
+	});
+	let mut s = Server::spawn(&format!("tcp://{addr}"), Path::new("/"), &[], None).unwrap();
+	s.notify("y", json!({}));
+	assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "y");
+	s.stop();
+	echo.join().unwrap();                               // it saw the connection end
+	// nobody there: an error, not a wait
+	let e = Server::spawn(&format!("tcp://{addr}"), Path::new("/"), &[], None).err().unwrap().to_string();
+	assert!(e.contains("nothing is listening"), "{e}");
+}
+
+#[test]
+fn a_server_can_name_what_marks_its_projects_root() {
+	let l = lsp("lsp gd markers=project.godot,.git tcp://127.0.0.1:6005\nlsp rs markers=a markers=b,c rust-analyzer\nlsp py pyright\n");
+	assert_eq!(l.cfgs[0].markers, ["project.godot", ".git"]);
+	assert_eq!(l.cfgs[0].cmd, "tcp://127.0.0.1:6005");
+	assert_eq!((l.cfgs[1].markers.len(), l.cfgs[1].cmd.as_str()), (3, "rust-analyzer"));
+	assert!(l.cfgs[2].markers.is_empty());
+	// a Godot project inside a git repository: the project is the root, not the repository
+	let top = std::env::temp_dir().join("jot_root_test");
+	let _ = std::fs::remove_dir_all(&top);
+	let game = top.join("games/mine");
+	std::fs::create_dir_all(game.join("scripts")).unwrap();
+	std::fs::create_dir_all(top.join(".git")).unwrap();
+	std::fs::write(game.join("project.godot"), "").unwrap();
+	let f = game.join("scripts/a.gd").to_string_lossy().into_owned();
+	assert_eq!(root_of(&f, &l.cfgs[0].markers), game);
+	assert_eq!(root_of(&f, &["x.nothing".to_owned()]), game);    // no marker of its own found: the usual ones decide
+	assert_eq!(root_of(&f, &[]), game);                          // project.godot is one of them
+	let g = top.join("loose/b.txt").to_string_lossy().into_owned();
+	assert_eq!(root_of(&g, &["project.godot".to_owned()]), top); // the repository above
+	assert_eq!(root_of("/nowhere/at/all/c.txt", &[]), Path::new("/nowhere/at/all"));
 }

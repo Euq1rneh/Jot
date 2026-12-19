@@ -31,7 +31,7 @@ Index
 	16. Large files (:260)
 	17. Running commands (:266)
 	18. Language servers (:275)
-	19. Quitting (:300)
+	19. Quitting (:301)
 
 JUMPING COMMAND
 Jot can jump to a line by its number, which can be absolute or relative to where you are.
@@ -146,7 +146,7 @@ A pack is a program that Jot runs, so only drop in packs from a source you trust
 SETTINGS
 :set <name> turns something on, :set no<name> turns it off, :set <name>? tells you what it is now.
 	syntax            colors code with the language packs (section 6); :set syntax python rust uses only those
-	lsp               follow files with language servers (section 18); :set nolsp turns them off
+	lsp               follow files with language servers (section 18); :set nolsp turns them off. :set lsplog writes their messages to lsp.log
 	number            line numbers
 	relativenumber    distances from the cursor line (short: rnu). :set rnu 5 only shows 5 lines each way
 	cursorline        highlight the cursor's line (short: cul), color: :color cursorline
@@ -280,6 +280,7 @@ background, so typing never waits. Name your servers in servers.jot, one line ea
 	lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio      (ext:languageId when the id is unusual)
 	lsp lua lua-language-server --socket={port}      a server that listens on a socket: {port} is a free port Jot picks, then it connects
 	lsp gd tcp://127.0.0.1:6005                      connects to a server that is already running (Jot starts nothing)
+	lsp gd markers=project.godot,.git tcp://...      markers=: the files that mark where this server's project starts (the nearest folder with one)
 A server starts when the first file it handles is opened, with the nearest folder above that file holding .git, Cargo.toml,
 package.json... as its root. :lsp reload reads servers.jot again. Problems are underlined (colors: section 5).
 The program itself is found by its name in the lsp folder next to servers.jot (or a folder inside it, one per server) before the system's PATH.
@@ -287,7 +288,7 @@ The program itself is found by its name in the lsp folder next to servers.jot (o
 	:hover         what the server knows about it, in the command bar      :hover!   the whole text, in the [Output] buffer
 	:fmt           format the file (one Ctrl+Z undoes it)
 	:diag          list the problems of this file in the [Output] buffer   :dn  :dp   jump to the next / previous one
-	:lsp           say what the server of this file is doing               :lsp restart   stop them, they start again when needed
+	:lsp           say what the server of this file is doing               :lsp restart   stop them, they start again when needed   :lsp log   the last messages to and from it (:set lsplog keeps all of them in lsp.log)
 	Ctrl+Space     the completion list for the word at the cursor (it also opens by itself after two letters of a word, a "." or "::")
 	               Up and Down choose, Enter or Tab insert, Esc closes it; typing narrows it, any other character closes it
 	               A function is inserted with its parameters, the first one selected: type its value, Tab selects the next one, Shift+Tab the

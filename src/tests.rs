@@ -685,3 +685,22 @@ fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	assert_eq!(j.ed.comp_request, Some(true));
 	assert_eq!(comp_kind(3), 'f');
 }
+
+#[test]
+fn set_lsplog_is_off_until_asked_and_names_the_file() {
+	let mut j = new_jot();
+	let dir = std::env::temp_dir().join("jot_lsplog_set");
+	std::fs::create_dir_all(&dir).unwrap();
+	let _ = std::fs::remove_file(dir.join(lsp::LOG_FILE));
+	j.config_dir = dir.clone();
+	j.run(":set lsplog?");
+	assert_eq!(j.cmd, "nolsplog");
+	assert!(!dir.join(lsp::LOG_FILE).exists());
+	j.run(":set lsplog");
+	assert!(j.cmd.contains("lsp.log") && dir.join(lsp::LOG_FILE).exists(), "{}", j.cmd);
+	j.run(":set lsplog?");
+	assert_eq!(j.cmd, "lsplog");
+	j.run(":set nolsplog");
+	j.run(":set lsplog?");
+	assert_eq!(j.cmd, "nolsplog");
+}

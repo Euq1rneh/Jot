@@ -48,6 +48,7 @@ pub struct Diag {
 }
 
 const DIAG_DELAY: f64 = 0.5;     // seconds the caret rests on a problem before its message box shows
+const MAX_SHOWN: usize = 500;      // most rows of a completion list that match the typed word (the rest is one more letter away)
 const DIAG_LINES: usize = 12;      // lines of the message box
 const COMP_MIN: usize = 2;       // letters typed in a word before the list is asked for (. and :: ask at once)
 const COMP_ROWS: usize = 10;     // rows of the list
@@ -234,7 +235,7 @@ pub struct Editor {
 // How many rows each line takes when wrapping, and the rows before each line (one entry longer).
 // Rebuilt from the text when the width changes or the text is replaced; kept in step by splicing
 // when the Editor itself edits.
-//  a rebuild walks the whole text, see wrap_mid_file for the cost on a file just under the
+// ponytail: a rebuild walks the whole text, see wrap_mid_file for the cost on a file just under the
 // 64 MB large-file limit; a lazily filled cache if undo or resizing on such a file feels slow.
 struct WrapRows {
 	cols: usize,
@@ -582,7 +583,7 @@ impl Editor {
 	//   - an opener inserts both chars, caret between, when the next char is blank, a closer or the end
 	//   - a quote (opener == closer) does not pair right after a letter or digit: don't, it's
 	//   - an opener typed over a selection wraps the selection
-	//  no memory of which closers were auto-inserted, so a closer typed before an existing
+	// ponytail: no memory of which closers were auto-inserted, so a closer typed before an existing
 	// identical one always steps over it.
 	fn autopair(&mut self, c: char) -> bool {
 		if self.pairs.is_empty() || self.buf.read_only() {
@@ -646,7 +647,7 @@ impl Editor {
 	}
 
 	// Tab over several lines indents them all, Shift+Tab dedents the selected lines (or the caret's line).
-	//  one tab per level, whatever the file uses; selections over 1 MB are ignored.
+	// ponytail: one tab per level, whatever the file uses; selections over 1 MB are ignored.
 	fn shift_lines(&mut self, dedent: bool) {
 		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
 		let (la, mut lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);
@@ -695,7 +696,7 @@ impl Editor {
 	}
 
 	// The bracket under the caret (or just before it) and its partner, as (bracket, partner).
-	//  only pairs whose two chars differ (a quote cannot tell opening from closing), only the same
+	// ponytail: only pairs whose two chars differ (a quote cannot tell opening from closing), only the same
 	// pair type is counted for nesting, and the scan gives up after MATCH_LIMIT chars (so a far or missing
 	// partner costs a bounded scan on every frame the highlight is on).
 	fn bracket_match(&self) -> Option<(usize, usize)> {
@@ -816,7 +817,7 @@ impl Editor {
 		let mut sels: Vec<(usize, usize)> = self.extra.iter().chain(std::iter::once(&(self.caret, self.anchor)))
 			.map(|&(c, a)| (c.min(a), c.max(a))).filter(|(a, b)| a != b).collect();
 		sels.sort();
-		//  no copying more than ~100 MB (Ctrl+A, Ctrl+C on a huge file would build a giant String)
+		// ponytail: no copying more than ~100 MB (Ctrl+A, Ctrl+C on a huge file would build a giant String)
 		if sels.is_empty() || sels.iter().map(|(a, b)| b - a).sum::<usize>() > 100_000_000 {
 			return None;
 		}
@@ -858,7 +859,7 @@ impl Editor {
 		};
 		let low = prefix.to_lowercase();
 		if let Some(c) = &mut self.comp {
-			c.shown = (0..c.items.len()).filter(|&i| c.lower[i].starts_with(&low) && c.items[i].filter != prefix).collect();   // an exact match has nothing left to add
+			c.shown = (0..c.items.len()).filter(|&i| c.lower[i].starts_with(&low) && c.items[i].filter != prefix).take(MAX_SHOWN).collect();   // an exact match has nothing left to add
 			c.sel = 0;
 			if c.shown.is_empty() {
 				self.comp = None;
@@ -1149,7 +1150,7 @@ impl Editor {
 		self.buf.begin_step();
 		for i in (0..all.len()).rev() {
 			(self.caret, self.anchor) = (all[i].0, all[i].1);
-			self.want_disp = None;      //  Up/Down do not remember the column with several cursors
+			self.want_disp = None;      // ponytail: Up/Down do not remember the column with several cursors
 			let len = self.buf.len_chars() as isize;
 			f(self);
 			let d = self.buf.len_chars() as isize - len;
@@ -1212,7 +1213,7 @@ impl Editor {
 		self.reveal = Some(None);
 	}
 
-	//  lines are logical lines, so with wrapping on this is not the row above / below
+	// ponytail: lines are logical lines, so with wrapping on this is not the row above / below
 	fn add_line_cursor(&mut self, down: bool) {
 		let (line, col) = self.buf.line_col(self.caret);
 		let want = disp_col(&self.buf.line_text(line), col);
@@ -1329,7 +1330,7 @@ impl Editor {
 
 	// Home / End: the start / end of the drawn row the caret is on; pressed again at that spot, the start / end
 	// of the whole line (without wrap the two are the same).
-	//  End stops before a row's last char, like Up/Down do, so the caret is not drawn on the next row;
+	// ponytail: End stops before a row's last char, like Up/Down do, so the caret is not drawn on the next row;
 	// on a row that ends in a blank that is the end of the visible text.
 	fn row_edge(&self, line: usize, end: bool) -> usize {
 		let col = self.buf.line_col(self.caret).1;
@@ -1631,7 +1632,7 @@ impl Editor {
 				vertical_arrows: true,
 				..Default::default()
 			}));
-			//  on the frame focus is handed over, this frame's keys (the Enter that ran the command) are not ours
+			// ponytail: on the frame focus is handed over, this frame's keys (the Enter that ran the command) are not ours
 			let events = if focus { vec![] } else { ui.input(|i| i.events.clone()) };
 			let mut copied = None;
 			for ev in &events {
@@ -1661,8 +1662,8 @@ impl Editor {
 		} else {
 			egui::ScrollArea::both()
 		};
-		ui.spacing_mut().scroll.kinetic.rubber_band = false;   //  the spring pulled a restored offset back to the limits the last buffer left in the shared area
-		let mut area = area.id_salt("edit_area_scroll").auto_shrink(false).animated(false);   //  no scroll-to animation; egui never cancels a running one on scroll_offset, so it slid back to the previous buffer. Wheel smoothing is separate
+		ui.spacing_mut().scroll.kinetic.rubber_band = false;   // ponytail: the spring pulled a restored offset back to the limits the last buffer left in the shared area
+		let mut area = area.id_salt("edit_area_scroll").auto_shrink(false).animated(false);   // ponytail: no scroll-to animation; egui never cancels a running one on scroll_offset, so it slid back to the previous buffer. Wheel smoothing is separate
 		if self.reset_scroll {
 			area = area.scroll_offset(Vec2::ZERO);
 			self.reset_scroll = false;

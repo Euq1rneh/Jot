@@ -1151,6 +1151,24 @@ fn diagnostics_are_found_by_caret_and_walked_in_order() {
 }
 
 #[test]
+fn a_long_answer_is_narrowed_by_the_typed_word_before_it_is_cut() {
+	// a server like Godot's sends everything in reach and leaves the filtering to the client
+	let item = |l: String| CompItem { label: l.clone(), insert: l.clone(), filter: l, kind: 'f', snippet: false };
+	let mut items: Vec<CompItem> = (0..3000).map(|i| item(format!("alpha{i:04}"))).collect();
+	items.push(item("math_things".to_owned()));            // far past any cut of the first 500
+	let mut e = ed("let x = math_");
+	e.jump_to(e.buf.len_chars());
+	assert!(e.open_completion(items, e.word_start()));
+	let shown = e.comp.as_ref().map(|c| c.shown.iter().map(|&i| c.items[i].insert.clone()).collect::<Vec<_>>());
+	assert_eq!(shown, Some(vec!["math_things".to_owned()]));
+	let items: Vec<CompItem> = (0..3000).map(|i| item(format!("alpha{i:04}"))).collect();
+	let mut e = ed("let x = al");
+	e.jump_to(e.buf.len_chars());
+	assert!(e.open_completion(items, e.word_start()));
+	assert_eq!(e.comp.as_ref().map(|c| c.shown.len()), Some(500));   // what is drawn stays small
+}
+
+#[test]
 fn the_completion_list_filters_walks_and_inserts() {
 	let item = |l: &str| CompItem { label: format!("{l}()"), insert: l.to_owned(), filter: l.to_owned(), kind: 'f', snippet: false };
 	let mut e = ed("let x = fo");

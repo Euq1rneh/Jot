@@ -266,6 +266,7 @@ enum Message {
 	MatchbracketState,
 	TabsState,
 	SplashState,
+	LsplogState,
 	SyntaxState,
 	LspState,
 	AutosaveState,
@@ -417,6 +418,7 @@ struct Jot {
 	last_auto: Instant,
 	lsp: lsp::Lsp,			// the language servers (servers.jot)
 	lsp_on: bool,			// follow the files with them (set lsp)
+	lsp_log: bool,			// write what is said to and by them to a file (set lsplog)
 	comp_seq: u64,			// the number of the last completion request: older answers are dropped
 	comp_for: Option<(egui::Id, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
 }
@@ -700,6 +702,7 @@ impl Jot {
 			Message::MatchbracketState => if self.matchbracket {"matchbracket".to_owned()} else {"nomatchbracket".to_owned()},
 			Message::SyntaxState => if !self.syntax_on {"nosyntax".to_owned()} else { format!("syntax {}", self.syntax_only.join(" ")).trim_end().to_owned() },
 			Message::LspState => if self.lsp_on {"lsp".to_owned()} else {"nolsp".to_owned()},
+			Message::LsplogState => if self.lsp_log {"lsplog".to_owned()} else {"nolsplog".to_owned()},
 			Message::SplashState => if self.splash_on {"splash".to_owned()} else {"nosplash".to_owned()},
 			Message::TabsState => if self.showtabs {"showtabs".to_owned()} else {"noshowtabs".to_owned()},
 			Message::AutosaveState => match self.autosave { Some(s) => format!("autosave {s}"), None => "noautosave".to_owned() },
@@ -1216,6 +1219,17 @@ impl Jot {
 				self.clear_diagnostics();
 			}
 			"lsp?" => self.message_log(Message::LspState),
+			"lsplog" => {
+				let path = self.config_dir.join(lsp::LOG_FILE);
+				self.lsp_log = true;
+				self.lsp.set_log_file(Some(path.clone()));
+				self.cmd = format!("the language server messages go to {}", path.display());
+			}
+			"nolsplog" => {
+				self.lsp_log = false;
+				self.lsp.set_log_file(None);
+			}
+			"lsplog?" => self.message_log(Message::LsplogState),
 			"autosave" => self.set_interval("autosave", value, AUTOSAVE_DEFAULT, AUTOSAVE_RANGE),
 			"noautosave" => self.autosave = None,
 			"autosave?" => self.message_log(Message::AutosaveState),
@@ -2086,7 +2100,7 @@ impl Jot {
 		self.cmd = self.ed.goto_diagnostic(forward).unwrap_or_else(|| "no diagnostics".to_owned());
 	}
 
-	// :lsp [status|restart|reload]
+	// :lsp [status|restart|reload|log]
 	fn lsp_cmd(&mut self, arg: &str) {
 		match arg.trim() {
 			"" | "status" => self.cmd = if self.lsp_on { self.lsp.status(&self.filename) } else { "off (set lsp)".to_owned() },
@@ -2095,6 +2109,14 @@ impl Jot {
 				self.clear_diagnostics();
 				self.cmd = "language servers stopped, they start again when a file needs one".to_owned();
 			}
+			"log" => match self.lsp.log(&self.filename) {
+				Some(log) if self.shell_job.is_none() => {
+					self.open_output(":lsp log");
+					self.ed.append(&format!("{log}\n"));
+				}
+				Some(_) => self.error_log(Error::ShellBusy),
+				None => self.cmd = "no running language server for this file".to_owned(),
+			},
 			"reload" => {
 				let n = self.lsp.load(&self.config_dir);
 				self.clear_diagnostics();
@@ -3073,6 +3095,7 @@ fn new_jot() -> Jot {
 		last_auto: Instant::now(),
 		lsp: lsp::Lsp::default(),
 		lsp_on: true,
+		lsp_log: false,
 		comp_seq: 0,
 		comp_for: None,
 		search_pat: String::new(),

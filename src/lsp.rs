@@ -6,6 +6,7 @@
 //                            lsp lua lua-language-server --socket={port}   a `{port}` in the command: the server listens on a socket;
 //                                                                    Jot picks a free port, starts it and connects
 //                            lsp gd tcp://127.0.0.1:6005             connects to a server that is already running
+//                            lsp gd markers=project.godot,.git tcp://...   where this server's project root is (before the command)
 //
 // A server starts when the first file it handles is shown, with the nearest folder above that file that has a
 // .git, Cargo.toml, ... as its root. Only text held in a rope is followed: a memory-mapped large file never is.
@@ -16,7 +17,7 @@
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-// one server per line of servers.jot with one root (the first file's); a server that died stays dead
+// ponytail: one server per line of servers.jot with one root (the first file's); a server that died stays dead
 // until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
@@ -36,12 +37,13 @@ use serde_json::{json, Value};
 use crate::buffer::{Buffer, Change};
 
 pub const SERVERS_FILE: &str = "servers.jot";
+pub const LOG_FILE: &str = "lsp.log";   // set lsplog: next to servers.jot
 pub const LSP_DIR: &str = "lsp";       // in Jot's folder: the servers can live here (see path_dirs)
 const LISTEN_WAIT: Duration = Duration::from_secs(15);   // how long a server that listens on a socket gets to start listening
 const STOP_WAIT: Duration = Duration::from_millis(400);   // how long a server gets to exit by itself before it is killed
-const MAX_ITEMS: usize = 500;                            // of one completion answer
+const MAX_ITEMS: usize = 100_000;                        // of one completion answer: Godot sends thousands (every class and function), the typed word narrows them (Completion in editor.rs)
 const MAX_FRAME: usize = 256 << 20;                       // a message bigger than this is not a server
-const ROOT_MARKERS: &[&str] = &[".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pom.xml", "CMakeLists.txt", "compile_commands.json"];
+const ROOT_MARKERS: &[&str] = &[".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pom.xml", "CMakeLists.txt", "compile_commands.json", "project.godot"];
 
 // ---------------------------------------------------------------- what the UI gets and asks
 
@@ -187,8 +189,64 @@ impl Tail {
 	}
 }
 
+// the last messages that went to and came from a server, shortened: what :lsp log shows
+// With `set lsplog` every line is also appended to a file (`file`: its path and the server's name).
+#[derive(Default)]
+struct Log {
+	lines: Mutex<Vec<String>>,
+	file: Mutex<Option<(PathBuf, String)>>,
+}
+
+impl Log {
+	const KEEP: usize = 80;
+	const WIDTH: usize = 1500;       // characters of a message that are kept
+
+	fn add(&self, way: &str, text: &str) {
+		let mut line: String = text.chars().take(Self::WIDTH).collect();
+		if text.chars().count() > Self::WIDTH {
+			line.push('…');
+		}
+		if let Some((path, name)) = &*self.file.lock().unwrap_or_else(|e| e.into_inner()) {
+			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+			let day = now.as_secs() % 86400;
+			let stamp = format!("{:02}:{:02}:{:02}.{:03}", day / 3600, day / 60 % 60, day % 60, now.subsec_millis());     // UTC
+			if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+				let _ = writeln!(f, "{stamp} {name} {way} {line}");
+			}
+		}
+		let mut l = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+		l.push(format!("{way} {line}"));
+		if l.len() > Self::KEEP {
+			l.remove(0);
+		}
+	}
+
+	fn set_file(&self, to: Option<(PathBuf, String)>) {
+		*self.file.lock().unwrap_or_else(|e| e.into_inner()) = to;
+	}
+
+	// a long message (the text of a file) is named by its method and file, and its size
+	fn brief(body: &str) -> String {
+		if body.len() <= Self::WIDTH {
+			return body.to_owned();
+		}
+		let after = |key: &str| body.split_once(key).map(|(_, r)| r.split('"').next().unwrap_or("").to_owned());
+		let Some(method) = after("\"method\":\"") else { return body.to_owned() };      // an answer: its beginning is shown (add cuts it)
+		format!("{method} {} ({} bytes)", after("\"uri\":\"").unwrap_or_default(), body.len())
+	}
+
+	// an answer with a long list in it says how long
+	fn add_value(&self, way: &str, v: &Value) {
+		let list = if v["result"].is_array() { &v["result"] } else { &v["result"]["items"] };
+		match list.as_array() {
+			Some(a) if a.len() > 3 => self.add(way, &format!("{{\"id\": {}, \"result\": a list of {} items, the first: {}}}", v["id"], a.len(), a[0])),
+			_ => self.add(way, &Self::brief(&v.to_string())),
+		}
+	}
+}
+
 fn free_port() -> io::Result<u16> {
-	// the port is free when asked for, and could be taken before the server binds it; Jot then reports it
+	// ponytail: the port is free when asked for, and could be taken before the server binds it; Jot then reports it
 	Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
@@ -236,6 +294,7 @@ struct Server {
 	name: String,                      // first word of the command, for messages
 	stopped: bool,
 	tail: Arc<Tail>,
+	log: Arc<Log>,                     // the last messages in both directions, for :lsp log
 	detached: Vec<String>,             // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
 }
 
@@ -307,10 +366,14 @@ impl Server {
 	// `end`: a socket is closed when the writer is done, so the reader (and the server) see the end of it
 	fn start_threads(child: Option<Child>, tail: Arc<Tail>, r: impl Read + Send + 'static, mut w: impl Write + Send + 'static,
 		end: Option<TcpStream>, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+		let log = Arc::new(Log::default());
 		let (tx, wrx) = mpsc::channel::<Out>();
+		let wlog = log.clone();
 		std::thread::spawn(move || {
 			for out in wrx {
-				if w.write_all(frame(&out.body()).as_bytes()).and_then(|_| w.flush()).is_err() {
+				let body = out.body();
+				wlog.add("->", &Log::brief(&body));
+				if w.write_all(frame(&body).as_bytes()).and_then(|_| w.flush()).is_err() {
 					break;
 				}
 			}
@@ -319,6 +382,7 @@ impl Server {
 			}
 		});
 		let (rtx, rx) = mpsc::channel();
+		let rlog = log.clone();
 		std::thread::spawn(move || {
 			let wake = || {
 				if let Some(c) = &ctx {
@@ -326,6 +390,7 @@ impl Server {
 				}
 			};
 			read_frames(BufReader::new(r), |v| {
+				rlog.add_value("<-", &v);
 				let ok = rtx.send(v).is_ok();
 				wake();
 				ok
@@ -335,13 +400,14 @@ impl Server {
 		});
 		let mut s = Self::new(child, tx, rx, name);
 		s.tail = tail;
+		s.log = log;
 		Ok(s)
 	}
 
 	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Value>, name: String) -> Self {
 		Self {
 			child, tx: Some(tx), rx, next_id: 1, ready: false, sync: 2, save: false, save_text: false,
-			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(), detached: Vec::new(),
+			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(), log: Arc::default(), detached: Vec::new(),
 		}
 	}
 
@@ -443,6 +509,7 @@ impl Drop for Server {
 struct Cfg {
 	exts: Vec<(String, String)>,       // (extension or whole file name, language id), lowercase
 	cmd: String,
+	markers: Vec<String>,              // files or folders that mark a project's root; empty: ROOT_MARKERS
 }
 
 impl Cfg {
@@ -472,7 +539,7 @@ fn default_lang(ext: &str) -> String {
 	}.to_owned()
 }
 
-// `lsp rs,rsx rust-analyzer`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`; `#` starts a comment
+// `lsp rs,rsx rust-analyzer`, `lsp gd markers=project.godot,.git tcp://127.0.0.1:6005`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`; `#` starts a comment
 fn parse_servers(text: &str) -> Vec<Cfg> {
 	text.lines().filter_map(|l| {
 		let l = l.split('#').next().unwrap_or("").trim();
@@ -480,7 +547,13 @@ fn parse_servers(text: &str) -> Vec<Cfg> {
 		if key != "lsp" {
 			return None;
 		}
-		let (exts, cmd) = rest.trim().split_once(char::is_whitespace)?;
+		let (exts, mut cmd) = rest.trim().split_once(char::is_whitespace)?;
+		let mut markers = Vec::new();
+		while let Some(m) = cmd.trim_start().strip_prefix("markers=") {
+			let (list, after) = m.split_once(char::is_whitespace).unwrap_or((m, ""));
+			markers.extend(list.split(',').filter(|m| !m.is_empty()).map(str::to_owned));
+			cmd = after;
+		}
 		let exts: Vec<(String, String)> = exts.split(',').filter(|e| !e.is_empty()).map(|e| {
 			let e = e.trim_start_matches('.').to_lowercase();
 			match e.split_once(':') {
@@ -489,7 +562,7 @@ fn parse_servers(text: &str) -> Vec<Cfg> {
 			}
 		}).collect();
 		let cmd = cmd.trim();
-		(!exts.is_empty() && !cmd.is_empty()).then(|| Cfg { exts, cmd: cmd.to_owned() })
+		(!exts.is_empty() && !cmd.is_empty()).then(|| Cfg { exts, cmd: cmd.to_owned(), markers })
 	}).collect()
 }
 
@@ -515,6 +588,7 @@ pub struct Lsp {
 	queued: Vec<Event>,                // for the next poll
 	ctx: Option<egui::Context>,        // so the reader threads can wake the window
 	dir: PathBuf,                      // <config>/lsp
+	log_file: Option<PathBuf>,         // set lsplog: where the messages to and from the servers are written
 }
 
 // <config>/lsp and the folders in it (one per server, like the language packs): a server put there is found by its name
@@ -578,15 +652,14 @@ fn path_of(uri: &str) -> Option<String> {
 	Some(p.to_string_lossy().replace('\\', "/"))
 }
 
-// the nearest folder at or above the file's that holds one of the ROOT_MARKERS (else the file's folder)
-fn root_of(path: &str) -> PathBuf {
+// the nearest folder at or above the file's that holds one of the server's `markers`; else one that holds one of the
+// ROOT_MARKERS; else the file's folder
+fn root_of(path: &str, markers: &[String]) -> PathBuf {
 	let dir = Path::new(path).parent().unwrap_or(Path::new("."));
-	for d in dir.ancestors() {
-		if ROOT_MARKERS.iter().any(|m| d.join(m).exists()) {
-			return d.to_path_buf();
-		}
-	}
-	dir.to_path_buf()
+	let near = |has: &dyn Fn(&Path) -> bool| dir.ancestors().find(|d| has(d)).map(Path::to_path_buf);
+	near(&|d| markers.iter().any(|m| d.join(m).exists()))
+		.or_else(|| near(&|d| ROOT_MARKERS.iter().any(|m| d.join(m).exists())))
+		.unwrap_or_else(|| dir.to_path_buf())
 }
 
 // a rust file with no Cargo.toml (or rust-project.json) in its folder or above it
@@ -645,10 +718,13 @@ impl Lsp {
 	// `poll`, and the window keeps working meanwhile. The files wait untracked until the server is ready.
 	fn start(&mut self, slot: usize, path: &str) {
 		let (cmd, dir, path, ctx) = (in_lsp_dir(&self.cfgs[slot].cmd, &self.dir), self.dir.clone(), path.to_owned(), self.ctx.clone());
+		let markers = self.cfgs[slot].markers.clone();
+		let log_file = self.log_file.clone();
 		let (tx, rx) = mpsc::channel();
 		std::thread::spawn(move || {
-			let root = root_of(&path);
+			let root = root_of(&path, &markers);
 			let made = Server::spawn(&cmd, &root, &path_dirs(&dir), ctx.clone()).map(|mut s| {
+				s.log.set_file(log_file.map(|p| (p, s.name.clone())));      // before the first message
 				s.init(&root);
 				s
 			});
@@ -804,6 +880,27 @@ impl Lsp {
 		}
 	}
 
+	// `set lsplog` / `set nolsplog`: the file starts empty each time it is turned on; servers that run follow at once
+	pub fn set_log_file(&mut self, to: Option<PathBuf>) {
+		if let Some(p) = &to {
+			let _ = std::fs::write(p, "");
+		}
+		for slot in &self.slots {
+			if let Slot::Running(s) = slot {
+				s.log.set_file(to.clone().map(|p| (p, s.name.clone())));
+			}
+		}
+		self.log_file = to;
+	}
+
+	// the last messages between Jot and the server of a file, for :lsp log
+	pub fn log(&self, path: &str) -> Option<String> {
+		let (slot, _) = self.cfg_for(path)?;
+		let Slot::Running(s) = &self.slots[slot] else { return None };
+		let l = s.log.lines.lock().unwrap_or_else(|e| e.into_inner());
+		Some(l.join("\n"))
+	}
+
 	// what the servers have said since the last call
 	pub fn poll(&mut self) -> Vec<Event> {
 		let mut out = std::mem::take(&mut self.queued);
@@ -889,7 +986,8 @@ fn locations(v: &Value) -> Vec<Loc> {
 	}).collect()
 }
 
-// CompletionItem[] or {items}: sorted the way the server asked for, at most MAX_ITEMS of them
+// CompletionItem[] or {items}: sorted the way the server asked for, at most MAX_ITEMS of them (not cut before the typed
+// word has chosen: a server may leave the filtering to the client)
 fn completions(v: &Value) -> Vec<CompItem> {
 	let list = if v.is_array() { v } else { &v["items"] };
 	let mut items: Vec<(String, CompItem)> = list.as_array().into_iter().flatten().filter_map(|i| {
