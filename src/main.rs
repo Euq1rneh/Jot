@@ -88,6 +88,7 @@ const KEYBINDINGS_FILE: &str = "keybindings.jot";
 const COLORS_FILE: &str = "colors.jot";
 const FONTS_DIR_NAME: &str = "fonts";
 const LANGUAGES_DIR_NAME: &str = "grammars";
+const LANGUAGES_FILE: &str = "languages.jot";
 const MAX_SOURCE_DEPTH: usize = 16;
 const DEFAULT_PAIRS: &str = "()[]{}\"\"''``";   // what `set pairs` starts out as: two chars per pair
 const AUTOSAVE_DEFAULT: u64 = 30;                       // :set autosave without a number
@@ -203,6 +204,13 @@ set sfontsize 16
 ";
 
 
+const DEFAULT_LANGUAGES: &str = r#"
+comment rs,c,h,cpp,hpp,js,ts,go,java,cs,swift,kt  //
+comment py,sh,bash,rb,toml,yml,yaml,Makefile      #
+comment lua,sql,hs                                --
+comment vim                                       "
+"#;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
 	Edit,
@@ -254,6 +262,7 @@ enum Error {
 	NoSuchBuffer(String),
 	BadInterval { name: String, lo: u64, hi: u64 },
 	AmbiguousBuffer(String),
+	NoCommentToken(String),
 }
 
 enum Message {
@@ -421,6 +430,7 @@ struct Jot {
 	lsp_log: bool,			// write what is said to and by them to a file (set lsplog)
 	comp_seq: u64,			// the number of the last completion request: older answers are dropped
 	comp_for: Option<(egui::Id, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
+	comments :Vec<(String, String)>,
 }
 
 impl Default for Theme {
@@ -525,6 +535,16 @@ fn default_work_dir() -> String {
 fn default_home_dir() -> String {
 	let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };   // cfg!(windows) is true when compiled for Windows
 	std::env::var(var).unwrap_or_default().replace('\\', "/")       // unwrap_or_default: empty text if the variable isn't set
+}
+
+fn parse_comment_symbol(text: &str) -> Vec<(String, String)> {
+	text.lines().filter_map(|l| {
+		let mut w = l.split_whitespace();
+		(w.next()? == "comment").then_some(())?;
+		let (exts, tok) = (w.next()?, w.next()?);
+		Some(exts.split(',').map(|e| (e.trim_start_matches('.').to_lowercase(), tok.to_owned())).collect::<Vec<_>>())
+    }).flatten().collect()
+
 }
 
 // "()[]{}" -> [('(', ')'), ('[', ']'), ('{', '}')]: two chars per pair, none of them blank
@@ -679,6 +699,7 @@ impl Jot {
 			Error::BadInterval { name, lo, hi } => format!("E: {name} needs a number of seconds from {lo} to {hi}"),
 			Error::AmbiguousBuffer(a) => format!("E: More than one buffer matches {a}"),
 			Error::NoPreviousPattern => "E: No previous search pattern".to_owned(),
+			Error::NoCommentToken(name) => format!("E: no comment syntax for {name} (add in languages.jot)"),
 		}
 	}
 	
@@ -725,6 +746,12 @@ impl Jot {
 			Message::SearchWrapped(forward) => if forward {"search hit BOTTOM, continuing at TOP".to_owned()} else {"search hit TOP, continuing at BOTTOM".to_owned()},
 			Message::WorkDir => self.work_dir.clone(),
 		}
+	}
+	
+	fn comment_token(&self) -> Option<&str>{
+		let file = file_name_of(Path::new(&self.filename)).to_lowercase();
+		let ext = file.rsplit_once('.').map(|(_, e)| e);
+		self.comments.iter().find(|(k, _)| *k == file || Some(k.as_str()) == ext).map(|(_, t)| t.as_str())
 	}
 	
 	fn resolve_dir(&mut self, path: &str, cmd: &str) -> Option<String> {
@@ -920,6 +947,7 @@ impl Jot {
 			(KEYBINDINGS_FILE, DEFAULT_KEYBINDINGS),
 			(COLORS_FILE, DEFAULT_COLORS),
 			(lsp::SERVERS_FILE, DEFAULT_SERVERS),
+			(LANGUAGES_FILE, DEFAULT_LANGUAGES),
 		];
 		for (name, content) in defaults {
 			let path = config_dir.join(name);
@@ -949,6 +977,7 @@ impl Jot {
 		let settings = self.config_dir.join(SETTINGS_FILE);
 		self.source(&settings);
 		self.lsp.load(&self.config_dir);     // read directly: a sourced file may not run commands, and this one only names them
+		self.comments = parse_comment_symbol(&fs::read_to_string(self.config_dir.join(LANGUAGES_FILE)).unwrap_or_default());
 	}
 
 	// "~" and "~/x" mean the home folder.
@@ -2465,6 +2494,14 @@ impl Jot {
 			"e!" => self.edit(arg, true),
 			"cd" => self.change_dir(arg),
 			"noh" | "nohlsearch" => self.hl_off = true,
+			"comment" | "gc" => match self.comment_token().map(str::to_owned) {
+			    None => self.error_log(Error::NoCommentToken(self.doc_name(self.cur))),
+			    Some(t) => if self.ed.toggle_comment_lines(&t) {
+			        self.cancel_search();
+			        self.dirty = true;
+			        self.swap_stale = true;
+			    },
+			},
 			"q" | "q!" => self.close_buffer(name == "q!", true),
 			_ => self.error_log(Error::UnknownCommand(name.to_owned())),
 		}
@@ -2985,6 +3022,7 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
 	("ctrl+o", ":e "),
 	("ctrl+pageup", ":bp<CR>"),
 	("ctrl+pagedown", ":bn<CR>"),
+	("ctrl+7", ":comment<CR>"),
 ];
 
 fn default_keymap() -> Vec<(egui::KeyboardShortcut, String)> {
@@ -3106,6 +3144,7 @@ fn new_jot() -> Jot {
 		hl_off: false,
 		ignore_case: false,
 		smart_case: false,
+		comments: Vec::new(),
 	}
 }
 

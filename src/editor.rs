@@ -350,6 +350,23 @@ fn gutter_label(line: usize, caret_line: usize, relative: Option<bool>, range: O
 	}
 }
 
+fn toggle_comment(text: &str, tok: &str) -> String {
+    fn indent(l: &str) -> usize { l.len() - l.trim_start_matches([' ', '\t']).len() }
+    let body: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+    let all = !body.is_empty() && body.iter().all(|l| l[indent(l)..].starts_with(tok));
+    let at = body.iter().map(|l| indent(l)).min().unwrap_or(0);
+    text.split('\n').map(|l| {
+        if l.trim().is_empty() { return l.to_owned(); }
+        if all {
+            let (head, rest) = l.split_at(indent(l));
+            let rest = &rest[tok.len()..];
+            format!("{head}{}", rest.strip_prefix(' ').unwrap_or(rest))
+        } else {
+            format!("{}{tok} {}", &l[..at], &l[at..])
+        }
+    }).collect::<Vec<_>>().join("\n")
+}
+
 // Indent every line by one tab (blank lines stay blank), or take one tab / up to 4 spaces off each.
 fn shift_text(text: &str, dedent: bool) -> String {
 	text.split('\n').map(|l| {
@@ -645,7 +662,41 @@ impl Editor {
 		}
 		self.replace_range(a, b, &text, EditKind::Other);
 	}
-
+	
+	// Ctrl+/ : comment the selected lines (or the caret's line) with `tok`, or uncomment them when they all are already.
+	// False when nothing changed: read-only, a selection over 1 MB, or no text to toggle.
+	pub fn toggle_comment_lines(&mut self, tok: &str) -> bool {
+	    if self.buf.read_only() || self.readonly {
+	        return false;
+	    }
+	    self.extra.clear();
+	    let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
+	    let (la, mut lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);
+	    if b > a && self.buf.line_col(b).1 == 0 {
+	        lb -= 1;                     // a selection that ends at the start of a line leaves that line alone
+	    }
+	    let (start, end) = (self.buf.line_to_char(la), self.buf.line_end(lb));
+	    if end - start > 1_000_000 {
+	        return false;
+	    }
+	    let old = self.buf.slice_string(start, end);
+	    let new = toggle_comment(&old, tok);
+	    if new == old {
+	        return false;
+	    }
+	    let (had_selection, caret) = (a != b, self.caret);
+	    let delta = self.buf.units(&new) as isize - self.buf.units(&old) as isize;
+	    let new_end = start + self.buf.units(&new);
+	    self.replace_range(start, end, &new, EditKind::Other);
+	    if had_selection {
+	        self.anchor = start;         // the lines stay selected
+	    } else {
+	        self.caret = (caret as isize + delta).clamp(start as isize, new_end as isize) as usize;
+	        self.anchor = self.caret;
+	    }
+	    true
+	}
+	
 	// Tab over several lines indents them all, Shift+Tab dedents the selected lines (or the caret's line).
 	// ponytail: one tab per level, whatever the file uses; selections over 1 MB are ignored.
 	fn shift_lines(&mut self, dedent: bool) {
