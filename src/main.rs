@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod instance;
+mod links;
 mod lsp;
 mod buffer;
 mod editor;
@@ -183,6 +184,9 @@ color warning FFB86C
 color info 8BE9FD
 color hint 6272A4
 
+# links in the tutor (:help)
+color link 0088FF
+
 # the completion list of a language server
 color popup 44475A
 color popupselected 6272A4
@@ -263,6 +267,10 @@ enum Error {
 	BadInterval { name: String, lo: u64, hi: u64 },
 	AmbiguousBuffer(String),
 	NoCommentToken(String),
+	NoLink,
+	DeadLink(String),
+	BadLink(String),
+	NoBack,
 }
 
 enum Message {
@@ -343,6 +351,7 @@ struct Theme {
 	syntax: syntax::Palette,	// colors of syntax highlighting, in the order of syntax::GROUPS
 	popup: [egui::Color32; 3],	// the completion list: background, selected row, text
 	diag: [egui::Color32; 4],	// the line under an error, warning, information and hint of a language server
+	link: egui::Color32,		// links in the tutor
 }
 
 // A buffer that is not the current one. The current buffer lives in the Jot fields (ed, edit_id, filename,
@@ -431,6 +440,7 @@ struct Jot {
 	comp_seq: u64,			// the number of the last completion request: older answers are dropped
 	comp_for: Option<(egui::Id, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
 	comments :Vec<(String, String)>,
+	link_back: Vec<usize>,		// where the tutor's links were followed from (:back), newest last
 }
 
 impl Default for Theme {
@@ -458,6 +468,7 @@ impl Default for Theme {
 			syntax: syntax::default_palette(),
 			popup: [rgb(68, 71, 90), rgb(98, 114, 164), rgb(248, 248, 242)],
 			diag: [rgb(255, 85, 85), rgb(255, 184, 108), rgb(139, 233, 253), rgb(98, 114, 164)],
+			link: rgb(0, 136, 255),
 		}
 	}
 }
@@ -665,7 +676,7 @@ impl Jot {
 			Error::UnknownCommand(command) => format!("E: Unknown command {command}"),
 			Error::UnknownSetArg(arg) => format!("E: Unknown set argument {arg}"),
 			Error::UnknownCaretType(caret_type) => format!("E: Unknown caret type {caret_type}. Available types: block, line"),
-			Error::ColorUsage => "E: color <border|background|cborder|cbackground|sbackground|sborder|font|caret|selection|search|cursorline|matchbracket|tab|tabselected|modeedit|modecommand|modefont|splash|error|warning|info|hint|popup|popupselected|popupfont|keyword|string|comment|function|type|number|constant|operator|punctuation|variable|property> <hex> (tab and tabselected also take 'default')".to_owned(),
+			Error::ColorUsage => "E: color <border|background|cborder|cbackground|sbackground|sborder|font|caret|selection|search|cursorline|matchbracket|tab|tabselected|modeedit|modecommand|modefont|splash|error|warning|info|hint|popup|popupselected|popupfont|link|keyword|string|comment|function|type|number|constant|operator|punctuation|variable|property> <hex> (tab and tabselected also take 'default')".to_owned(),
 			Error::BadHexColor(hex) => format!("E: Invalid hex color {hex}"),
 			Error::UnknownColorElement(name) => format!("E: Unknown color element {name}"),
 			Error::BadFontSize(v) => format!("E: Invalid font size '{v}' (use a number from 1 to 72)"),
@@ -700,6 +711,10 @@ impl Jot {
 			Error::AmbiguousBuffer(a) => format!("E: More than one buffer matches {a}"),
 			Error::NoPreviousPattern => "E: No previous search pattern".to_owned(),
 			Error::NoCommentToken(name) => format!("E: no comment syntax for {name} (add in languages.jot)"),
+			Error::NoLink => "E: no link under the cursor".to_owned(),
+			Error::DeadLink(name) => format!("E: this page has no *{name}* to go to"),
+			Error::BadLink(t) => format!("E: a link to '{t}' goes nowhere (a target is *name* or :command)"),
+			Error::NoBack => "E: no link to go back from".to_owned(),
 		}
 	}
 	
@@ -1184,6 +1199,7 @@ impl Jot {
 			"warning" => self.theme.diag[1] = color,
 			"info" => self.theme.diag[2] = color,
 			"hint" => self.theme.diag[3] = color,
+			"link" => self.theme.link = color,
 			_ => match syntax::GROUPS.iter().position(|g| *g == element) {
 				Some(i) => self.theme.syntax[i] = color,
 				None => self.error_log(Error::UnknownColorElement(element.to_owned())),
@@ -1654,6 +1670,7 @@ impl Jot {
 	//  no topics (:help set); the index at the top of the text is the table of contents
 	fn tutor(&mut self) {
 		self.cancel_search();
+		self.link_back.clear();
 		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_path(i) == TUTOR_NAME) {
 			self.switch_to(i);                   // already open: go to it
 		} else {
@@ -1668,6 +1685,48 @@ impl Jot {
 			}
 		}
 		self.cmd = "tutor: the index is at the top, you can try everything, it cannot be saved".to_owned();
+	}
+
+	// ---------------------------------------------------------------- links in the tutor (links.rs)
+	// Neovim's tutor#FollowLink: the target is read from the text at the link, *anchor* goes to the line that ends in it
+	// (searching on from the link and wrapping round), and :command is typed into the command bar, not run.
+
+	// :follow (and Ctrl+Enter, double click): the link the caret is in
+	fn follow_link(&mut self) {
+		match self.ed.link_at(self.ed.caret, true) {
+			Some(target) => self.follow(&target),
+			None => self.error_log(Error::NoLink),
+		}
+	}
+
+	fn follow(&mut self, target: &str) {
+		match links::parse_target(target) {
+			links::Target::Anchor(name) => {
+				let lines: Vec<String> = (0..self.ed.buf.len_lines()).map(|i| self.ed.buf.line_text(i).into_owned()).collect();
+				let from = self.ed.buf.line_col(self.ed.caret).0;
+				match links::find_anchor(&lines, from, &name) {
+					Some(line) => {
+						self.link_back.push(self.ed.caret);
+						self.ed.goto_line(line + 1);
+					}
+					None => self.error_log(Error::DeadLink(name)),
+				}
+			}
+			links::Target::Command(text) => {
+				self.set_mode(Mode::Command);
+				self.cmd = text;
+				self.caret_end = true;
+			}
+			links::Target::Unknown(t) => self.error_log(Error::BadLink(t)),
+		}
+	}
+
+	// :back: to where the last link was followed from
+	fn back_link(&mut self) {
+		match self.link_back.pop().filter(|_| self.filename == TUTOR_NAME) {
+			Some(idx) => self.ed.jump_to(idx),
+			None => self.error_log(Error::NoBack),
+		}
 	}
 
 	// Files handed over by a Jot that was started later: a buffer each, and this window comes to the front.
@@ -1691,6 +1750,7 @@ impl Jot {
 		let reload = arg.is_empty();
 		if reload && self.filename == TUTOR_NAME {       // back to the text as it was written
 			self.ed.load(Buffer::from_text(TUTOR));
+			self.link_back.clear();
 			return;
 		}
 
@@ -2454,6 +2514,8 @@ impl Jot {
 			"match" => if !self.ed.jump_to_partner() { self.error_log(Error::NoMatch) },
 			"set" => self.set(arg),
 			"tutor" | "help" => self.tutor(),
+			"follow" => self.follow_link(),
+			"back" => self.back_link(),
 			"syntax" => self.syntax_cmd(arg),
 			"r" => match arg.trim().strip_prefix('!') {
 				Some(cmd) => self.shell_cmd(cmd.trim(), true),
@@ -2587,6 +2649,9 @@ impl Jot {
 		if let Some(e) = self.registry.errors.pop() {
 			self.cmd = format!("E: syntax: {e}");
 		}
+		self.ed.conceal = self.filename == TUTOR_NAME;      // the tutor's links and anchors are drawn without their markup
+		self.ed.reveal_caret_line = self.mode == Mode::Command;
+		self.ed.link_color = self.theme.link;
 		self.ed.autoindent = self.autoindent;
 		self.ed.cursorline = self.cursorline.then_some(self.theme.cursorline);
 		self.ed.match_color = self.matchbracket.then_some(self.theme.matchbracket);
@@ -2606,6 +2671,9 @@ impl Jot {
 		}
 		if let Some(manual) = self.ed.comp_request.take() {
 			self.lsp_complete(manual);
+		}
+		if let Some(target) = self.ed.link_request.take() {
+			self.follow(&target);
 		}
 		if (self.ed.caret, self.ed.anchor) != caret {
 			self.show_ls = false;   // the :ls row stays until you do something in the text
@@ -3157,6 +3225,7 @@ fn new_jot() -> Jot {
 		ignore_case: false,
 		smart_case: false,
 		comments: Vec::new(),
+		link_back: Vec::new(),
 	}
 }
 

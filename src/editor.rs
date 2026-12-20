@@ -14,6 +14,7 @@ use egui::{Align, Color32, FontId, Galley, Id, Key, Modifiers, Pos2, Rect, Sense
 use regex::Regex;
 
 use crate::buffer::{Buffer, EditKind};
+use crate::links;
 use crate::syntax::{self, Grammar, Palette, Syntax};
 
 const MATCH_LIMIT: usize = 50_000;   // how many chars to scan for a bracket's partner
@@ -227,6 +228,10 @@ pub struct Editor {
 	pub relative: Option<bool>,    // gutter shows distances from the caret line; Some(true) = the caret line keeps its real number
 	pub syntax_palette: Option<Palette>, // colors for syntax highlighting; None = off
 	syntax: Option<Syntax>,        // the parse tree of the text, while a grammar is set for it
+	pub conceal: bool,             // hide the markup of tutor links and anchors (see links.rs)
+	pub reveal_caret_line: bool,   // ... except on the caret's line (Neovim's concealcursor: the command line shows it)
+	pub link_color: Color32,       // color and underline of a link
+	pub link_request: Option<String>, // a link was activated (double click, Ctrl+Enter): its target, for the owner to follow
 	wrap_on: bool,                 // wrapping is in effect (st.wrap, and not a large file), as of the last frame
 	wrap_cols: usize,              // columns per row when wrapping, as of the last frame
 	wrap: WrapRows,
@@ -235,7 +240,7 @@ pub struct Editor {
 // How many rows each line takes when wrapping, and the rows before each line (one entry longer).
 // Rebuilt from the text when the width changes or the text is replaced; kept in step by splicing
 // when the Editor itself edits.
-// ponytail: a rebuild walks the whole text, see wrap_mid_file for the cost on a file just under the
+// a rebuild walks the whole text, see wrap_mid_file for the cost on a file just under the
 // 64 MB large-file limit; a lazily filled cache if undo or resizing on such a file feels slow.
 struct WrapRows {
 	cols: usize,
@@ -327,12 +332,42 @@ struct Row {
 	first_col: usize,
 	last_col: usize,
 	x: f32,             // x of the galley relative to the content origin
+	hide: Vec<std::ops::Range<usize>>,   // chars of `text` that are not drawn (link markup); empty unless concealing
 }
 
 // ---- tabs are stored as one char but drawn as TAB_WIDTH spaces
 
 fn expand_tabs(s: &str) -> String {
 	if s.contains('\t') { s.replace('\t', &" ".repeat(TAB_WIDTH)) } else { s.to_owned() }
+}
+
+// A row with links: the hidden chars left out, the linked ones in the link color with a line under them.
+fn link_job(text: &str, hide: &[std::ops::Range<usize>], styled: &[std::ops::Range<usize>], v: &View, link: Color32) -> egui::text::LayoutJob {
+	let mut job = egui::text::LayoutJob::default();
+	let (mut run, mut cur) = (String::new(), false);
+	let mut flush = |run: &mut String, linked: bool| {
+		if !run.is_empty() {
+			let mut f = egui::text::TextFormat::simple(v.font.clone(), if linked { link } else { v.color });
+			if linked {
+				f.underline = egui::Stroke::new(1.0, link);
+			}
+			job.append(run, 0.0, f);
+			run.clear();
+		}
+	};
+	for (i, c) in text.chars().enumerate() {
+		if hide.iter().any(|r| r.contains(&i)) {
+			continue;
+		}
+		let linked = styled.iter().any(|r| r.contains(&i));
+		if linked != cur {
+			flush(&mut run, cur);
+			cur = linked;
+		}
+		if c == '\t' { run.extend(std::iter::repeat_n(' ', TAB_WIDTH)) } else { run.push(c) }
+	}
+	flush(&mut run, cur);
+	job
 }
 
 // drawn columns taken by the first `col` chars of `s`
@@ -403,13 +438,25 @@ fn merge_cursors(mut v: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> 
 }
 
 fn disp_col(s: &str, col: usize) -> usize {
-	s.chars().take(col).map(|c| if c == '\t' { TAB_WIDTH } else { 1 }).sum()
+	disp_col_h(s, col, &[])
+}
+
+// the same when the chars in `hide` are not drawn (they take no room)
+fn disp_col_h(s: &str, col: usize, hide: &[std::ops::Range<usize>]) -> usize {
+	s.chars().take(col).enumerate().filter(|&(i, _)| !hide.iter().any(|r| r.contains(&i))).map(|(_, c)| if c == '\t' { TAB_WIDTH } else { 1 }).sum()
 }
 
 // the char column nearest to a drawn column
 fn col_from_disp(s: &str, disp: usize) -> usize {
+	col_from_disp_h(s, disp, &[])
+}
+
+fn col_from_disp_h(s: &str, disp: usize, hide: &[std::ops::Range<usize>]) -> usize {
 	let mut acc = 0;
 	for (i, c) in s.chars().enumerate() {
+		if hide.iter().any(|r| r.contains(&i)) {
+			continue;
+		}
 		let w = if c == '\t' { TAB_WIDTH } else { 1 };
 		if disp < acc + w {
 			return if disp - acc < w - (disp - acc) { i } else { i + 1 };
@@ -420,10 +467,20 @@ fn col_from_disp(s: &str, disp: usize) -> usize {
 }
 
 impl Row {
+	// drawn columns taken by the first `rel` chars of the row's text (a hidden char takes none)
+	fn disp(&self, rel: usize) -> usize {
+		disp_col_h(&self.text, rel, &self.hide)
+	}
+
+	// the char column of the row's text nearest to a drawn column
+	fn col_from_disp(&self, disp: usize) -> usize {
+		col_from_disp_h(&self.text, disp, &self.hide)
+	}
+
 	// x of a column relative to the content origin
 	fn x_of(&self, col: usize, v: &View) -> f32 {
 		if col >= self.first_col && col <= self.last_col {
-			let d = disp_col(&self.text, col - self.first_col);
+			let d = self.disp(col - self.first_col);
 			self.x + self.galley.pos_from_cursor(CCursor::new(d)).min.x
 		} else {
 			self.x + (col as f32 - self.first_col as f32) * v.char_w     // outside the laid out part of a long line: estimate
@@ -474,6 +531,10 @@ impl Editor {
 			relative_range: None,
 			syntax_palette: None,
 			syntax: None,
+			conceal: false,
+			reveal_caret_line: false,
+			link_color: Color32::from_rgb(0, 136, 255),
+			link_request: None,
 			wrap_on: false,
 			wrap_cols: 80,
 			wrap: WrapRows { cols: 0, valid: false, rows: Vec::new(), prefix: vec![0] },
@@ -600,7 +661,7 @@ impl Editor {
 	//   - an opener inserts both chars, caret between, when the next char is blank, a closer or the end
 	//   - a quote (opener == closer) does not pair right after a letter or digit: don't, it's
 	//   - an opener typed over a selection wraps the selection
-	// ponytail: no memory of which closers were auto-inserted, so a closer typed before an existing
+	// no memory of which closers were auto-inserted, so a closer typed before an existing
 	// identical one always steps over it.
 	fn autopair(&mut self, c: char) -> bool {
 		if self.pairs.is_empty() || self.buf.read_only() {
@@ -732,7 +793,7 @@ impl Editor {
 	}
 	
 	// Tab over several lines indents them all, Shift+Tab dedents the selected lines (or the caret's line).
-	// ponytail: one tab per level, whatever the file uses; selections over 1 MB are ignored.
+	// one tab per level, whatever the file uses; selections over 1 MB are ignored.
 	fn shift_lines(&mut self, dedent: bool) {
 		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
 		let (la, mut lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);
@@ -781,7 +842,7 @@ impl Editor {
 	}
 
 	// The bracket under the caret (or just before it) and its partner, as (bracket, partner).
-	// ponytail: only pairs whose two chars differ (a quote cannot tell opening from closing), only the same
+	// only pairs whose two chars differ (a quote cannot tell opening from closing), only the same
 	// pair type is counted for nesting, and the scan gives up after MATCH_LIMIT chars (so a far or missing
 	// partner costs a bounded scan on every frame the highlight is on).
 	fn bracket_match(&self) -> Option<(usize, usize)> {
@@ -902,7 +963,7 @@ impl Editor {
 		let mut sels: Vec<(usize, usize)> = self.extra.iter().chain(std::iter::once(&(self.caret, self.anchor)))
 			.map(|&(c, a)| (c.min(a), c.max(a))).filter(|(a, b)| a != b).collect();
 		sels.sort();
-		// ponytail: no copying more than ~100 MB (Ctrl+A, Ctrl+C on a huge file would build a giant String)
+		// no copying more than ~100 MB (Ctrl+A, Ctrl+C on a huge file would build a giant String)
 		if sels.is_empty() || sels.iter().map(|(a, b)| b - a).sum::<usize>() > 100_000_000 {
 			return None;
 		}
@@ -1235,7 +1296,7 @@ impl Editor {
 		self.buf.begin_step();
 		for i in (0..all.len()).rev() {
 			(self.caret, self.anchor) = (all[i].0, all[i].1);
-			self.want_disp = None;      // ponytail: Up/Down do not remember the column with several cursors
+			self.want_disp = None;      // Up/Down do not remember the column with several cursors
 			let len = self.buf.len_chars() as isize;
 			f(self);
 			let d = self.buf.len_chars() as isize - len;
@@ -1298,7 +1359,7 @@ impl Editor {
 		self.reveal = Some(None);
 	}
 
-	// ponytail: lines are logical lines, so with wrapping on this is not the row above / below
+	// lines are logical lines, so with wrapping on this is not the row above / below
 	fn add_line_cursor(&mut self, down: bool) {
 		let (line, col) = self.buf.line_col(self.caret);
 		let want = disp_col(&self.buf.line_text(line), col);
@@ -1358,7 +1419,7 @@ impl Editor {
 			return self.move_visual(delta, extend);
 		}
 		let (line, col) = self.buf.line_col(self.caret);
-		let want = self.want_disp.unwrap_or_else(|| disp_col(&self.buf.line_text(line), col));
+		let want = self.want_disp.unwrap_or_else(|| disp_col_h(&self.buf.line_text(line), col, &self.hidden_of(line)));
 		let target = line as isize + delta;
 		let new = if target < 0 {
 			0
@@ -1366,7 +1427,7 @@ impl Editor {
 			self.buf.len_chars()
 		} else {
 			let t = target as usize;
-			let col = col_from_disp(&self.buf.line_text(t), want);
+			let col = col_from_disp_h(&self.buf.line_text(t), want, &self.hidden_of(t));
 			self.buf.idx_at(t, col)
 		};
 		self.move_to(new, extend);
@@ -1415,7 +1476,7 @@ impl Editor {
 
 	// Home / End: the start / end of the drawn row the caret is on; pressed again at that spot, the start / end
 	// of the whole line (without wrap the two are the same).
-	// ponytail: End stops before a row's last char, like Up/Down do, so the caret is not drawn on the next row;
+	// End stops before a row's last char, like Up/Down do, so the caret is not drawn on the next row;
 	// on a row that ends in a blank that is the end of the visible text.
 	fn row_edge(&self, line: usize, end: bool) -> usize {
 		let col = self.buf.line_col(self.caret).1;
@@ -1440,6 +1501,10 @@ impl Editor {
 		match key {
 			Key::Space if m.ctrl && !m.alt && !m.shift => {
 				self.comp_request = Some(true);
+				return;
+			}
+			Key::Enter if cmd && self.conceal => {      // in the tutor: follow the link at the caret (no newline)
+				self.link_request = self.link_at(self.caret, true);
 				return;
 			}
 			Key::D if cmd => return self.add_next_occurrence(),
@@ -1625,13 +1690,49 @@ impl Editor {
 			(0, len)
 		};
 		let text = self.buf.line_slice(line, first_col, last_col);
-		let colored = self.syntax_job(line, first_col, len, &text, v);
+		let (hide, styled) = self.link_marks(line, len, first_col, last_col);
+		let marked = !hide.is_empty() || !styled.is_empty();
+		let colored = if marked { None } else { self.syntax_job(line, first_col, len, &text, v) };
 		let galley = match colored {
 			Some(job) => ui.painter().layout_job(job),
+			None if marked => ui.painter().layout_job(link_job(&text, &hide, &styled, v, self.link_color)),
 			None => ui.painter().layout_no_wrap(expand_tabs(&text), v.font.clone(), v.color),
 		};
 		let x = if self.wrap_on { v.text_x } else { v.text_x + first_col as f32 * v.char_w };   // a long line is assumed tab-free before the visible part
-		Row { galley, text, first_col, last_col, x }
+		Row { galley, text, first_col, last_col, x, hide }
+	}
+
+	// (hidden, underlined) char ranges of the row that shows chars first_col..last_col of a line, counted from first_col.
+	// Both empty unless concealing. The caret's line shows its markup while `reveal_caret_line` is set, but stays underlined.
+	fn link_marks(&self, line: usize, len: usize, first_col: usize, last_col: usize) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+		if !self.conceal || len > LONG_LINE {
+			return (Vec::new(), Vec::new());
+		}
+		let s = links::scan(&self.buf.line_text(line));
+		let clip = |v: Vec<std::ops::Range<usize>>| -> Vec<std::ops::Range<usize>> {
+			v.into_iter().map(|r| r.start.max(first_col)..r.end.min(last_col)).filter(|r| r.start < r.end)
+				.map(|r| r.start - first_col..r.end - first_col).collect()
+		};
+		let styled = clip(s.links.iter().map(|l| l.whole.clone()).collect());
+		let revealed = self.reveal_caret_line && self.buf.line_col(self.caret).0 == line;
+		(if revealed { Vec::new() } else { clip(s.hidden()) }, styled)
+	}
+
+	// the hidden chars of a whole line
+	fn hidden_of(&self, line: usize) -> Vec<std::ops::Range<usize>> {
+		let len = self.buf.line_len(line);
+		self.link_marks(line, len, 0, len).0
+	}
+
+	// The target of the link at a char position (None unless concealing, which only the tutor does).
+	// `whole`: anywhere in `[label](target)`, as when the caret was moved there with the keys; otherwise only on the
+	// visible label, as for a click.
+	pub fn link_at(&self, idx: usize, whole: bool) -> Option<String> {
+		if !self.conceal {
+			return None;
+		}
+		let (line, col) = self.buf.line_col(idx);
+		links::link_at(&self.buf.line_text(line), col, whole)
 	}
 
 	// the colored runs of a laid out row, when syntax highlighting has colors for it
@@ -1655,7 +1756,7 @@ impl Editor {
 		let sub = sub.min(breaks.len() - 1);
 		let row = self.layout_vrow(ui, line, sub, &breaks, v);
 		let disp = row.galley.cursor_from_pos(vec2(pos.x - origin.x - row.x, 0.0)).index.0;
-		let mut col = row.first_col + col_from_disp(&row.text, disp);
+		let mut col = row.first_col + row.col_from_disp(disp);
 		if sub + 1 < breaks.len() {
 			col = col.min(row.last_col.saturating_sub(1).max(row.first_col));   // a click right of a wrapped row stays on that row
 		}
@@ -1717,7 +1818,7 @@ impl Editor {
 				vertical_arrows: true,
 				..Default::default()
 			}));
-			// ponytail: on the frame focus is handed over, this frame's keys (the Enter that ran the command) are not ours
+			// on the frame focus is handed over, this frame's keys (the Enter that ran the command) are not ours
 			let events = if focus { vec![] } else { ui.input(|i| i.events.clone()) };
 			let mut copied = None;
 			for ev in &events {
@@ -1747,8 +1848,8 @@ impl Editor {
 		} else {
 			egui::ScrollArea::both()
 		};
-		ui.spacing_mut().scroll.kinetic.rubber_band = false;   // ponytail: the spring pulled a restored offset back to the limits the last buffer left in the shared area
-		let mut area = area.id_salt("edit_area_scroll").auto_shrink(false).animated(false);   // ponytail: no scroll-to animation; egui never cancels a running one on scroll_offset, so it slid back to the previous buffer. Wheel smoothing is separate
+		ui.spacing_mut().scroll.kinetic.rubber_band = false;   // the spring pulled a restored offset back to the limits the last buffer left in the shared area
+		let mut area = area.id_salt("edit_area_scroll").auto_shrink(false).animated(false);   // no scroll-to animation; egui never cancels a running one on scroll_offset, so it slid back to the previous buffer. Wheel smoothing is separate
 		if self.reset_scroll {
 			area = area.scroll_offset(Vec2::ZERO);
 			self.reset_scroll = false;
@@ -1805,10 +1906,16 @@ impl Editor {
 			} else if response.double_clicked() {
 				self.extra.clear();
 				if let Some(p) = response.interact_pointer_pos() {
-					let (a, b) = self.buf.word_range(self.hit(ui, p, origin, content_y(p), &v));
-					self.anchor = a;
-					self.caret = b;
-					self.reveal = Some(None);
+					let idx = self.hit(ui, p, origin, content_y(p), &v);
+					if let Some(target) = self.link_at(idx, false) {
+						self.link_request = Some(target);      // like Neovim's double click: follow it
+						self.move_to(idx, false);
+					} else {
+						let (a, b) = self.buf.word_range(idx);
+						self.anchor = a;
+						self.caret = b;
+						self.reveal = Some(None);
+					}
 				}
 			} else if response.clicked() {
 				self.extra.clear();
@@ -1867,7 +1974,7 @@ impl Editor {
 			}
 			if !self.wrap_on {
 				for vr in &rows {
-					let used = disp_col(&vr.row.text, vr.row.text.chars().count()) + vr.row.first_col;
+					let used = vr.row.disp(vr.row.text.chars().count()) + vr.row.first_col;
 					self.max_disp_cols = self.max_disp_cols.max(used);
 				}
 			}
@@ -2052,6 +2159,72 @@ impl Editor {
 			ui.ctx().request_repaint();   // the status bar was drawn before this and shows the old position
 		}
 		std::mem::take(&mut self.changed)
+	}
+}
+
+#[cfg(test)]
+mod link_tests {
+	use super::*;
+
+	const T: &str = "ab [cd](*x*) ef";     // hidden: the [ (3) and the ](*x*) (6..12)
+
+	fn ed(text: &str) -> Editor {
+		let mut e = Editor::new();
+		e.load(Buffer::from_text(text));
+		e.conceal = true;
+		e
+	}
+
+	#[test]
+	fn hidden_chars_take_no_room() {
+		let hide = [3..4, 6..12];
+		assert_eq!(disp_col_h(T, 15, &hide), 8);
+		assert_eq!(disp_col_h(T, 5, &hide), 4);          // a, b, blank, c
+		assert_eq!(col_from_disp_h(T, 3, &hide), 4);     // the drawn "c" is the char at 4
+		assert_eq!(col_from_disp_h(T, 5, &hide), 12);    // the blank after the link
+		assert_eq!(disp_col(T, 5), 5);                   // nothing hidden: as before
+	}
+
+	#[test]
+	fn marks_follow_the_row() {
+		let e = ed(T);
+		assert_eq!(e.link_marks(0, 15, 0, 15), (vec![3..4, 6..12], vec![3..12]));
+		assert_eq!(e.link_marks(0, 15, 5, 15), (vec![1..7], vec![0..7]));      // a row that starts at column 5
+		let mut e = ed(T);
+		e.conceal = false;
+		assert_eq!(e.link_marks(0, 15, 0, 15), (vec![], vec![]));
+		e.conceal = true;
+		e.reveal_caret_line = true;                                              // the caret is on line 0
+		assert_eq!(e.link_marks(0, 15, 0, 15), (vec![], vec![3..12]));
+	}
+
+	#[test]
+	fn ctrl_enter_follows_the_link_and_types_nothing() {
+		let mut e = ed(T);
+		e.caret = 4;
+		e.anchor = 4;
+		e.handle_key(Key::Enter, Modifiers::COMMAND);
+		assert_eq!(e.link_request.take().as_deref(), Some("*x*"));
+		assert_eq!(e.buf.len_chars(), 15);
+		e.handle_key(Key::Enter, Modifiers::NONE);        // a plain Enter is still a newline
+		assert_eq!(e.buf.len_chars(), 16);
+		assert!(e.link_request.is_none());
+		let mut e = ed(T);
+		e.conceal = false;
+		e.handle_key(Key::Enter, Modifiers::COMMAND);     // outside the tutor Ctrl+Enter is what it always was
+		assert_eq!(e.buf.len_chars(), 16);
+	}
+
+	#[test]
+	fn link_under_a_char() {
+		let e = ed(T);
+		assert_eq!(e.link_at(4, false).as_deref(), Some("*x*"));
+		assert_eq!(e.link_at(3, false), None);           // the hidden [
+		assert_eq!(e.link_at(3, true).as_deref(), Some("*x*"));
+		assert_eq!(e.link_at(13, true), None);
+		let mut e = ed(T);
+		e.conceal = false;
+		assert_eq!(e.link_at(4, true), None);            // only the tutor has links
 	}
 }
 
