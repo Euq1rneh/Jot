@@ -697,6 +697,40 @@ impl Editor {
 	    true
 	}
 	
+	
+	// the selected lines (or the caret's line) swap places with the line above / below.
+	// False when nothing moved: read-only, already at the edge, or a selection over 1 MB.
+	pub fn move_lines(&mut self, down: bool) -> bool {
+	    if self.buf.read_only() || self.readonly {
+	        return false;
+	    }
+	    self.extra.clear();
+	    let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
+	    let (la, mut lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);
+	    if b > a && self.buf.line_col(b).1 == 0 {
+	        lb -= 1;                     // a selection that ends at the start of a line leaves that line alone
+	    }
+	    if (!down && la == 0) || (down && lb + 1 >= self.buf.len_lines()) {
+	        return false;
+	    }
+	    let (first, last) = if down { (la, lb + 1) } else { (la - 1, lb) };
+	    let (start, end) = (self.buf.line_to_char(first), self.buf.line_end(last));
+	    if end - start > 1_000_000 {
+	        return false;
+	    }
+	    let nl = self.buf.newline();                       // "\n" or "\r\n", as the file has it
+	    let old = self.buf.slice_string(start, end);
+	    let mut lines: Vec<&str> = old.split(nl).collect();
+	    let moved = (self.buf.units(if down { lines[lines.len() - 1] } else { lines[0] }) + self.buf.units(nl)) as isize;
+	    if down { lines.rotate_right(1) } else { lines.rotate_left(1) }
+	    let (caret, anchor) = (self.caret as isize, self.anchor as isize);
+	    self.replace_range(start, end, &lines.join(nl), EditKind::Other);
+	    let d = if down { moved } else { -moved };
+	    self.caret = (caret + d).max(0) as usize;          // the selection travels with its lines
+	    self.anchor = (anchor + d).max(0) as usize;
+	    true
+	}
+	
 	// Tab over several lines indents them all, Shift+Tab dedents the selected lines (or the caret's line).
 	// ponytail: one tab per level, whatever the file uses; selections over 1 MB are ignored.
 	fn shift_lines(&mut self, dedent: bool) {

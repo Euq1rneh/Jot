@@ -754,6 +754,14 @@ impl Jot {
 		self.comments.iter().find(|(k, _)| *k == file || Some(k.as_str()) == ext).map(|(_, t)| t.as_str())
 	}
 	
+	fn move_lines(&mut self, down: bool) {
+	    if self.ed.move_lines(down) {
+	        self.cancel_search();
+	        self.dirty = true;
+	        self.swap_stale = true;
+	    }
+	}
+	
 	fn resolve_dir(&mut self, path: &str, cmd: &str) -> Option<String> {
 		let path = path.trim();
 		let full = simplify(&self.resolve(path));
@@ -2502,6 +2510,8 @@ impl Jot {
 			        self.swap_stale = true;
 			    },
 			},
+			"moveup" | "mu" => self.move_lines(false),
+			"movedown" | "md" => self.move_lines(true),
 			"q" | "q!" => self.close_buffer(name == "q!", true),
 			_ => self.error_log(Error::UnknownCommand(name.to_owned())),
 		}
@@ -3023,6 +3033,8 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
 	("ctrl+pageup", ":bp<CR>"),
 	("ctrl+pagedown", ":bn<CR>"),
 	("ctrl+7", ":comment<CR>"),
+	("alt+up", ":mu<CR>"),
+	("alt+down", ":md<CR>"),
 ];
 
 fn default_keymap() -> Vec<(egui::KeyboardShortcut, String)> {
