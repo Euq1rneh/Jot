@@ -23,13 +23,14 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId};
+use gpui::{Font, Rgba, TextRun};
 use libloading::{Library, Symbol};
 use ropey::Rope;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, TextProvider, Tree};
 use tree_sitter_language::LanguageFn;
+
+use crate::wake::Wake;
 
 pub const MAX_BYTES: usize = 16 << 20;     // bigger texts are not highlighted (a 10 MB file takes a few seconds to parse the first time, in the background)
 const SYNC_BYTES: usize = 64 << 10;       // up to this many bytes are parsed on the spot, no thread
@@ -49,10 +50,10 @@ const ALIASES: &[(&str, &str)] = &[
 	("tag", "keyword"), ("label", "constant"), ("parameter", "variable"), ("conditional", "keyword"), ("repeat", "keyword"),
 	("include", "keyword"), ("exception", "keyword"), ("storage", "keyword"), ("delimiter", "punctuation"), ("bracket", "punctuation"),
 ];
-pub type Palette = [Color32; GROUPS.len()];
+pub type Palette = [Rgba; GROUPS.len()];
 
 pub fn default_palette() -> Palette {
-	let rgb = Color32::from_rgb;
+	let rgb = crate::rgb;
 	[
 		rgb(255, 121, 198), rgb(241, 250, 140), rgb(98, 114, 164), rgb(80, 250, 123), rgb(139, 233, 253), rgb(189, 147, 249),
 		rgb(189, 147, 249), rgb(255, 121, 198), rgb(213, 193, 227), rgb(213, 193, 227), rgb(255, 184, 108),
@@ -434,7 +435,7 @@ impl Syntax {
 	}
 
 	// A worker parses a snapshot of the text (a rope is cloned in a moment) from the tree as it is now, colors `window`, and wakes the window.
-	fn launch(&mut self, r: &Rope, window: Range<usize>, ctx: &egui::Context) {
+	fn launch(&mut self, r: &Rope, window: Range<usize>, ctx: &Wake) {
 		let Some(mut parser) = self.parser.take() else { return };
 		let (rope, old, g, ctx, epoch) = (r.clone(), self.tree.clone(), self.g.clone(), ctx.clone(), self.epoch);
 		let (tx, rx) = mpsc::channel();
@@ -449,14 +450,14 @@ impl Syntax {
 			};
 			drop((rope, old));
 			let _ = tx.send(Done { parser, tree, hl, epoch });
-			ctx.request_repaint();
+			ctx.now();
 			drop(g);       // after the parser and the trees: the library is last
 		});
 	}
 
 	// Called every frame with the bytes on screen: starts or collects parses, and makes sure the colors cover `want`.
 	// Cheap when nothing changed. Returns the colors (they may be a parse behind).
-	pub fn update(&mut self, r: &Rope, want: Range<usize>, ctx: &egui::Context) -> &Hl {
+	pub fn update(&mut self, r: &Rope, want: Range<usize>, ctx: &Wake) -> &Hl {
 		self.collect();
 		let len = r.len_bytes();
 		if self.broken || len > MAX_BYTES || want.len() > MAX_VISIBLE {
@@ -491,31 +492,30 @@ impl Syntax {
 
 // ---------------------------------------------------------------- drawing
 
+// `len` bytes of text in one color
+pub fn run(font: &Font, len: usize, color: Rgba) -> TextRun {
+	TextRun { len, font: font.clone(), color: color.into(), background_color: None, underline: None, strikethrough: None }
+}
+
 // One row of text as colored runs, tabs drawn as `tab` spaces. `base` is the document byte where `text` starts.
 // None when nothing in it has a color (the plain layout is cheaper then).
-pub fn job(text: &str, base: usize, hl: &Hl, font: &FontId, default: Color32, pal: &Palette, tab: usize) -> Option<LayoutJob> {
+pub fn job(text: &str, base: usize, hl: &Hl, font: &Font, default: Rgba, pal: &Palette, tab: usize) -> Option<(String, Vec<TextRun>)> {
 	let group_at = |i: usize| hl.group_at(base + i);
 	if text.is_empty() || !text.char_indices().any(|(i, _)| group_at(i) != 0) {
 		return None;
 	}
-	fn flush(job: &mut LayoutJob, run: &mut String, g: u8, font: &FontId, default: Color32, pal: &Palette) {
-		if !run.is_empty() {
-			let color = if g == 0 { default } else { pal[g as usize - 1] };
-			job.append(run, 0.0, TextFormat::simple(font.clone(), color));
-			run.clear();
-		}
-	}
-	let (mut job, mut run, mut cur) = (LayoutJob::default(), String::new(), 0u8);
+	let (mut out, mut runs, mut cur) = (String::new(), Vec::<TextRun>::new(), None);
 	for (i, c) in text.char_indices() {
 		let g = group_at(i);
-		if g != cur {
-			flush(&mut job, &mut run, cur, font, default, pal);
-			cur = g;
+		if cur != Some(g) {
+			cur = Some(g);
+			runs.push(run(font, 0, if g == 0 { default } else { pal[g as usize - 1] }));
 		}
-		if c == '\t' { run.extend(std::iter::repeat_n(' ', tab)) } else { run.push(c) }
+		let before = out.len();
+		if c == '\t' { out.extend(std::iter::repeat_n(' ', tab)) } else { out.push(c) }
+		runs.last_mut().expect("pushed above").len += out.len() - before;
 	}
-	flush(&mut job, &mut run, cur, font, default, pal);
-	Some(job)
+	Some((out, runs))
 }
 
 #[cfg(test)]

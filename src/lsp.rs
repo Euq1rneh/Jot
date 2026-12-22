@@ -1,12 +1,13 @@
 // Language servers (LSP). A server is a program (rust-analyzer, clangd, pyright, ...) that Jot talks to over its
 // stdin and stdout with JSON-RPC. It is told what the open files hold, and answers with diagnostics, definitions, ...
 //
-//   <config>/servers.jot     lsp rs rust-analyzer                    one line per server: extensions, then the command
-//                            lsp py,pyi pyright-langserver --stdio   (`ext:languageId` when the id is not the usual one)
-//                            lsp lua lua-language-server --socket={port}   a `{port}` in the command: the server listens on a socket;
-//                                                                    Jot picks a free port, starts it and connects
-//                            lsp gd tcp://127.0.0.1:6005             connects to a server that is already running
-//                            lsp gd markers=project.godot,.git tcp://...   where this server's project root is (before the command)
+//   <config>/servers.lua returns a table with one entry per server (config.rs reads it):
+//     { ext = "rs", cmd = "rust-analyzer" }
+//     { ext = { "py", "pyi" }, cmd = "pyright-langserver --stdio" }    ("ext:languageId" when the id is not the usual one)
+//     { ext = "lua", cmd = "lua-language-server --socket={port}" }     a `{port}` in the command: the server listens on a socket;
+//                                                                      Jot picks a free port, starts it and connects
+//     { ext = "gd", cmd = "tcp://127.0.0.1:6005" }                     connects to a server that is already running
+//     { ext = "gd", cmd = "tcp://...", markers = { "project.godot" } } where this server's project root is
 //
 // A server starts when the first file it handles is shown, with the nearest folder above that file that has a
 // .git, Cargo.toml, ... as its root. Only text held in a rope is followed: a memory-mapped large file never is.
@@ -17,7 +18,7 @@
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-// ponytail: one server per line of servers.jot with one root (the first file's); a server that died stays dead
+// ponytail: one server per entry of servers.lua with one root (the first file's); a server that died stays dead
 // until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
@@ -35,9 +36,10 @@ use ropey::Rope;
 use serde_json::{json, Value};
 
 use crate::buffer::{Buffer, Change};
+use crate::wake::Wake;
 
-pub const SERVERS_FILE: &str = "servers.jot";
-pub const LOG_FILE: &str = "lsp.log";   // set lsplog: next to servers.jot
+pub const SERVERS_FILE: &str = "servers.lua";
+pub const LOG_FILE: &str = "lsp.log";   // set lsplog: next to servers.lua
 pub const LSP_DIR: &str = "lsp";       // in Jot's folder: the servers can live here (see path_dirs)
 const LISTEN_WAIT: Duration = Duration::from_secs(15);   // how long a server that listens on a socket gets to start listening
 const STOP_WAIT: Duration = Duration::from_millis(400);   // how long a server gets to exit by itself before it is killed
@@ -302,7 +304,7 @@ impl Server {
 	// `extra`: folders searched for the command before the system's PATH
 	// Three ways to reach a server: its stdin and stdout (the usual one); a socket it listens on, when the command has a
 	// `{port}` in it (Jot starts it, then connects); `tcp://host:port` as the command (Jot only connects).
-	fn spawn(cmd: &str, root: &Path, extra: &[PathBuf], ctx: Option<egui::Context>) -> io::Result<Self> {
+	fn spawn(cmd: &str, root: &Path, extra: &[PathBuf], ctx: Option<Wake>) -> io::Result<Self> {
 		let cmd = cmd.trim();
 		let tail = Arc::new(Tail::default());
 		if let Some(addr) = cmd.strip_prefix("tcp://") {
@@ -358,14 +360,14 @@ impl Server {
 		Self::start_threads(Some(child), tail, stdout, stdin, None, ctx, name)
 	}
 
-	fn wire(child: Option<Child>, tail: Arc<Tail>, sock: TcpStream, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+	fn wire(child: Option<Child>, tail: Arc<Tail>, sock: TcpStream, ctx: Option<Wake>, name: String) -> io::Result<Self> {
 		let (r, end) = (sock.try_clone()?, sock.try_clone()?);
 		Self::start_threads(child, tail, r, sock, Some(end), ctx, name)
 	}
 
 	// `end`: a socket is closed when the writer is done, so the reader (and the server) see the end of it
 	fn start_threads(child: Option<Child>, tail: Arc<Tail>, r: impl Read + Send + 'static, mut w: impl Write + Send + 'static,
-		end: Option<TcpStream>, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+		end: Option<TcpStream>, ctx: Option<Wake>, name: String) -> io::Result<Self> {
 		let log = Arc::new(Log::default());
 		let (tx, wrx) = mpsc::channel::<Out>();
 		let wlog = log.clone();
@@ -386,7 +388,7 @@ impl Server {
 		std::thread::spawn(move || {
 			let wake = || {
 				if let Some(c) = &ctx {
-					c.request_repaint();
+					c.now();
 				}
 			};
 			read_frames(BufReader::new(r), |v| {
@@ -504,7 +506,7 @@ impl Drop for Server {
 	}
 }
 
-// ---------------------------------------------------------------- the servers of servers.jot
+// ---------------------------------------------------------------- the servers of servers.lua
 
 struct Cfg {
 	exts: Vec<(String, String)>,       // (extension or whole file name, language id), lowercase
@@ -539,31 +541,49 @@ fn default_lang(ext: &str) -> String {
 	}.to_owned()
 }
 
-// `lsp rs,rsx rust-analyzer`, `lsp gd markers=project.godot,.git tcp://127.0.0.1:6005`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`; `#` starts a comment
-fn parse_servers(text: &str) -> Vec<Cfg> {
-	text.lines().filter_map(|l| {
-		let l = l.split('#').next().unwrap_or("").trim();
-		let (key, rest) = l.split_once(char::is_whitespace)?;
-		if key != "lsp" {
-			return None;
-		}
-		let (exts, mut cmd) = rest.trim().split_once(char::is_whitespace)?;
-		let mut markers = Vec::new();
-		while let Some(m) = cmd.trim_start().strip_prefix("markers=") {
-			let (list, after) = m.split_once(char::is_whitespace).unwrap_or((m, ""));
-			markers.extend(list.split(',').filter(|m| !m.is_empty()).map(str::to_owned));
-			cmd = after;
-		}
-		let exts: Vec<(String, String)> = exts.split(',').filter(|e| !e.is_empty()).map(|e| {
+// a server as the configuration names it: exts are "rs" or "ts:typescript" (with the language id)
+#[derive(Debug)]
+pub struct ServerDef {
+	pub exts: Vec<String>,
+	pub cmd: String,
+	pub markers: Vec<String>,
+}
+
+impl From<ServerDef> for Cfg {
+	fn from(s: ServerDef) -> Self {
+		let exts = s.exts.iter().map(|e| {
 			let e = e.trim_start_matches('.').to_lowercase();
 			match e.split_once(':') {
 				Some((x, lang)) => (x.to_owned(), lang.to_owned()),
 				None => (e.clone(), default_lang(&e)),
 			}
 		}).collect();
-		let cmd = cmd.trim();
-		(!exts.is_empty() && !cmd.is_empty()).then(|| Cfg { exts, cmd: cmd.to_owned(), markers })
-	}).collect()
+		Cfg { exts, cmd: s.cmd, markers: s.markers }
+	}
+}
+
+// A line of the old servers.jot (config/migrate.rs, and the tests): `lsp rs,rsx rust-analyzer`,
+// `lsp gd markers=project.godot,.git tcp://127.0.0.1:6005`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`
+pub fn parse_server(line: &str) -> Option<ServerDef> {
+	let (key, rest) = line.trim().split_once(char::is_whitespace)?;
+	if key != "lsp" {
+		return None;
+	}
+	let (exts, mut cmd) = rest.trim().split_once(char::is_whitespace)?;
+	let mut markers = Vec::new();
+	while let Some(m) = cmd.trim_start().strip_prefix("markers=") {
+		let (list, after) = m.split_once(char::is_whitespace).unwrap_or((m, ""));
+		markers.extend(list.split(',').filter(|m| !m.is_empty()).map(str::to_owned));
+		cmd = after;
+	}
+	let exts: Vec<String> = exts.split(',').filter(|e| !e.is_empty()).map(str::to_owned).collect();
+	let cmd = cmd.trim();
+	(!exts.is_empty() && !cmd.is_empty()).then(|| ServerDef { exts, cmd: cmd.to_owned(), markers })
+}
+
+#[cfg(test)]
+fn parse_servers(text: &str) -> Vec<Cfg> {
+	text.lines().filter_map(|l| parse_server(l.split('#').next()?)).map(Cfg::from).collect()
 }
 
 enum Slot {
@@ -586,7 +606,7 @@ pub struct Lsp {
 	slots: Vec<Slot>,                  // one per cfg
 	docs: HashMap<String, Doc>,        // by key(path)
 	queued: Vec<Event>,                // for the next poll
-	ctx: Option<egui::Context>,        // so the reader threads can wake the window
+	ctx: Option<Wake>,        // so the reader threads can wake the window
 	dir: PathBuf,                      // <config>/lsp
 	log_file: Option<PathBuf>,         // set lsplog: where the messages to and from the servers are written
 }
@@ -676,17 +696,17 @@ fn change_json(c: &Change) -> Value {
 }
 
 impl Lsp {
-	pub fn set_ctx(&mut self, ctx: &egui::Context) {
+	pub fn set_ctx(&mut self, ctx: &Wake) {
 		if self.ctx.is_none() {
 			self.ctx = Some(ctx.clone());
 		}
 	}
 
-	// (Re)read servers.jot; running servers are stopped. Returns how many servers it names.
-	pub fn load(&mut self, config_dir: &Path) -> usize {
+	// Use these servers from now on; running ones are stopped. Returns how many there are.
+	pub fn load(&mut self, config_dir: &Path, servers: Vec<ServerDef>) -> usize {
 		self.stop_all();
 		self.dir = config_dir.join(LSP_DIR);
-		self.cfgs = parse_servers(&std::fs::read_to_string(config_dir.join(SERVERS_FILE)).unwrap_or_default());
+		self.cfgs = servers.into_iter().map(Cfg::from).collect();
 		self.slots = self.cfgs.iter().map(|_| Slot::Off).collect();
 		self.cfgs.len()
 	}
@@ -730,7 +750,7 @@ impl Lsp {
 			});
 			let _ = tx.send(made.map_err(|e| e.to_string()));
 			if let Some(c) = ctx {
-				c.request_repaint();
+				c.now();
 			}
 		});
 		self.slots[slot] = Slot::Starting(rx);
@@ -838,7 +858,7 @@ impl Lsp {
 		let k = key(path);
 		let Some(d) = self.docs.get(&k).filter(|d| d.open) else {
 			return Err(match self.cfg_for(path) {
-				None => "no language server for this file (see servers.jot)".to_owned(),
+				None => "no language server for this file (see servers.lua)".to_owned(),
 				Some(_) => "this file is not followed by its language server yet (:lsp shows why)".to_owned(),
 			});
 		};
@@ -866,7 +886,7 @@ impl Lsp {
 
 	// one line about the server of a file, for :lsp
 	pub fn status(&self, path: &str) -> String {
-		let Some((slot, _)) = self.cfg_for(path) else { return "no language server for this file (servers.jot)".to_owned() };
+		let Some((slot, _)) = self.cfg_for(path) else { return "no language server for this file (servers.lua)".to_owned() };
 		let name = self.cfgs[slot].name();
 		match &self.slots[slot] {
 			Slot::Off => format!("{name}: not started yet"),

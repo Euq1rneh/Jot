@@ -19,9 +19,9 @@ fn syntax_is_a_setting_a_command_and_colors() {
 	j.run(":syntax nonsense");
 	assert!(j.cmd.starts_with("E: Wrong argument"));
 	j.run(":color keyword 112233");
-	assert_eq!(j.theme.syntax[0], egui::Color32::from_rgb(0x11, 0x22, 0x33));
+	assert_eq!(j.theme.syntax[0], rgb(0x11, 0x22, 0x33));
 	j.run(":color function 445566");
-	assert_eq!(j.theme.syntax[syntax::GROUPS.iter().position(|g| *g == "function").unwrap()], egui::Color32::from_rgb(0x44, 0x55, 0x66));
+	assert_eq!(j.theme.syntax[syntax::GROUPS.iter().position(|g| *g == "function").unwrap()], rgb(0x44, 0x55, 0x66));
 	j.run(":color nonsense 112233");
 	assert!(j.cmd.starts_with("E: Unknown color element"));
 	// a pack dropped into the config folder shows up in :syntax
@@ -104,49 +104,6 @@ fn buffers_open_switch_and_close() {
 }
 
 #[test]
-fn the_current_tab_flows_into_the_text_box() {
-	let dir = std::env::temp_dir().join("jot_buffers_test");
-	fs::create_dir_all(&dir).unwrap();
-	fs::write(dir.join("a.txt"), "a\n").unwrap();
-	fs::write(dir.join("b.txt"), "b\n").unwrap();
-	let mut j = new_jot();
-	j.work_dir = dir.to_string_lossy().replace('\\', "/");
-	j.run(":e a.txt");
-	j.run(":e b.txt");
-	let ctx = egui::Context::default();
-	let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
-	let mut out = ctx.run_ui(input, |ui| {
-		egui::Panel::top("tabs").show(ui, |ui| { j.draw_tabs(ui); });
-	});
-	out.textures_delta.clear();
-	let rect_of = |fill: egui::Color32| out.shapes.iter().find_map(|s| match &s.shape {
-		egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
-		_ => None,
-	});
-	let (open, closed) = (rect_of(j.theme.background).unwrap(), rect_of(j.theme.cborder).unwrap());
-	assert!(open.height() > closed.height());                  // the current tab reaches further down
-	assert_eq!(open.min.y, closed.min.y);
-	assert!(open.min.x > closed.min.x);                        // b.txt is the second tab, and the current one
-	// own colors for the tabs, and "default" gives the old ones back
-	j.run(":color tab 111111");
-	j.run(":color tabselected 222222");
-	let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
-	let mut out = ctx.run_ui(input, |ui| {
-		egui::Panel::top("tabs").show(ui, |ui| { j.draw_tabs(ui); });
-	});
-	out.textures_delta.clear();
-	let has = |c: egui::Color32| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == c));
-	assert!(has(egui::Color32::from_rgb(0x11, 0x11, 0x11)) && has(egui::Color32::from_rgb(0x22, 0x22, 0x22)));
-	j.run(":color tab default");
-	j.run(":color modeedit 112233");
-	assert_eq!(j.theme.modeedit, egui::Color32::from_rgb(0x11, 0x22, 0x33));
-	j.run(":color tabselected default");
-	assert!(j.theme.tab.is_none() && j.theme.tabselected.is_none());
-	j.run(":color font default");
-	assert!(j.cmd.starts_with("E:"));
-}
-
-#[test]
 fn autosave_and_swap_intervals_are_bounded() {
 	let mut j = new_jot();
 	j.run(":set autosave");
@@ -182,19 +139,51 @@ fn keys_are_parsed_mapped_and_applied() {
 	j.map_cmd("ctrl+shift+s :w");
 	let n = j.keymap.len();
 	assert_eq!(j.keymap.iter().filter(|k| key_label(&k.0) == "ctrl+s").count(), 1);
-	assert!(j.keymap[0].0.modifiers.shift, "the shortcut that asks for Shift is checked first");
+	let at = |key: &str| j.keymap.iter().position(|k| key_label(&k.0) == key).unwrap();
+	assert!(at("ctrl+shift+s") < at("ctrl+s"), "the shortcut that asks for Shift is checked first");
 	j.map_cmd("ctrl+s");
 	assert_eq!(j.cmd, "ctrl+s :wa<CR>");
 	j.map_cmd("s :w");
 	assert!(j.cmd.starts_with("E: bad key s"));
 	j.apply_key(":e ");                                         // no <CR>: waits in the command bar
-	assert!(j.mode == Mode::Command && j.cmd == ":e " && j.caret_end);
+	assert!(j.mode == Mode::Command && j.cmd == ":e ");
 	j.apply_key(":pwd<CR>");                                    // with <CR>: runs
 	assert!(j.mode == Mode::Edit && !j.cmd.is_empty());
 	j.run(":unmap ctrl+shift+s");
 	assert_eq!(j.keymap.len(), n - 1);
 	j.run(":mapclear");
 	assert!(j.keymap.is_empty());
+}
+
+#[test]
+fn chords_are_parsed_and_mapped() {
+	let mut j = new_jot();
+	let n = j.keymap.len();
+	let text = |j: &Jot, key: &str| j.keymap.iter().find(|k| key_label(&k.0) == key).map(|k| k.1.clone());
+	assert_eq!(j.host("map", "Ctrl+Shift+G  a", ":! git add .<CR>"), None);
+	j.run(":map ctrl+k ctrl+b shift+c :e x : y");
+	j.run(":map ctrl+k slash /");
+	assert_eq!(j.cmd, "");
+	assert_eq!(text(&j, "ctrl+shift+g a").unwrap(), ":! git add .<CR>");
+	assert_eq!(text(&j, "ctrl+k ctrl+b shift+c").unwrap(), ":e x : y");
+	assert_eq!(text(&j, "ctrl+k slash").unwrap(), "/");
+	j.run(":map ctrl+shift+g a");                               // shows it
+	assert_eq!(j.cmd, "ctrl+shift+g a :! git add .<CR>");
+	// what worked before chords
+	j.run(":map ctrl+l :e a :b");
+	j.run(":map ctrl+j some text");
+	assert_eq!((text(&j, "ctrl+l").unwrap().as_str(), text(&j, "ctrl+j").unwrap().as_str()), (":e a :b", "some text"));
+	// a shortcut and the start of a chord exclude each other
+	assert_eq!(j.host("map", "ctrl+s a", ":w<CR>").unwrap(), "ctrl+s is a shortcut, so it cannot start ctrl+s a (:unmap ctrl+s first)");
+	assert!(j.host("map", "ctrl+shift+g", ":w<CR>").unwrap().starts_with("ctrl+shift+g starts the chord ctrl+shift+g a,"));
+	assert_eq!(j.host("map", "ctrl+shift+g a", ":w<CR>"), None);   // the same chord is replaced
+	assert_eq!(j.keymap.len(), n + 5);
+	j.run(":unmap ctrl+shift+g a");
+	assert_eq!(j.host("map", "ctrl+shift+g", ":w<CR>"), None);
+	for (bad, says) in [("ctrl+shift+g+a", ": write ctrl+shift+g a for"), ("ctrl+g+shift+a", ": write ctrl+g shift+a for"), ("a ctrl+b", "needs ctrl or alt"), ("ctrl+k nokey", "needs ctrl or alt"), ("ctrl++", "needs ctrl or alt"), ("", "needs ctrl or alt")] {
+		let e = j.host("map", bad, ":w<CR>").unwrap();
+		assert!(e.starts_with(&format!("bad key {bad}:")) && e.contains(says), "{e}");
+	}
 }
 
 #[test]
@@ -237,138 +226,227 @@ fn files_from_a_later_jot_open_as_buffers() {
 	j.inbox = Some(rx);
 	tx.send(vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]).unwrap();
 	tx.send(vec![a.to_string_lossy().into_owned()]).unwrap();   // already open: it is only switched to
-	let ctx = egui::Context::default();
-	let mut out = ctx.run_ui(Default::default(), |ui| j.open_incoming(ui));
-	out.textures_delta.clear();
+	assert!(j.open_incoming() && !j.open_incoming());
 	assert_eq!(j.docs.len(), 2);
 	assert!(j.ed.buf.slice_string(0, 9) == "one");
 	assert!(j.filename.ends_with("a.txt") && j.docs.iter().flatten().any(|d| d.filename.ends_with("b b.txt")));
 }
 
-#[test]
-fn the_start_screen_shows_until_something_is_typed_or_opened() {
-	let dir = std::env::temp_dir().join("jot_splash_test");
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	let mut j = new_jot();
-	j.config_dir = dir.clone();
-	j.start_screen(false);
-	assert!(!j.splash, "a file was given: no start screen");
-	j.start_screen(true);
-	assert!(j.splash && j.splash_text == DEFAULT_SPLASH);
-	let ctx = egui::Context::default();
-	let texts = |j: &mut Jot, ctx: &egui::Context| {
-		let mut out = ctx.run_ui(Default::default(), |ui| j.draw_edit_area(ui));
-		out.textures_delta.clear();
-		out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(_))).count()
-	};
-	assert!(texts(&mut j, &ctx) >= DEFAULT_SPLASH.lines().count(), "the text is painted");
-	std::fs::write(dir.join(SPLASH_FILE), "my own\nscreen {version}").unwrap();   // customized
-	j.start_screen(true);
-	assert_eq!(j.splash_text, "my own\nscreen {version}");
-	let on = texts(&mut j, &ctx);
-	j.splash = false;
-	assert_eq!(on - texts(&mut j, &ctx), 2, "two lines of text more than without it");
-	j.splash = true;
-	j.ed.insert("x");                                                 // typing ends it
-	texts(&mut j, &ctx);
-	assert!(!j.splash);
-	j.run(":set nosplash");
-	j.start_screen(true);
-	assert!(!j.splash);
-	j.run(":set splash");
-	j.ed.load(Buffer::new());
-	j.start_screen(true);
-	assert!(j.splash);
-	j.run(":e some_new_file.txt");                                    // opening ends it, even for a file that does not exist yet
-	texts(&mut j, &ctx);
-	assert!(!j.splash);
-}
-
 // run a command line and wait for its job to finish (what the frame loop does)
 fn run_and_wait(j: &mut Jot, line: &str) {
 	j.run(line);
-	let ctx = egui::Context::default();
-	for _ in 0..500 {
-		if j.shell_job.is_none() {
+	let ctx = Wake::default();
+	for _ in 0..1000 {
+		j.poll_shell(&ctx);
+		j.poll_terminals();
+		if j.shell_job.is_none() && j.term().is_none_or(|t| t.exit().is_some()) {
 			return;
 		}
-		j.poll_shell(&ctx);
 		std::thread::sleep(Duration::from_millis(10));
 	}
 	panic!("the command did not finish");
 }
 
-#[test]
-#[cfg(unix)]
-fn bang_shows_the_output_in_a_buffer_and_r_bang_inserts_it() {
-	let mut j = new_jot();
-	j.work_dir = std::env::temp_dir().to_string_lossy().into_owned();
-	run_and_wait(&mut j, ":!echo one; echo two 1>&2; exit 3");
-	assert_eq!(j.ed.buf.slice_string(0, 999), "$ echo one; echo two 1>&2; exit 3\none\ntwo\n[exit code 3]\n");
-	assert!(j.filename == NO_NAME && !j.dirty && j.docs.len() == 1, "the empty buffer you start with is filled");
-	assert_eq!(j.doc_name(0), "[Output]");
-	let before = j.ed.buf.slice_string(0, 999);
-	j.ed.insert("typed");
-	j.run(":%s/one/ONE/");
-	assert_eq!(j.ed.buf.slice_string(0, 999), before, "the output buffer cannot be edited");
-	assert!(j.ed.readonly);
-	j.dirty = true;                                  // it never counts as unsaved work
-	assert!(!j.any_dirty());
-	j.run(":wa");
-	assert!(j.cmd.is_empty() || !j.cmd.starts_with("E:"), "{}", j.cmd);
-	j.dirty = false;
-	run_and_wait(&mut j, ":!!");                                   // the last command again
-	assert_eq!(j.docs.len(), 1);
-	run_and_wait(&mut j, ":!printf 'x\\ny\\n'");
-	assert!(j.ed.buf.slice_string(0, 999).ends_with("x\ny\n"));
-	// another buffer, then back: the output buffer is reused, not a new one each time
-	j.run(":e other_buffer.txt");
-	assert_eq!(j.docs.len(), 2);
-	run_and_wait(&mut j, ":!echo again");
-	assert_eq!((j.docs.len(), j.cur), (2, 0));
-	assert!(j.ed.buf.slice_string(0, 999).contains("again"));
-	j.run(":e");                                                    // in the output buffer: run it again
-	assert!(j.shell_job.is_some());
-	let ctx = egui::Context::default();
-	while j.shell_job.is_some() { j.poll_shell(&ctx); }
-	// :r ! puts the output below the caret's line
-	j.run(":b 2");
-	j.ed.load(Buffer::from_text("first\nlast"));
-	j.ed.jump_to(0);
-	run_and_wait(&mut j, ":r !printf 'a\\nb\\n'");
-	assert_eq!(j.ed.buf.slice_string(0, 99), "first\na\nb\nlast");
-	// saved under a name, the output buffer is an ordinary file and the next :! makes a new one
-	let p = std::env::temp_dir().join("jot_output_saved.txt");
-	j.run(":b 1");
-	j.run(&format!(":w {}", p.display()));
-	assert!(p.exists() && j.output_index().is_none());
-	run_and_wait(&mut j, ":!echo new");
-	assert_eq!(j.docs.len(), 3);
+fn term_text(j: &Jot) -> String {
+	j.term().expect("a terminal has the keyboard").text()
 }
 
 #[test]
 #[cfg(unix)]
-fn output_shows_up_while_the_command_still_runs() {
+fn bang_runs_in_the_panel_and_r_bang_inserts_the_output() {
 	let mut j = new_jot();
-	j.run(":!echo a$((1+1)); sleep 1; echo b$((2+2))");
-	let ctx = egui::Context::default();
+	j.work_dir = std::env::temp_dir().to_string_lossy().into_owned();
+	j.ed.load(Buffer::from_text("first\nlast"));
+	run_and_wait(&mut j, ":!echo one; echo two 1>&2; test -t 1 && echo tty; exit 3");
+	assert_eq!(term_text(&j), "one\ntwo\ntty\n[exit code 3]\n");
+	assert!(j.cmd.contains(": exit code 3 (Enter goes on"), "{}", j.cmd);
+	assert!(j.docs.len() == 1 && j.ed.buf.len_chars() == 10, "the text is not touched");
+	assert!(j.panel.focused().unwrap().title().starts_with("1 !echo one"));
+	run_and_wait(&mut j, ":!!");                                   // the last command again, in the same place
+	assert_eq!((j.panel.panes.len(), term_text(&j).as_str()), (1, "one\ntwo\ntty\n[exit code 3]\n"));
+	run_and_wait(&mut j, ":!echo again");
+	assert_eq!((j.panel.panes.len(), term_text(&j).as_str()), (1, "again\n"));
+	j.run("/ag");
+	assert_eq!(j.term().unwrap().selected_text().as_deref(), Some("ag"));
+	j.run("/nothing");
+	assert!(j.cmd.starts_with("E:"), "{}", j.cmd);
+	run_and_wait(&mut j, ":e");                                     // in a terminal: run it again
+	assert_eq!(term_text(&j), "again\n");
+	// :w saves what the terminal shows, under a name that has to be given; the file of the text is another matter
+	let p = std::env::temp_dir().join("jot_terminal_saved.txt");
+	let mine = std::env::temp_dir().join("jot_not_the_terminal.txt").to_string_lossy().into_owned();
+	j.filename = mine.clone();
+	j.run(&format!(":w {}", p.display()));
+	assert_eq!(fs::read_to_string(&p).unwrap(), "again\n");
+	assert!(j.term().is_some() && j.filename == mine);
+	j.run(":w");
+	assert!(j.cmd.starts_with("E:") && !Path::new(&mine).exists());
+	let _ = fs::remove_file(&p);
+	// back in the text: :r ! puts the output below the caret's line
+	j.panel.focus = false;
+	j.ed.jump_to(0);
+	run_and_wait(&mut j, ":r !printf 'a\\nb\\n'");
+	assert_eq!(j.ed.buf.slice_string(0, 99), "first\na\nb\nlast");
+}
+
+#[test]
+#[cfg(unix)]
+fn the_panel_holds_several_terminals_and_is_toggled() {
+	fn on_screen(j: &Jot) -> Vec<usize> {
+		j.panel.visible().map(|p| p.n).collect()
+	}
+	let focused = |j: &Jot| j.panel.focused().map(|p| p.n);
+	let mut j = new_jot();
+	j.run(":term");                                                 // the first time it starts a shell
+	assert_eq!((on_screen(&j), focused(&j)), (vec![1], Some(1)));
+	j.run(":!sleep 30");
+	run_and_wait(&mut j, ":!echo next");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![1, 2, 3], Some(3)), "those that run are left alone");
+	run_and_wait(&mut j, ":!echo more");
+	assert_eq!(on_screen(&j), [1, 2, 3], "one that ended is used again");
+	j.run(":term");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![], None));
+	assert!(j.panel.panes.len() == 3 && j.panel.get(2).unwrap().term.exit().is_none(), "what is hidden goes on");
+	j.run(":term");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![1, 2, 3], Some(3)), "all of them are back");
+	j.run(":term 2");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![1, 3], Some(3)));
+	j.run(":term");
+	j.run(":term");
+	assert_eq!(on_screen(&j), [1, 3], "one that was hidden by itself stays hidden");
+	j.run(":term");
+	j.run(":term 2");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![2], Some(2)), "only the one that was asked for");
+	j.run(":e");
+	assert!(j.cmd.starts_with("E: a command is still running"));
+	j.run(":q");                                                     // stops it, and it was the last one on screen
+	assert!(!j.close && j.docs.len() == 1 && j.panel.panes.len() == 2 && focused(&j).is_none());
+	j.run(":term");
+	assert_eq!(on_screen(&j), [1, 3], "with nothing to bring back, all come");
+	j.run(":term 5");
+	j.run(":term new");
+	assert_eq!((on_screen(&j), focused(&j)), (vec![1, 2, 3, 5], Some(2)), "the lowest free number");
+	j.panel.step(true);
+	assert_eq!(focused(&j), Some(3));
+	j.panel.step(false);
+	j.panel.step(false);
+	j.panel.step(false);
+	assert_eq!(focused(&j), Some(1), "it stops at the end");
+	j.run(":e other_buffer.txt");
+	assert!(focused(&j).is_none() && on_screen(&j).len() == 4, "a file is opened in the text, and gets the keyboard");
+	j.run(":!");
+	assert_eq!(focused(&j), Some(1), ":! goes to the first shell");
+	j.term().unwrap().input("exit\r");
 	let t = Instant::now();
-	while !j.ed.buf.slice_string(0, 999).contains("a2") {
-		assert!(t.elapsed() < Duration::from_millis(900), "nothing arrived before the command ended");
-		j.poll_shell(&ctx);
+	while j.panel.get(1).is_some() {
+		assert!(t.elapsed() < Duration::from_secs(10), "the shell did not end");
+		j.poll_terminals();
 		std::thread::sleep(Duration::from_millis(10));
 	}
-	assert!(j.shell_job.is_some() && !j.ed.buf.slice_string(0, 999).contains("b4"));
-	assert_eq!(j.ed.caret, j.ed.buf.len_chars(), "the caret follows the end");
-	while j.shell_job.is_some() { j.poll_shell(&ctx); std::thread::sleep(Duration::from_millis(10)); }
-	assert_eq!(j.ed.buf.slice_string(0, 999), "$ echo a$((1+1)); sleep 1; echo b$((2+2))\na2\nb4\n");
-	// Esc: what came so far stays, and a note says it was stopped
-	j.run(":!echo k$((1+1)); sleep 30");
+	assert!(focused(&j) == Some(2) && j.cmd.starts_with("shell 1 ended"), "its neighbor gets the keyboard");
+	for bad in [":term x", ":term 0", ":set termsize 0"] {
+		j.run(bad);
+		assert!(j.cmd.starts_with("E:"), "{bad}");
+	}
+	j.run(":set termsize 20");
+	assert_eq!(j.panel.rows, 20);
+}
+
+#[test]
+#[cfg(unix)]
+fn terminals_are_cycled_and_killed_and_go_on_with_a_shell() {
+	let mut j = new_jot();
+	let state = |j: &Jot| (j.panel.visible().map(|p| p.n).collect::<Vec<_>>(), j.panel.focused().map(|p| p.n));
+	j.run(":term");
+	j.run(":term");
+	run_and_wait(&mut j, ":!printf 'one\\ntwo'");                    // the panel was closed: only this one shows
+	assert_eq!(state(&j), (vec![2], Some(2)));
+	j.panel.cycle(true);
+	assert_eq!(state(&j), (vec![1], Some(1)), "wraps around, and shows the one that was hidden");
+	j.panel.cycle(false);
+	assert_eq!(state(&j), (vec![2], Some(2)));
+	// a shell takes over from the command, below its output
+	j.go_on();
+	j.term().unwrap().input("echo $((40+2))\r");
 	let t = Instant::now();
-	while !j.ed.buf.slice_string(0, 999).contains("k2") && t.elapsed() < Duration::from_secs(2) { j.poll_shell(&ctx); std::thread::sleep(Duration::from_millis(10)); }
-	j.cancel_shell();
-	assert!(j.ed.buf.slice_string(0, 999).ends_with("k2\n[stopped]\n"));
+	while !term_text(&j).lines().any(|l| l.trim() == "42") {
+		assert!(t.elapsed() < Duration::from_secs(10), "{}", term_text(&j));
+		j.poll_terminals();
+		std::thread::sleep(Duration::from_millis(10));
+	}
+	assert!(term_text(&j).starts_with("one\ntwo\n"), "{}", term_text(&j));
+	run_and_wait(&mut j, ":!echo next");
+	assert_eq!(state(&j), (vec![2, 3], Some(3)), "it is a shell now, and left alone");
+	j.run(":kill");
+	assert_eq!((state(&j), j.cmd.as_str()), ((vec![2], Some(2)), "terminal 3 closed"));
+	j.panel.focus = false;
+	j.run(":kill");
+	assert_eq!((state(&j), j.panel.panes.len()), ((vec![], None), 1), "from the text: the last one used");
+	j.run(":kill");
+	assert!(j.cmd.starts_with("no terminal") && j.panel.panes.len() == 1);
+	j.run(":kill 7");
+	assert!(j.cmd.starts_with("E:"));
+	j.run(":term full");
+	j.run(":kill all");
+	assert!(j.panel.panes.is_empty() && j.full.is_none() && j.docs.len() == 1 && !j.close);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_terminal_can_be_a_buffer() {
+	let mut j = new_jot();
+	j.ed.load(Buffer::from_text("text"));
+	run_and_wait(&mut j, ":term full echo one; exit 3");
+	assert_eq!((term_text(&j).as_str(), j.docs.len(), j.cur), ("one\n[exit code 3]\n", 2, 1));
+	assert!(!j.panel.is_visible() && j.doc_name(1) == "1 !echo one; exit 3 (exit code 3)", "{}", j.doc_name(1));
+	run_and_wait(&mut j, ":e");                                     // runs again, in its place
+	assert_eq!((term_text(&j).as_str(), j.docs.len(), j.panel.panes.len()), ("one\n[exit code 3]\n", 2, 1));
+	j.run(":r !echo no");
+	assert!(j.shell_job.is_none(), "there is no text to put it in");
+	// the panel is another matter: it opens below, and leaves the buffer alone
+	run_and_wait(&mut j, ":!echo two");
+	assert_eq!((term_text(&j).as_str(), j.panel.panes.len()), ("two\n", 2));
+	j.run(":term");
+	assert_eq!(term_text(&j), "one\n[exit code 3]\n", "without the panel the keyboard is in the buffer");
+	j.run(":term");
+	assert_eq!((j.panel.visible().count(), j.panel.focused().map(|p| p.n)), (1, Some(2)));
+	// out of the panel, and by its number
+	j.run(":term full 2");
+	assert!(j.docs.len() == 3 && j.full == Some(2) && !j.panel.is_visible());
+	j.run(":b 1");
+	assert!(j.term().is_none() && j.ed.buf.len_chars() == 4);
+	j.run(":term 1");
+	assert_eq!((j.cur, j.full), (1, Some(1)));
+	j.run(":bn");
+	j.run(":q");
+	assert!(!j.close && j.docs.len() == 2 && j.panel.get(2).is_none());
+	j.run(":wa");
+	assert!(!j.any_dirty() && !j.cmd.starts_with("E:"), "{}", j.cmd);
+	// a shell that ends takes its buffer along, wherever you are, and leaves a command that is being typed alone
+	for here in [true, false] {
+		j.run(":term full");
+		let n = j.full.unwrap();
+		let docs = j.docs.len();
+		j.term().unwrap().input("exit\r");
+		if !here { j.run(":b 1") }
+		j.set_mode(Mode::Command);
+		j.cmd = ":half".to_owned();
+		let t = Instant::now();
+		while j.panel.get(n).is_some() {
+			assert!(t.elapsed() < Duration::from_secs(10), "the shell did not end");
+			j.poll_terminals();
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert_eq!((j.docs.len(), j.cmd.as_str()), (docs - 1, ":half"));
+		j.set_mode(Mode::Edit);
+	}
+	assert!(j.cur == 0 && j.ed.buf.len_chars() == 4);
+	// the empty buffer you start with is used, and the last one quits
+	let mut j = new_jot();
+	run_and_wait(&mut j, ":term full echo hi");
+	assert_eq!(j.docs.len(), 1);
+	j.run(":q");
+	assert!(j.close);
 }
 
 #[test]
@@ -386,42 +464,55 @@ fn take_text_keeps_split_chars_and_line_endings_together() {
 
 #[test]
 #[cfg(unix)]
-fn the_output_buffer_is_ignored_by_write_and_quit_commands() {
+fn a_terminal_is_closed_by_wq_and_does_not_keep_jot_from_quitting() {
 	let mut j = new_jot();
 	run_and_wait(&mut j, ":!echo hi");
-	j.run(":e other_buffer.txt");
-	j.run(":b 1");                                   // the output buffer
-	j.run(":wq");                                    // closes, no error, no file name asked for
-	assert_eq!(j.docs.len(), 1);
-	assert!(!j.cmd.starts_with("E:"), "{}", j.cmd);
-	run_and_wait(&mut j, ":!echo again");
+	// :wa and autosave are about the files, also while a terminal has the keyboard
+	let p = std::env::temp_dir().join("jot_wa_beside_a_terminal.txt");
+	fs::write(&p, "old").unwrap();
+	j.filename = p.to_string_lossy().into_owned();
+	for (text, auto) in [("by hand", false), ("by itself", true)] {
+		j.ed.load(Buffer::from_text(text));
+		j.ed.buf.disk = buffer::stamp(&p);           // as if it had been opened
+		j.dirty = true;
+		if auto { j.autosave = Some(30); j.autosave_now() } else { j.run(":wa") }
+		assert_eq!((fs::read_to_string(&p).unwrap().as_str(), j.dirty), (text, false));
+		assert!(j.term().is_some() && !j.cmd.starts_with("E:"), "{}", j.cmd);
+	}
+	let _ = fs::remove_file(&p);
+	j.run(":wq");                                    // no file name asked for
+	assert!(j.panel.panes.is_empty() && !j.close && !j.cmd.starts_with("E:"), "{}", j.cmd);
+	j.run(":!sleep 30");
 	j.run(":qa");
-	assert!(j.close, "[Output] must not keep Jot from quitting");
+	assert!(j.close);
 }
 
 #[test]
 #[cfg(unix)]
-fn commands_can_be_stopped_and_are_not_run_from_sourced_files() {
+fn inserting_commands_can_be_stopped_and_nothing_runs_from_sourced_files() {
 	let mut j = new_jot();
-	j.run(":!sleep 30");
+	j.run(":r !sleep 30");
 	assert!(j.shell_job.is_some());
-	j.run(":!echo no");
+	j.run(":r !echo no");
 	assert!(j.cmd.starts_with("E: a command is still running"));
 	let t = Instant::now();
 	j.cancel_shell();
 	assert!(j.shell_job.is_none() && t.elapsed() < Duration::from_secs(2));
-	j.source_stack.push(PathBuf::from("settings.jot"));
-	j.run(":!echo no");
-	assert!(j.cmd.starts_with("E: a sourced file cannot run commands") && j.shell_job.is_none());
+	j.source_stack.push(PathBuf::from("settings.lua"));
+	for line in [":!echo no", ":!", ":term", ":term new", ":term 3", ":term full", ":term full echo no", ":kill", ":r !echo no"] {
+		j.run(line);
+		assert!(j.cmd.starts_with("E: a sourced file cannot run commands") && j.shell_job.is_none() && j.panel.panes.is_empty());
+	}
 	j.source_stack.clear();
-	j.run(":!");
+	j.last_shell.clear();
+	j.run(":!!");
+	assert!(j.cmd.starts_with("E: :!command"));
+	j.run(":r !");
 	assert!(j.cmd.starts_with("E: :!command"));
 	j.run(":r file.txt");
 	assert!(j.cmd.starts_with("E: :!command"));
-	j.run(":!nonexistent_command_xyz");                          // the shell reports it: a message in the output, not a crash
-	let ctx = egui::Context::default();
-	while j.shell_job.is_some() { j.poll_shell(&ctx); }
-	assert!(j.ed.buf.slice_string(0, 999).contains("[exit code 127]"));
+	run_and_wait(&mut j, ":!nonexistent_command_xyz");              // the shell reports it: a message in the terminal, not a crash
+	assert!(term_text(&j).contains("[exit code 127]"));
 }
 
 #[test]
@@ -532,6 +623,121 @@ fn autosave_writes_a_changed_named_file() {
 	assert_eq!(fs::read_to_string(dir.join("new.txt")).unwrap(), "Atext");
 }
 
+#[test]
+fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
+	let dir = std::env::temp_dir().join("jot_outside_test");
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	let (f, g) = (dir.join("f.txt"), dir.join("g.txt"));
+	let read = |p: &Path| fs::read_to_string(p).unwrap();
+	let edit = |j: &mut Jot, t: &str| {
+		j.ed.buf.edit(0, 0, t, 0, t.len(), buffer::EditKind::Other);
+		j.dirty = true;
+	};
+	fs::write(&f, "x\n").unwrap();
+	let mut j = new_jot();
+	j.config_dir = dir.join("cfg");
+	j.work_dir = slash_path(&dir);
+	j.run(":e f.txt");
+	for t in ["a", "b"] {                             // Jot's own saves are not outside changes
+		edit(&mut j, t);
+		j.run(":w");
+		assert!(!j.dirty, "{}", j.cmd);
+	}
+	assert_eq!(read(&f), "bax\n");
+
+	// every way to save refuses, and leaves the file, the text and the buffer alone
+	fs::write(&f, "from outside\n").unwrap();
+	edit(&mut j, "c");
+	j.autosave = Some(5);
+	for cmd in [":w", ":w f.txt", ":wq", ":wa", ":wqa", ":xa", "autosave"] {
+		j.cmd.clear();
+		if cmd == "autosave" { j.autosave_now() } else { j.run(cmd) }
+		assert!(j.cmd.starts_with("E: not saved, another program changed it") && j.cmd.ends_with("\"f.txt\""), "{cmd}: {}", j.cmd);
+		assert!(j.dirty && !j.close && j.docs.len() == 1, "{cmd}");
+		assert_eq!((read(&f).as_str(), j.ed.buf.slice_string(0, 99).as_str()), ("from outside\n", "cbax\n"), "{cmd}");
+	}
+	assert_eq!(j.autosave, Some(5), "autosave goes on for the other files");
+	j.run(":w g.txt");                                // a copy is fine, and does not count as saving f.txt
+	assert_eq!(read(&g), "cbax\n");
+	j.run(":w");
+	assert!(j.cmd.starts_with("E:") && read(&f) == "from outside\n");
+	j.run(":w!");
+	assert!(!j.dirty && read(&f) == "cbax\n", "{}", j.cmd);
+	edit(&mut j, "d");
+	j.run(":w");                                      // and from then on it is an ordinary file again
+	assert_eq!(read(&f), "dcbax\n");
+
+	// the other forced ones, and :e! which takes the version on disk
+	for cmd in [":wa!", ":e!"] {
+		fs::write(&f, "outside, once more\n").unwrap();
+		edit(&mut j, "e");
+		j.run(cmd);
+		assert!(!j.dirty, "{cmd}: {}", j.cmd);
+		edit(&mut j, "f");
+		j.run(":w");
+		assert!(!j.dirty, "{cmd}: {}", j.cmd);
+	}
+	assert_eq!(read(&f), "foutside, once more\n");
+	fs::remove_file(&f).unwrap();                     // deleted: nothing to lose, it is written again
+	j.run(":w");
+	assert_eq!(read(&f), "foutside, once more\n");
+
+	// a new file that somebody else made first
+	j.run(":e new.txt");
+	edit(&mut j, "mine");
+	fs::write(dir.join("new.txt"), "theirs").unwrap();
+	j.run(":w");
+	assert!(j.cmd.starts_with("E:") && read(&dir.join("new.txt")) == "theirs", "{}", j.cmd);
+	j.run(":wq!");
+	assert!(j.docs.len() == 1 && read(&dir.join("new.txt")) == "mine", "{}", j.cmd);
+
+	// text recovered after a crash, when the file was written after the recovery file
+	j.swap = Some(SWAP_DEFAULT);
+	edit(&mut j, "lost ");
+	j.swap_stale = true;
+	j.write_swap();
+	std::thread::sleep(Duration::from_millis(50));
+	fs::write(&f, "later").unwrap();
+	let mut k = new_jot();
+	k.config_dir = dir.join("cfg");
+	k.run(":recover");
+	k.run(":w");
+	assert!(k.dirty && k.cmd.starts_with("E: not saved, another program") && read(&f) == "later", "{}", k.cmd);
+}
+
+#[test]
+fn saving_under_a_name_that_is_taken_asks_for_the_bang() {
+	let dir = std::env::temp_dir().join("jot_taken_test");
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	let other = dir.join("other.txt");
+	let read = || fs::read_to_string(&other).unwrap();
+	fs::write(&other, "old").unwrap();
+	fs::write(dir.join("mine.txt"), "mine").unwrap();
+	let mut j = new_jot();                            // an unnamed buffer first, then one with a name
+	j.config_dir = dir.join("cfg");
+	j.work_dir = slash_path(&dir);
+	j.ed.buf.edit(0, 0, "new", 0, 3, buffer::EditKind::Other);
+	j.dirty = true;
+	for cmd in [":w other.txt", ":wq other.txt"] {
+		j.run(cmd);
+		assert!(j.cmd.starts_with("E: not saved, there is a file") && j.dirty && !j.close && j.filename == NO_NAME, "{cmd}: {}", j.cmd);
+		assert_eq!(read(), "old");
+	}
+	j.run(":w! other.txt");
+	assert!(!j.dirty && read() == "new" && j.filename.ends_with("other.txt"), "{}", j.cmd);
+	j.run(":w other.txt");                            // its own name is not somebody else's file
+	assert!(j.cmd.ends_with("written"), "{}", j.cmd);
+	j.run(":e mine.txt");
+	j.run(":w other.txt");
+	assert!(j.cmd.starts_with("E: not saved, there is a file") && read() == "new", "{}", j.cmd);
+	j.run(":w! other.txt");
+	assert!(read() == "mine" && j.filename.ends_with("mine.txt"), "{}", j.cmd);
+	j.run(":w fresh.txt");
+	assert!(dir.join("fresh.txt").exists());
+}
+
 fn slash_path(p: &Path) -> String {
 	p.to_string_lossy().replace('\\', "/")
 }
@@ -562,20 +768,20 @@ fn pairs_are_parsed() {
 #[test]
 fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	use serde_json::{json, Value};
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	let mut j = new_jot();
 	let path = std::env::temp_dir().join("jot_lsp_flow").join("a.rs").to_string_lossy().replace('\\', "/");
 	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
 	let sent = || -> Vec<Value> { out.try_iter().map(|o| serde_json::from_str(&o.body()).unwrap()).filter(|m: &Value| m["method"] != "workspace/didChangeConfiguration").collect() };
 	j.filename = path.clone();
 	j.ed.load(Buffer::from_text("fn main() {\n    let x = \u{1F600};\n}\n"));
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	let m = sent();
 	assert_eq!(m.len(), 1);
 	assert_eq!(m[0]["method"], "textDocument/didOpen");
 
 	j.ed.insert("//");                                   // typed: the next frame tells the server
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	let m = sent();
 	assert_eq!(m[0]["method"], "textDocument/didChange");
 	assert_eq!(m[0]["params"]["contentChanges"][0]["text"], "//");
@@ -585,10 +791,10 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	let diag = |v: Value| json!({"method": "textDocument/publishDiagnostics", "params": {"uri": url::Url::from_file_path(&path).unwrap().to_string(), "version": v, "diagnostics": [
 		{"range": {"start": {"line": 1, "character": 12}, "end": {"line": 1, "character": 14}}, "severity": 1, "message": "no\nemoji"}]}});
 	input.send(diag(json!(1))).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(j.ed.diagnostics.is_empty());
 	input.send(diag(version)).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert_eq!((j.ed.diagnostics.len(), j.ed.diagnostics[0].from, j.ed.diagnostics[0].to), (1, 12, 13));
 	assert_eq!(j.ed.diag_counts(), (1, 0));
 	j.run(":dn");
@@ -601,7 +807,7 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	let id = m.iter().find(|m| m["method"] == "textDocument/hover").unwrap()["id"].clone();
 	assert_eq!(m.iter().find(|m| m["method"] == "textDocument/hover").unwrap()["params"]["position"], json!({"line": 1, "character": 12}));
 	input.send(json!({"id": id, "result": {"contents": {"kind": "markdown", "value": "```rust\nlet x\n```\nthe x"}}})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert_eq!(j.cmd, "let x the x");
 
 	// :def lands in this file
@@ -609,7 +815,7 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	let id = sent().iter().find(|m| m["method"] == "textDocument/definition").unwrap()["id"].clone();
 	let uri = url::Url::from_file_path(&path).unwrap().to_string();
 	input.send(json!({"id": id, "result": [{"uri": uri, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 1}}}]})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert_eq!(j.ed.buf.line_col(j.ed.caret), (2, 0));
 
 	// :fmt: the edit is applied, and one undo step
@@ -619,7 +825,7 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	let f = m.iter().find(|m| m["method"] == "textDocument/formatting").unwrap();
 	assert_eq!(f["params"]["options"]["tabSize"], 4);
 	input.send(json!({"id": f["id"], "result": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}]})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(j.dirty && j.ed.buf.slice_string(0, 7) == "fn main");
 	assert_eq!(j.cmd, "formatted");
 	j.ed.buf.undo();
@@ -628,14 +834,14 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	// :diag lists in the output buffer, which is not followed
 	j.run(":diag");
 	assert!(j.ed.buf.slice_string(0, 999).contains("a.rs:2:13: E no emoji"));
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(sent().iter().all(|m| m["method"] != "textDocument/didClose"));   // [No Name] was never opened; a.rs is parked, still open
 
 	// :lsp, and off: the servers are stopped and the problems go
 	j.run(":lsp");
 	assert!(j.cmd.contains("fake") || j.cmd.contains("followed") || j.cmd.contains("no language"), "{}", j.cmd);
 	j.run(":set nolsp");
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(j.docs.iter().flatten().all(|d| d.ed.diagnostics.is_empty()) && !j.docs.iter().flatten().any(|d| d.ed.buf.tracking()));
 	j.run(":def");
 	assert!(j.cmd.starts_with("E: lsp:"));
@@ -646,7 +852,7 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 #[test]
 fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	use serde_json::{json, Value};
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	let mut j = new_jot();
 	let path = std::env::temp_dir().join("jot_lsp_comp").join("a.rs").to_string_lossy().replace('\\', "/");
 	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
@@ -654,7 +860,7 @@ fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	j.filename = path;
 	j.ed.load(Buffer::from_text("let x = fo"));
 	j.ed.jump_to(10);
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	sent();
 	j.lsp_complete(true);
 	let m = sent();
@@ -665,21 +871,21 @@ fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	j.lsp_complete(false);                     // a newer request: the first answer is out of date
 	let m2 = sent();
 	input.send(json!({"id": m2[0]["id"], "result": items})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(j.ed.close_completion(), "the list is open, with only what matches 'fo'");
 	// the answer for a word that was left meanwhile is not shown
 	j.lsp_complete(false);
 	let id = sent()[0]["id"].clone();
 	j.ed.jump_to(0);
 	input.send(json!({"id": id, "result": items})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(!j.ed.close_completion());
 	// nothing to show: Ctrl+Space says so
 	j.ed.jump_to(10);
 	j.lsp_complete(true);
 	let id = sent()[0]["id"].clone();
 	input.send(json!({"id": id, "result": []})).unwrap();
-	j.poll_lsp(&ctx);
+	j.poll_lsp(&wake);
 	assert!(j.cmd.starts_with("no completions: the server sent none"), "{}", j.cmd);
 	j.run(":complete");
 	assert_eq!(j.ed.comp_request, Some(true));
@@ -703,4 +909,112 @@ fn set_lsplog_is_off_until_asked_and_names_the_file() {
 	j.run(":set nolsplog");
 	j.run(":set lsplog?");
 	assert_eq!(j.cmd, "nolsplog");
+}
+
+fn jot_in(name: &str) -> (Jot, PathBuf) {
+	let dir = std::env::temp_dir().join(name);
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	let mut j = new_jot();
+	j.config_dir = dir.clone();
+	(j, dir)
+}
+
+#[test]
+fn the_default_lua_files_load_and_match_the_built_in_settings() {
+	let (mut j, dir) = jot_in("jot_lua_defaults");
+	j.load_config();
+	assert!(j.cmd.starts_with("Sourced") && !j.converted, "{}", j.cmd);
+	assert!(j.ignore_case && j.smart_case && Some(j.theme.font) == parse_hex("FFFFFF"));
+	assert_eq!(j.comments.len(), 24);
+	j.filename = "a.py".to_owned();
+	assert_eq!(j.comment_token(), Some("#"));
+	j.filename = "a.vim".to_owned();
+	assert_eq!(j.comment_token(), Some("\""));
+	j.run(":lsp reload");
+	assert_eq!(j.cmd, "0 language servers in servers.lua");
+	// the commented examples work once the -- is gone
+	fs::write(dir.join("servers.lua"), DEFAULT_SERVERS.replace("--{", "{")).unwrap();
+	j.run(":lsp reload");
+	assert_eq!(j.cmd, "5 language servers in servers.lua");
+	fs::write(dir.join("servers.lua"), "return {").unwrap();
+	j.run(":lsp reload");
+	assert!(j.cmd.starts_with("E: servers.lua:1: "), "{}", j.cmd);
+	fs::write(dir.join("keybindings.lua"), DEFAULT_KEYBINDINGS.replace("--jot", "jot") + "jot.map('ctrl+l', ':e ')").unwrap();
+	j.source(&dir.join("keybindings.lua"));
+	assert!(j.keymap.iter().any(|k| k.1 == ":q<CR>" && key_label(&k.0) == "ctrl+q") && !j.keymap.iter().any(|k| key_label(&k.0) == "ctrl+h"), "{}", j.cmd);
+	assert!(j.keymap.iter().any(|k| k.1 == ":e "), "the blank at the end is kept");
+}
+
+#[test]
+fn old_jot_files_are_converted_once_and_kept() {
+	let (mut j, dir) = jot_in("jot_lua_migrate");
+	fs::write(dir.join("settings.jot"), "source keybindings.jot\nsource sub/dark.jot\nset cursorline\nset nonumber\nset caret line\n").unwrap();
+	fs::write(dir.join("keybindings.jot"), "# only comments\n").unwrap();
+	fs::create_dir(dir.join("sub")).unwrap();
+	fs::write(dir.join("sub").join("dark.jot"), "source more.jot\ncolor background 010203\n").unwrap();
+	fs::write(dir.join("sub").join("more.jot"), "color caret 040506\n").unwrap();
+	fs::write(dir.join("servers.jot"), "lsp rs rust-analyzer\n").unwrap();
+	fs::write(dir.join("languages.jot"), "comment zig //\n").unwrap();
+	j.load_config();
+	assert!(j.cmd.starts_with("your .jot files are Lua files now"), "{}", j.cmd);
+		assert!(j.cursorline && !j.line_numbers && !j.block_caret);
+	assert!(Some(j.theme.background) == parse_hex("010203") && Some(j.theme.caret) == parse_hex("040506"));
+	assert_eq!(j.comments, [("zig".to_owned(), "//".to_owned())]);
+	assert_eq!(fs::read_to_string(dir.join("keybindings.lua")).unwrap(), DEFAULT_KEYBINDINGS);
+	assert!(fs::read_to_string(dir.join("settings.jot")).unwrap().starts_with("source keybindings.jot"));
+	j.run(":lsp reload");
+	assert_eq!(j.cmd, "1 language server in servers.lua");
+	// the second start reads the Lua files and leaves them alone
+	fs::write(dir.join("settings.lua"), "jot.opt.wrap = true").unwrap();
+	let mut k = new_jot();
+	k.config_dir = dir.clone();
+	k.load_config();
+	assert!(k.wrap && !k.cursorline && k.cmd.starts_with("Sourced"));
+	// an old theme that is sourced by hand is converted too
+	fs::write(dir.join("light.jot"), "color background FFFFFF\n").unwrap();
+	k.run(&format!(":source {}", dir.join("light.jot").display()));
+	assert!(k.cmd.ends_with("light.lua successfully") && Some(k.theme.background) == parse_hex("FFFFFF"), "{}", k.cmd);
+}
+
+#[test]
+fn errors_in_sourced_files_say_where() {
+	let (mut j, dir) = jot_in("jot_lua_errors");
+	let write = |n: &str, t: &str| fs::write(dir.join(n), t).unwrap();
+	write("a.lua", "jot.opt.wrap = true\njot.source('b.lua')\njot.opt.wrap = false");
+	write("b.lua", "\n\njot.color.caret = '#12345'");
+	j.source(&dir.join("a.lua"));
+	assert_eq!(j.cmd, "E: a.lua:2: b.lua:3: Invalid hex color #12345");
+	assert!(j.wrap && j.source_stack.is_empty());
+	write("b.lua", "jot.source('a.lua')");
+	j.source(&dir.join("a.lua"));
+	assert_eq!(j.cmd, "E: a.lua:2: b.lua:1: Circular source of a.lua (a.lua -> b.lua)");
+	for i in 0..20 {
+		write(&format!("d{i}.lua"), &format!("jot.source('d{}.lua')", i + 1));
+	}
+	j.source(&dir.join("d0.lua"));
+	assert!(j.cmd.ends_with("Source nesting deeper than 16"), "{}", j.cmd);
+	write("a.lua", "jot.cmd('!echo no')");
+	j.source(&dir.join("a.lua"));
+	assert!(j.cmd.starts_with("E: a.lua:1: a sourced file cannot run commands") && j.shell_job.is_none());
+	write("a.lua", "jot.cmd('mode terminal')");
+	j.source(&dir.join("a.lua"));
+	assert!(j.cmd.starts_with("E: a.lua:1: a sourced file cannot run commands") && j.panel.panes.is_empty());
+	j.run(":mode x");
+	assert!(j.cmd.starts_with("E: Wrong argument x"));
+	write("a.lua", "jot.cmd('source b.lua')");
+	write("b.lua", "jot.opt.cursorline = true");
+	j.source(&dir.join("a.lua"));
+	assert!(j.cursorline && j.cmd.starts_with("Sourced"), "{}", j.cmd);
+}
+
+#[test]
+fn fonts_are_looked_for_in_the_configuration_folder() {
+	let (mut j, dir) = jot_in("jot_font_dir");
+	fs::create_dir(dir.join(FONTS_DIR_NAME)).unwrap();
+	fs::write(dir.join(FONTS_DIR_NAME).join("x.ttf"), "").unwrap();
+	j.run(":set font x.ttf");
+	assert!(j.font_file == Some(dir.join(FONTS_DIR_NAME).join("x.ttf")), "{}", j.cmd);
+	j.run(":set font y.ttf");
+	assert!(j.cmd.starts_with("E: Could not find font"));
 }

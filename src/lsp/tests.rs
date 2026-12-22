@@ -309,6 +309,7 @@ fn lsplog_writes_the_messages_to_a_file_only_when_asked() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_server_in_the_lsp_folder_is_found_by_its_name() {
 	if cfg!(windows) { return; }
 	use std::os::unix::fs::PermissionsExt;
@@ -319,9 +320,8 @@ fn a_server_in_the_lsp_folder_is_found_by_its_name() {
 	let exe = sub.join("jot-test-server");
 	std::fs::write(&exe, "#!/bin/sh\nexec cat\n").unwrap();
 	std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-	std::fs::write(cfg.join(SERVERS_FILE), "lsp rs jot-test-server\n").unwrap();
 	let mut l = Lsp::default();
-	assert_eq!(l.load(&cfg), 1);
+	assert_eq!(l.load(&cfg, vec![parse_server("lsp rs jot-test-server").unwrap()]), 1);
 	let dirs = path_dirs(&l.dir);
 	assert_eq!(dirs, vec![cfg.join(LSP_DIR), sub]);
 	let mut s = Server::spawn(&l.cfgs[0].cmd, Path::new("/"), &dirs, None).unwrap();

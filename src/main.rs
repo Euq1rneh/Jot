@@ -1,11 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod config;
 mod instance;
 mod links;
 mod lsp;
 mod buffer;
 mod editor;
 mod mapped;
+mod panel;
 mod syntax;
+mod terminal;
+mod view;
+mod wake;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +21,13 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+use gpui::{Keystroke, Modifiers, Rgba, SharedString};
+
 use buffer::Buffer;
-use editor::{Editor, EditorStyle};
+use config::migrate;
+use editor::Editor;
+use panel::Panel;
+use wake::Wake;
 
 const NO_NAME: &str = "[No Name]";
 const TUTOR: &str = include_str!("tutor.txt");       // :tutor / :help
@@ -84,12 +94,12 @@ const TUTOR_NAME: &str = "[Tutor]";                    // its buffer's file name
 // this power. Smaller = slower and finer, 1.0 = what the wheel asks for. (The keys still move 1 px at a time.)
 const WHEEL_GAIN: f32 = 0.1;
 const APP_DIR_NAME: &str = "Jot";
-const SETTINGS_FILE: &str = "settings.jot";
-const KEYBINDINGS_FILE: &str = "keybindings.jot";
-const COLORS_FILE: &str = "colors.jot";
+const SETTINGS_FILE: &str = "settings.lua";
+const KEYBINDINGS_FILE: &str = "keybindings.lua";
+const COLORS_FILE: &str = "colors.lua";
 const FONTS_DIR_NAME: &str = "fonts";
 const LANGUAGES_DIR_NAME: &str = "grammars";
-const LANGUAGES_FILE: &str = "languages.jot";
+const LANGUAGES_FILE: &str = "languages.lua";
 const MAX_SOURCE_DEPTH: usize = 16;
 const DEFAULT_PAIRS: &str = "()[]{}\"\"''``";   // what `set pairs` starts out as: two chars per pair
 const AUTOSAVE_DEFAULT: u64 = 30;                       // :set autosave without a number
@@ -112,108 +122,120 @@ manifest.jot may also say:  lib parser.dll   symbol tree_sitter_rust
 set syntax python rust uses only those packs (pack folder names); plain set syntax uses every pack.
 ";
 
-const DEFAULT_SERVERS: &str = "# Jot Language servers
-# One line per server: lsp <extensions> <command>. The server starts when the first file it handles is opened, with
-# the nearest folder above that file that holds .git, Cargo.toml, package.json, ... as its root.
-# `ext:languageId` when the id is not the usual one (ts:typescript). Remove the # to use a line, then :lsp reload.
-# Ctrl+Space (or two letters, a dot) opens the completion list: Up and Down choose, Enter or Tab insert, Esc closes.
-# :def goes to the definition, :hover shows what the server knows (:hover! in a buffer), :fmt formats the file,
-# :diag lists the problems, :dn / :dp jump to the next / previous one, :lsp shows what the server is doing.
-# A server is found in the lsp folder next to this file (or a folder inside it) before the system's PATH.
-# Large files (memory-mapped) are never followed. set nolsp turns it all off.
+const DEFAULT_SERVERS: &str = r#"-- Jot Language servers
+-- One entry per server: the extensions it handles and the command. The server starts when the first file it handles is
+-- opened, with the nearest folder above that file that holds .git, Cargo.toml, package.json, ... as its root.
+-- "ext:languageId" when the id is not the usual one ("ts:typescript"). Remove the -- to use a line, then :lsp reload.
+-- Ctrl+Space (or two letters, a dot) opens the completion list: Up and Down choose, Enter or Tab insert, Esc closes.
+-- :def goes to the definition, :hover shows what the server knows (:hover! in a buffer), :fmt formats the file,
+-- :diag lists the problems, :dn / :dp jump to the next / previous one, :lsp shows what the server is doing.
+-- A server is found in the lsp folder next to this file (or a folder inside it) before the system's PATH.
+-- Large files (memory-mapped) are never followed. jot.opt.lsp = false (in settings.lua) turns it all off.
 
-#lsp rs rust-analyzer
-#lsp py,pyi pyright-langserver --stdio
-#lsp c,h,cpp,hpp clangd
-#lsp ts,tsx,js,jsx typescript-language-server --stdio
-#lsp go gopls
-";
+return {
+	--{ ext = "rs", cmd = "rust-analyzer" },
+	--{ ext = { "py", "pyi" }, cmd = "pyright-langserver --stdio" },
+	--{ ext = { "c", "h", "cpp", "hpp" }, cmd = "clangd" },
+	--{ ext = { "ts", "tsx", "js", "jsx" }, cmd = "typescript-language-server --stdio" },
+	--{ ext = "go", cmd = "gopls" },
+}
+"#;
 
-const LSP_README: &str = "Language servers. servers.jot (in Jot's folder) says which server handles which files:
-  lsp rs rust-analyzer
+const LSP_README: &str = "Language servers. servers.lua (in Jot's folder) says which server handles which files:
+  return { { ext = \"rs\", cmd = \"rust-analyzer\" } }
 A server is found by its name here first, then in the system's PATH. Put the program in this folder, or in a folder of
 its own inside it (one per server, like the language packs):
   lsp/rust-analyzer.exe                    (no .exe on Linux and macOS)
   lsp/clangd/clangd.exe                    only lsp and the folders directly in it are searched
 A server that needs its own files (clangd, jdtls) can keep them next to it in its folder.
-:lsp reload reads servers.jot again, :lsp says what the server of the current file is doing.
+:lsp reload reads servers.lua again, :lsp says what the server of the current file is doing.
 A server is a program that Jot runs, so only drop in ones from a source you trust.
 ";
 
-const DEFAULT_KEYBINDINGS: &str = "# Jot Keybindings
-# One map line per shortcut. <CR> at the end runs the command, without it the text waits in the command bar.
-# Jot starts with these already (ctrl+s, ctrl+w, ctrl+f, ctrl+g, ctrl+h, ctrl+o, ctrl+pageup, ctrl+pagedown).
-# Remove the # to use a line. :help has the rest.
+const DEFAULT_KEYBINDINGS: &str = r#"-- Jot Keybindings
+-- One jot.map per shortcut. <CR> at the end runs the command, without it the text waits in the command bar.
+-- Jot starts with these already (ctrl+s, ctrl+w, ctrl+f, ctrl+g, ctrl+h, ctrl+o, ctrl+pageup, ctrl+pagedown),
+-- and with a key for each mode: alt+e (:mode edit), alt+c (:mode command), alt+t (:mode terminal).
+-- Remove the -- to use a line. :help has the rest.
 
-#map ctrl+q :q<CR>
-#map f5 :w<CR>
-#unmap ctrl+h
-";
+--jot.map("ctrl+q", ":q<CR>")
+--jot.map("f5", ":w<CR>")
+--jot.unmap("ctrl+h")
 
-const DEFAULT_COLORS: &str = "# Jot Colors
+-- a chord: press ctrl+shift+g, let go, then press s
+--jot.map("ctrl+shift+g s", ":!git status<CR>")
 
-color border 2E2F36
-color background 282a36
-color cbackground 585C7A
-color cborder 46495E
-color sbackground 585C7A
-color sborder 46495E
-color font FFFFFF #D5C1E3
-color caret FFFFFF
-color selection 8A7C96
-color search FFC850
-color cursorline 303347
-color matchbracket 4E5276
-
-# syntax highlighting (set nosyntax turns it off; set syntax python rust uses only those packs)
-color keyword FF79C6
-color string F1FA8C
-color comment 6272A4
-color function 50FA7B
-color type 8BE9FD
-color number BD93F9
-color constant BD93F9
-color operator FF79C6
-color punctuation D5C1E3
-color variable D5C1E3
-color property FFB86C
-
-# language server: the line under a problem (set nolsp turns the language servers off)
-color error FF5555
-color warning FFB86C
-color info 8BE9FD
-color hint 6272A4
-
-# links in the tutor (:help)
-color link 0088FF
-
-# the completion list of a language server
-color popup 44475A
-color popupselected 6272A4
-color popupfont F8F8F2
-";
-
-const DEFAULT_SETTINGS: &str = "# Jot Settings
-
-source keybindings.jot
-source colors.jot
-
-set number
-set syntax
-set caret block
-set ignorecase
-set smartcase
-set cfontsize 16
-set sfontsize 16
-";
-
-
-const DEFAULT_LANGUAGES: &str = r#"
-comment rs,c,h,cpp,hpp,js,ts,go,java,cs,swift,kt  //
-comment py,sh,bash,rb,toml,yml,yaml,Makefile      #
-comment lua,sql,hs                                --
-comment vim                                       "
+-- another key for a mode: map the new one, and unmap the old one if you do not want both
+--jot.map("f2", ":mode edit<CR>")
+--jot.unmap("alt+e")
 "#;
+
+const DEFAULT_COLORS: &str = r##"-- Jot Colors
+
+jot.color.border = "#2E2F36"
+jot.color.background = "#282a36"
+jot.color.cbackground = "#585C7A"
+jot.color.cborder = "#46495E"
+jot.color.sbackground = "#585C7A"
+jot.color.sborder = "#46495E"
+jot.color.font = "#FFFFFF" -- D5C1E3
+jot.color.caret = "#FFFFFF"
+jot.color.selection = "#8A7C96"
+jot.color.search = "#FFC850"
+jot.color.cursorline = "#303347"
+jot.color.matchbracket = "#4E5276"
+
+-- syntax highlighting (jot.opt.syntax = false turns it off, { "python", "rust" } uses only those packs)
+jot.color.keyword = "#FF79C6"
+jot.color.string = "#F1FA8C"
+jot.color.comment = "#6272A4"
+jot.color["function"] = "#50FA7B"   -- in brackets, because function is a word of Lua
+jot.color.type = "#8BE9FD"
+jot.color.number = "#BD93F9"
+jot.color.constant = "#BD93F9"
+jot.color.operator = "#FF79C6"
+jot.color.punctuation = "#D5C1E3"
+jot.color.variable = "#D5C1E3"
+jot.color.property = "#FFB86C"
+
+-- language server: the line under a problem (jot.opt.lsp = false turns the language servers off)
+jot.color.error = "#FF5555"
+jot.color.warning = "#FFB86C"
+jot.color.info = "#8BE9FD"
+jot.color.hint = "#6272A4"
+
+-- links in the tutor (:help)
+jot.color.link = "#0088FF"
+
+-- the completion list of a language server
+jot.color.popup = "#44475A"
+jot.color.popupselected = "#6272A4"
+jot.color.popupfont = "#F8F8F2"
+"##;
+
+const DEFAULT_SETTINGS: &str = r#"-- Jot Settings
+-- jot.opt.name = value is :set, jot.cmd("...") runs any other command. :help has the list.
+
+jot.source("keybindings.lua")
+jot.source("colors.lua")
+
+jot.opt.number = true
+jot.opt.syntax = true
+jot.opt.caret = "block"
+jot.opt.ignorecase = true
+jot.opt.smartcase = true
+jot.opt.cfontsize = 16
+jot.opt.sfontsize = 16
+"#;
+
+const DEFAULT_LANGUAGES: &str = r##"-- What starts a comment, for :comment: ["token"] = the extensions or whole file names that use it
+return {
+	["//"] = { "rs", "c", "h", "cpp", "hpp", "js", "ts", "go", "java", "cs", "swift", "kt" },
+	["#"] = { "py", "sh", "bash", "rb", "toml", "yml", "yaml", "Makefile" },
+	["--"] = { "lua", "sql", "hs" },
+	['"'] = "vim",
+}
+"##;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -253,7 +275,10 @@ enum Error {
 	BadPairs(String),
 	SubstituteUsage,
 	BadKey(String),
+	ChordTaken { new: String, old: String },
 	TutorNotSaved,
+	ChangedOutside(String),
+	FileExists(String),
 	ShellInSource,
 	Lsp(String),
 	ShellBusy,
@@ -278,6 +303,7 @@ enum Message {
 	NumberLines,
 	WrapState,
 	AutopairState,
+	LigaturesState,
 	AutoindentState,
 	CursorlineState,
 	MatchbracketState,
@@ -298,6 +324,7 @@ enum Message {
 	WrapLarge,
 	UnsavedProgress,
 	Sourced(String),
+	Converted,
 	Written { path: String, lines: usize, bytes: usize },
 	Opened { path: String, lines: usize, bytes: usize },
 	NewFile(String),
@@ -308,13 +335,13 @@ enum Message {
 	WorkDir,
 }
 
-// a command of `:!` / `:r !` running on another thread
+// a command of `:r !` running on another thread (`:!` runs in a terminal, see panel.rs)
 struct ShellJob {
 	rx: mpsc::Receiver<ShellMsg>,
 	child: Arc<Mutex<Child>>,
 	cmd: String,
-	insert_into: Option<egui::Id>,   // `:r !`: the buffer the output goes to, once the command ends (None: it streams into [Output])
-	collected: String,               // `:r !`: the output so far
+	insert_into: u64,           // the buffer the output goes to, once the command ends
+	collected: String,          // the output so far
 }
 
 enum ShellMsg {
@@ -327,52 +354,61 @@ struct SearchJob {
 	rx: mpsc::Receiver<Option<(usize, usize, bool)>>,
 	stop: Arc<AtomicBool>,
 	forward: bool,
+	inc: bool,        // for the pattern that is being typed (:set incsearch)
+}
+
+// The search that follows the pattern while it is typed. Only Enter keeps the new place, see stop_inc.
+struct IncSearch {
+	start: editor::Place,       // where to go back to
+	from: usize,                // where the search starts: the caret then, or the match F3 went to
+	stepped: bool,              // F3 was pressed since the last typed character
+	found: Option<(usize, usize, bool)>,   // the match it is at now
 }
 
 struct Theme {
-	border: egui::Color32,		// border of the main text box
-	background: egui::Color32,	// background color of the main text box
-	cborder: egui::Color32,		// border of the command bar
-	cbackground: egui::Color32,	// background color of the command bar
-	sbackground: egui::Color32,	// background color of the status bar
-	sborder: egui::Color32,		// border of the status bar
-	font: egui::Color32,			// font color
-	caret: egui::Color32,		// caret color always at 0.5 alpha
-	search: egui::Color32,		// highlight color of search matches
-	selection: egui::Color32,	// selection color
-	cursorline: egui::Color32,	// background of the caret's line (set cursorline)
-	matchbracket: egui::Color32,	// background of a bracket and its partner (set matchbracket)
-	tab: Option<egui::Color32>,		// background of the tabs that are not selected (None: the command bar's border color)
-	tabselected: Option<egui::Color32>,	// background of the selected tab (None: the text box background, so it flows into it)
-	modeedit: egui::Color32,		// background of the mode label in the status bar while editing
-	modecommand: egui::Color32,	// the same while typing a command
-	modefont: egui::Color32,		// color of the text in the mode label
-	splash: egui::Color32,		// color of the start screen text
+	border: Rgba,		// border of the main text box
+	background: Rgba,	// background color of the main text box
+	cborder: Rgba,		// border of the command bar
+	cbackground: Rgba,	// background color of the command bar
+	sbackground: Rgba,	// background color of the status bar
+	sborder: Rgba,		// border of the status bar
+	font: Rgba,			// font color
+	caret: Rgba,		// caret color always at 0.5 alpha
+	search: Rgba,		// highlight color of search matches
+	selection: Rgba,	// selection color
+	cursorline: Rgba,	// background of the caret's line (set cursorline)
+	matchbracket: Rgba,	// background of a bracket and its partner (set matchbracket)
+	tab: Option<Rgba>,		// background of the tabs that are not selected (None: the command bar's border color)
+	tabselected: Option<Rgba>,	// background of the selected tab (None: the text box background, so it flows into it)
+	modeedit: Rgba,		// background of the mode label in the status bar while editing
+	modecommand: Rgba,	// the same while typing a command
+	modefont: Rgba,		// color of the text in the mode label
+	splash: Rgba,		// color of the start screen text
 	syntax: syntax::Palette,	// colors of syntax highlighting, in the order of syntax::GROUPS
-	popup: [egui::Color32; 3],	// the completion list: background, selected row, text
-	diag: [egui::Color32; 4],	// the line under an error, warning, information and hint of a language server
-	link: egui::Color32,		// links in the tutor
+	popup: [Rgba; 3],	// the completion list: background, selected row, text
+	diag: [Rgba; 4],	// the line under an error, warning, information and hint of a language server
+	link: Rgba,		// links in the tutor
 }
 
 // A buffer that is not the current one. The current buffer lives in the Jot fields (ed, edit_id, filename,
 // dirty, loading); `docs[cur]` is None while it does.
 struct Doc {
 	ed: Editor,
-	id: egui::Id,            // its own id, so egui keeps its scroll position
+	id: u64,                 // its own id (new_id)
 	filename: String,
 	dirty: bool,
 	loading: Option<String>,
+	full: Option<usize>,     // a terminal buffer: the number of its terminal (panel.rs), and `ed` stays empty
 }
 
 struct Jot {
 	ed: Editor,				// the main text box: document, caret, selection, undo
-	edit_id: egui::Id,			// id of the main text box
+	edit_id: u64,			// id of the main text box
 	cmd: String, 				// TextEdit text (command box)
 	filename: String, 			// path to the file that is currently being edited
 	home_dir: String, 			// path to the home dir
 	work_dir: String, 			// path to the work dir
 	dirty : bool,				// save state flag
-	mode_changed : bool, 		// flag to indicate if the application mode should change
 	block_caret : bool,			// flag to indicate the type of caret block/line
 	line_numbers : bool,			// flag to indicate if line numbers should be drawn
 	wrap : bool,					// break long lines into rows (never for large files)
@@ -391,26 +427,34 @@ struct Jot {
 	status_font_px : f32, 		// size of the font (status box)
 	config_dir: PathBuf,			// path to the configuration dir 
 	source_stack: Vec<PathBuf>,  // the files currently being sourced, outermost first
-	source_error: String,
-	source_trace: Vec<String>, 	// used to trace the source recursion
+	converted: bool,			// .jot files of an older Jot were turned into Lua files at this start
+	lua: mlua::Lua,			// runs the configuration files (config.rs)
 	hits: Vec<String>,    		// the candidates for the command line text
 	hit_i: Option<usize>, 		// which candidate Tab last picked (None = none yet)
 	head: String,         		// the text before the candidate, e.g. ":source Jot/",
-	fontfile: String,			// path to the font file to be used
-	update_font: bool,			// flag to indicate if the font should be updated
+	font_family: SharedString,	// the font everything is drawn with
+	ligatures: bool,			// draw the ligatures of the font (set ligatures), not in the terminals
+	font_file: Option<PathBuf>,	// :set font chose this file: view.rs loads it before the next frame
 	show_hits: bool,        	// true after Tab, false as soon as the user edits the command text
 	search_pat: String,		// last committed search pattern
 	search_re: Option<regex::Regex>,	// compiled search_pat
 	preview_re: Option<regex::Regex>,	// pattern being typed after / or ? (live highlight)
 	search_fwd: bool,		// direction of the last search
 	hl_search: bool,			// highlight matches at all (set hlsearch)
+	hl_count: Option<usize>,	// highlight only this many matches, from the current one on (set hlcount; None = all)
+	inc_search: bool,		// search while the pattern is typed (set incsearch)
+	inc: Option<IncSearch>,	// Some while that is going on
+	scrolloff: usize,		// rows kept in view above and below the caret (set scrolloff)
 	hl_off: bool,			// :noh was used, no highlight until the next search
 	ignore_case: bool,		// set ignorecase
 	smart_case: bool,		// set smartcase
 	wild_start: usize,      	// first candidate shown in the wildmenu (for scrolling)
 	shell_job: Option<ShellJob>,
-	output_id: Option<egui::Id>,		// the buffer that shows the output of the last `:!` (while it is still unnamed)
-	last_shell: String,		// for :!! and :e in the output buffer
+	output_id: Option<u64>,		// the buffer that shows what :diag, :hover! and :lsp log say (while it is still unnamed)
+	panel: Panel,			// the terminals, below the text or in a buffer
+	full: Option<usize>,		// the terminal of the current buffer, if it is one (like ed, it belongs to docs[cur])
+	wake: Wake,				// asks the window for a redraw when a terminal has something new
+	last_shell: String,		// for :!!
 	search_job: Option<SearchJob>,	// Some while a large file is being searched
 	loading: Option<String>,		// the "lines are still being counted" message, until it is replaced
 	docs: Vec<Option<Doc>>,		// one slot per buffer; the current one's slot is None
@@ -426,26 +470,25 @@ struct Jot {
 	autosave: Option<u64>,		// :set autosave N: write the file every N seconds while it has changes
 	swap: Option<u64>,			// :set swap N: copy unsaved text to a recovery file every N seconds (None: off)
 	swap_stale: bool,			// the text changed since the last swap file write
-	keymap: Vec<(egui::KeyboardShortcut, String)>,	// the keyboard shortcuts (:map), the most specific first
-	caret_end: bool,		// put the command bar's caret at the end of its text next frame
+	keymap: Vec<(Vec<Keystroke>, String)>,	// the keyboard shortcuts (:map), the most specific first; more than one step is a chord
+	pending: Vec<Keystroke>,	// the steps of a chord that were pressed, while Jot waits for the next one
 	inbox: Option<std::sync::mpsc::Receiver<Vec<String>>>,	// files that later Jots hand over (instance.rs)
 	history: Vec<String>,		// the commands that were run, oldest first (Up / Down in the command bar)
 	hist_pos: Option<usize>,	// which of them the command bar shows (None = what the user typed)
 	hist_draft: String,		// what was typed before Up was pressed
 	last_swap: Instant,
 	last_auto: Instant,
-	lsp: lsp::Lsp,			// the language servers (servers.jot)
+	lsp: lsp::Lsp,			// the language servers (servers.lua)
 	lsp_on: bool,			// follow the files with them (set lsp)
 	lsp_log: bool,			// write what is said to and by them to a file (set lsplog)
 	comp_seq: u64,			// the number of the last completion request: older answers are dropped
-	comp_for: Option<(egui::Id, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
+	comp_for: Option<(u64, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
 	comments :Vec<(String, String)>,
 	link_back: Vec<usize>,		// where the tutor's links were followed from (:back), newest last
 }
 
 impl Default for Theme {
 	fn default() -> Self {
-		let rgb = egui::Color32::from_rgb;
 		Self {
 			border: rgb(46, 47, 54),
 			background: rgb(40, 42, 54),
@@ -548,16 +591,6 @@ fn default_home_dir() -> String {
 	std::env::var(var).unwrap_or_default().replace('\\', "/")       // unwrap_or_default: empty text if the variable isn't set
 }
 
-fn parse_comment_symbol(text: &str) -> Vec<(String, String)> {
-	text.lines().filter_map(|l| {
-		let mut w = l.split_whitespace();
-		(w.next()? == "comment").then_some(())?;
-		let (exts, tok) = (w.next()?, w.next()?);
-		Some(exts.split(',').map(|e| (e.trim_start_matches('.').to_lowercase(), tok.to_owned())).collect::<Vec<_>>())
-    }).flatten().collect()
-
-}
-
 // "()[]{}" -> [('(', ')'), ('[', ']'), ('{', '}')]: two chars per pair, none of them blank
 fn parse_pairs(s: &str) -> Option<Vec<(char, char)>> {
 	let cs: Vec<char> = s.chars().collect();
@@ -637,7 +670,18 @@ fn bad_pattern(e: &regex::Error) -> Error {
 	Error::BadPattern(text.lines().last().unwrap_or("").trim_start_matches("error: ").to_owned())
 }
 
-fn parse_hex(hex: &str) -> Option<egui::Color32> {
+// an id no other buffer of this Jot has
+fn new_id() -> u64 {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+	gpui::rgb(u32::from_be_bytes([0, r, g, b]))
+}
+
+fn parse_hex(hex: &str) -> Option<Rgba> {
+	let hex = hex.strip_prefix('#').unwrap_or(hex);
 	if hex.len() != 6 || !hex.is_ascii() {            // is_ascii guards the slicing below
 		return None;
 	}
@@ -645,25 +689,9 @@ fn parse_hex(hex: &str) -> Option<egui::Color32> {
 	let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
 	let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
 	let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-	Some(egui::Color32::from_rgb(r, g, b))
+	Some(rgb(r, g, b))
 }
 
-fn paint_block_caret(ui: &egui::Ui,galley: &egui::Galley,galley_pos: egui::Pos2,cursor: egui::text::CCursor,width: f32,	color: egui::Color32) {
-	let r = galley.pos_from_cursor(cursor);            // where the caret sits inside the text layout
-	let block = egui::Rect::from_min_size(
-		galley_pos + r.min.to_vec2(),                  // layout origin + caret offset = screen position
-		egui::vec2(width, r.height()),
-	);
-	ui.painter().rect_filled(block, 0.0, color);
-}
-
-// Width of the character under the caret = distance to the next caret position.
-fn caret_width(galley: &egui::Galley, cursor: egui::text::CCursor, fallback: f32) -> f32 {
-	let here = galley.pos_from_cursor(cursor).min.x;
-	let next = galley.pos_from_cursor(egui::text::CCursor::new(cursor.index + 1)).min.x;
-	// at the end of a line or the text there is no next character on this row
-	if next > here { next - here } else { fallback }
-}
 //////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////
@@ -692,16 +720,23 @@ impl Jot {
 			Error::FileSystemError(e) => format!("E: Filesystem error: {e}"),
 			Error::Lsp(e) => format!("E: lsp: {e}"),
 			Error::ShellInSource => "E: a sourced file cannot run commands (type it, or :map it to a key)".to_owned(),
-			Error::ShellBusy => "E: a command is still running (Esc stops it)".to_owned(),
-			Error::ShellUsage => "E: :!command runs it, :!! runs the last one again, :r !command inserts its output".to_owned(),
+			Error::ShellBusy => "E: a command is still running".to_owned(),
+			Error::ShellUsage => "E: :!command runs it, :!! runs the last one again, :! opens a shell, :r !command inserts its output".to_owned(),
 			Error::ShellFailed(e) => format!("E: could not run it: {e}"),
 			Error::ShellBufferChanged => "E: the buffer changed while the command ran, its output was dropped".to_owned(),
 			Error::TutorNotSaved => "E: the tutor cannot be saved (:e puts it back as it was, :q closes it)".to_owned(),
+			Error::ChangedOutside(name) => format!("E: not saved, another program changed it (:w! overwrites, :e! reloads): \"{name}\""),
+			Error::FileExists(name) => format!("E: not saved, there is a file with that name (:w! <name> overwrites): \"{name}\""),
 			Error::NoFileName => "E: No file name".to_owned(),
 			Error::BadPattern(e) => format!("E: Invalid pattern: {e}"),
 			Error::PatternNotFound(p) => format!("E: Pattern not found: {p}"),
 			Error::BadPairs(p) => format!("E: pairs needs two characters per pair, no blanks, like ()[]{{}} (got '{p}')"),
-			Error::BadKey(k) => format!("E: bad key {k}: write it like ctrl+s, alt+shift+f or f5 (needs ctrl or alt, unless it is an F key)"),
+			Error::BadKey(k) => match chord_form(&k) {
+				Some(chord) => format!("E: bad key {k}: write {chord} for a chord (only one key can go with ctrl, alt and shift, a space starts the next step)"),
+				None => format!("E: bad key {k}: write it like ctrl+s, alt+shift+f, f5 or ctrl+k a (the first step needs ctrl or alt, unless it is an F key)"),
+			},
+			Error::ChordTaken { new, old } if new.len() > old.len() => format!("E: {0} is a shortcut, so it cannot start {new} (:unmap {0} first)", old),
+			Error::ChordTaken { new, old } => format!("E: {new} starts the chord {old}, so it cannot be a shortcut (:unmap {old} first)"),
 			Error::SubstituteUsage => "E: usage :s/pattern/replacement/[gi] (:%s for the whole file)".to_owned(),
 			Error::ReplaceLarge => "E: :%s is not available on large files, use :s on a line".to_owned(),
 			Error::NotEditable => "E: the file is still being indexed, try again in a moment".to_owned(),
@@ -710,7 +745,7 @@ impl Jot {
 			Error::BadInterval { name, lo, hi } => format!("E: {name} needs a number of seconds from {lo} to {hi}"),
 			Error::AmbiguousBuffer(a) => format!("E: More than one buffer matches {a}"),
 			Error::NoPreviousPattern => "E: No previous search pattern".to_owned(),
-			Error::NoCommentToken(name) => format!("E: no comment syntax for {name} (add in languages.jot)"),
+			Error::NoCommentToken(name) => format!("E: no comment syntax for {name} (add it in languages.lua)"),
 			Error::NoLink => "E: no link under the cursor".to_owned(),
 			Error::DeadLink(name) => format!("E: this page has no *{name}* to go to"),
 			Error::BadLink(t) => format!("E: a link to '{t}' goes nowhere (a target is *name* or :command)"),
@@ -726,6 +761,7 @@ impl Jot {
 				(true, false) => "wrap".to_owned(),
 				(false, _) => "nowrap".to_owned(),
 			},
+			Message::LigaturesState => if self.ligatures {"ligatures".to_owned()} else {"noligatures".to_owned()},
 			Message::AutopairState => if self.autopair {"autopair".to_owned()} else {"noautopair".to_owned()},
 			Message::AutoindentState => if self.autoindent {"autoindent".to_owned()} else {"noautoindent".to_owned()},
 			Message::Substituted(n) => format!("{n} substitution{}", if n == 1 {""} else {"s"}),
@@ -751,6 +787,7 @@ impl Jot {
 			Message::WrapLarge => "wrap is on, but it stays off for large files".to_owned(),
 			Message::NumberLines => if self.line_numbers {"number".to_owned()} else {"nonumber".to_owned()},
 			Message::UnsavedProgress => "No write since last change".to_owned(),
+			Message::Converted => format!("your .jot files are Lua files now, edit {SETTINGS_FILE}"),
 			Message::Sourced(path) => format!("Sourced {path} successfully"),
 			Message::Written { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B written"),
 			Message::Opened { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B"),
@@ -822,7 +859,7 @@ impl Jot {
 			self.head = cmd[..=sp].to_owned();
 			return;
 		}
-		if !["e", "e!", "w", "wq", "cd", "source"].contains(&command) {
+		if !["e", "e!", "w", "w!", "wq", "wq!", "cd", "source"].contains(&command) {
 			return;                                      // this command takes no path
 		}
 
@@ -877,10 +914,16 @@ impl Jot {
 
 	// :map                 lists the shortcuts       :map ctrl+s          shows one
 	// :map ctrl+s :w<CR>   sets one (with <CR> the command runs, without it the text waits in the command bar)
+	// :map ctrl+k a :w     sets a chord: the steps end where the text starts, with a ":", "/" or "?"
 	fn map_cmd(&mut self, arg: &str) {
 		let arg = arg.trim();
-		let (spec, text) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(a, b)| (a, b.trim()));
-		let show = |k: &(egui::KeyboardShortcut, String)| format!("{} {}", key_label(&k.0), k.1);
+		let text_at = arg.match_indices([':', '/', '?']).map(|(i, _)| i).find(|&i| arg[..i].ends_with(char::is_whitespace));
+		let (spec, text) = match text_at {
+			Some(i) => (arg[..i].trim(), &arg[i..]),
+			None if parse_key(arg).is_some() => (arg, ""),
+			None => arg.split_once(char::is_whitespace).map_or((arg, ""), |(a, b)| (a, b.trim())),
+		};
+		let show = |k: &(Vec<Keystroke>, String)| format!("{} {}", key_label(&k.0), k.1);
 		if spec.is_empty() {
 			self.cmd = self.keymap.iter().map(show).collect::<Vec<_>>().join(" | ");
 			return;
@@ -890,10 +933,25 @@ impl Jot {
 			self.cmd = self.keymap.iter().find(|k| k.0 == key).map_or_else(|| format!("{} is not mapped", key_label(&key)), show);
 			return;
 		}
+		self.bind(key, text);
+	}
+
+	fn bind(&mut self, key: Vec<Keystroke>, text: &str) {
+		// Jot could not tell ctrl+k from the start of ctrl+k a without waiting, so only one of them can be there
+		if let Some((old, _)) = self.keymap.iter().find(|(k, _)| *k != key && (k.starts_with(&key) || key.starts_with(k))) {
+			return self.error_log(Error::ChordTaken { new: key_label(&key), old: key_label(old) });
+		}
 		self.keymap.retain(|k| k.0 != key);
 		self.keymap.push((key, text.to_owned()));
 		// Shift and Alt that are not asked for are ignored when matching, so the shortcuts that ask for more go first
-		self.keymap.sort_by_key(|k| std::cmp::Reverse(k.0.modifiers.shift as u8 + k.0.modifiers.alt as u8));
+		self.keymap.sort_by_key(|k| std::cmp::Reverse(k.0.iter().map(|s| s.modifiers.shift as u8 + s.modifiers.alt as u8).collect::<Vec<_>>()));
+	}
+
+	fn unmap(&mut self, spec: &str) {
+		match parse_key(spec) {
+			Some(k) => self.keymap.retain(|m| m.0 != k),
+			None => self.error_log(Error::BadKey(spec.to_owned())),
+		}
 	}
 
 	// what a shortcut does: run the command (text ends in <CR>), or leave the text in the command bar to finish
@@ -903,7 +961,6 @@ impl Jot {
 		} else {
 			self.set_mode(Mode::Command);
 			self.cmd = text.to_owned();
-			self.caret_end = true;
 		}
 	}
 
@@ -965,19 +1022,25 @@ impl Jot {
 			}
 		}
 
-		let defaults = [
-			(SETTINGS_FILE, DEFAULT_SETTINGS),
-			(KEYBINDINGS_FILE, DEFAULT_KEYBINDINGS),
-			(COLORS_FILE, DEFAULT_COLORS),
-			(lsp::SERVERS_FILE, DEFAULT_SERVERS),
-			(LANGUAGES_FILE, DEFAULT_LANGUAGES),
+		type Convert = fn(&str) -> String;
+		let defaults: [(&str, &str, Convert); 5] = [
+			(SETTINGS_FILE, DEFAULT_SETTINGS, migrate::commands),
+			(KEYBINDINGS_FILE, DEFAULT_KEYBINDINGS, migrate::commands),
+			(COLORS_FILE, DEFAULT_COLORS, migrate::commands),
+			(lsp::SERVERS_FILE, DEFAULT_SERVERS, migrate::servers),
+			(LANGUAGES_FILE, DEFAULT_LANGUAGES, migrate::languages),
 		];
-		for (name, content) in defaults {
+		for (name, content, convert) in defaults {
 			let path = config_dir.join(name);
 			if path.exists() {
 				continue;                                  // never overwrite the user's files
 			}
-			if let Err(e) = std::fs::write(&path, content) {
+			// the .jot file of an older Jot becomes the Lua file, unless there are only comments in it
+			let written = migrate::old_text(&path).and_then(|old| match old.filter(|t| migrate::has_commands(t)) {
+				Some(t) => std::fs::write(&path, convert(&t)).map(|_| self.converted = true),
+				None => std::fs::write(&path, content),
+			});
+			if let Err(e) = written {
 				self.error_log(Error::CouldNotCreateConfig(e.to_string()));
 				return false;
 			}
@@ -999,8 +1062,52 @@ impl Jot {
 		}
 		let settings = self.config_dir.join(SETTINGS_FILE);
 		self.source(&settings);
-		self.lsp.load(&self.config_dir);     // read directly: a sourced file may not run commands, and this one only names them
-		self.comments = parse_comment_symbol(&fs::read_to_string(self.config_dir.join(LANGUAGES_FILE)).unwrap_or_default());
+		let mut error = self.cmd.starts_with("E:").then(|| self.cmd.clone());     // the first one is shown
+		if let Err(e) = self.load_servers() {
+			error.get_or_insert(e);
+		}
+		match self.data_file(LANGUAGES_FILE, config::comments) {
+			Ok(c) => self.comments = c,
+			Err(e) => { error.get_or_insert(e); }
+		}
+		match error {
+			Some(e) => self.cmd = e,
+			None if self.converted => self.message_log(Message::Converted),
+			None => {}
+		}
+	}
+
+	// servers.lua and languages.lua: read directly, not with source, since a sourced file may not name programs to run
+	fn data_file<T>(&self, name: &str, read: fn(&mlua::Lua, &str, &str) -> Result<T, String>) -> Result<T, String> {
+		let path = self.config_dir.join(name);
+		let text = fs::read_to_string(&path).map_err(|e| format!("E: Cannot open {}: {e}", path.display()))?;
+		read(&self.lua, name, &text).map_err(|e| format!("E: {e}"))
+	}
+
+	fn load_servers(&mut self) -> Result<usize, String> {
+		let servers = self.data_file(lsp::SERVERS_FILE, config::servers)?;
+		Ok(self.lsp.load(&self.config_dir, servers))
+	}
+
+	// what a configuration file asks for (config/prelude.lua). Returns the error, without the "E: "
+	fn host(&mut self, what: &str, a: &str, b: &str) -> Option<String> {
+		self.cmd.clear();
+		match what {
+			"set" => self.set(a),
+			"color" => self.color(&format!("{a} {b}")),
+			"map" => match parse_key(a) {
+				Some(k) => self.bind(k, b),
+				None => self.error_log(Error::BadKey(a.to_owned())),
+			},
+			"unmap" => self.unmap(a),
+			"source" => {
+				let path = self.resolve_for_source(a);
+				self.source(&path);
+			}
+			"cmd" => self.run(&if a.starts_with(':') { a.to_owned() } else { format!(":{a}") }),
+			other => unreachable!("prelude.lua asked for {other}"),
+		}
+		self.cmd.strip_prefix("E: ").map(str::to_owned)
 	}
 
 	// "~" and "~/x" mean the home folder.
@@ -1054,7 +1161,10 @@ impl Jot {
 	}
 
 	fn source(&mut self, filepath: &Path) {
-		let filepath = simplify(filepath);
+		let filepath = match migrate::lua_path(&simplify(filepath)) {
+			Ok(p) => p,
+			Err(_) => return self.error_log(Error::CannotOpen(filepath.display().to_string())),
+		};
 		let key = path_key(&filepath);
 
 		if self.source_stack.iter().any(|p| path_key(p) == key) {
@@ -1070,50 +1180,18 @@ impl Jot {
 		self.source_stack.push(filepath.clone());
 		self.source_run(&filepath);
 		self.source_stack.pop();
-
-		// Only the outermost call reports, so the trace is complete.
-		if self.source_stack.is_empty() && !self.source_error.is_empty() {
-			self.cmd = format!("{} [{}]", self.source_error, self.source_trace.join(" <- "));
-			self.source_error.clear();
-			self.source_trace.clear();
-		}
 	}
 
+	// The first error stops the file, and the file that sourced it: "E: settings.lua:3: colors.lua:7: Invalid hex color x"
 	fn source_run(&mut self, filepath: &Path) {
-		let Ok(contents) = std::fs::read_to_string(filepath) else {
+		let Ok(text) = std::fs::read_to_string(filepath) else {
 			self.error_log(Error::CannotOpen(filepath.display().to_string()));
 			return;
 		};
-		// Notepad can put an invisible marker (BOM) at the start of a file. Skip it.
-		let contents = contents.trim_start_matches('\u{feff}');
-
-		for (index, raw) in contents.lines().enumerate() {
-			let line = raw.split('#').next().unwrap_or("").trim();   // drop comments
-			if line.is_empty() {
-				continue;
-			}
-			let command = if line.starts_with(':') { line.to_owned() } else { format!(":{line}") };
-
-			self.run(&command);
-
-			// The first error stops this file. Each file up the chain adds its own line to the trace.
-			if self.cmd.starts_with("E:") {
-				if self.source_error.is_empty() {
-					self.source_error = self.cmd.clone();
-				}
-				self.source_trace.push(format!("{} L{}", file_name_of(filepath), index + 1));
-				return;
-			}
-		}
-
-		self.message_log(Message::Sourced(filepath.display().to_string()));
-	}
-	
-	fn apply_caret_style(&self, ui: &mut egui::Ui) {
-		if self.block_caret {
-			ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
-		} else {
-			ui.visuals_mut().text_cursor.stroke.color = self.theme.caret;
+		let lua = self.lua.clone();             // a handle to the same Lua
+		match config::run(&lua, &file_name_of(filepath), &text, &mut |what, a, b| self.host(what, a, b)) {
+			Ok(()) => self.message_log(Message::Sourced(filepath.display().to_string())),
+			Err(e) => self.cmd = format!("E: {e}"),
 		}
 	}
 	
@@ -1128,8 +1206,8 @@ impl Jot {
 	}	
 
 	fn set_mode(&mut self, mode : Mode){
+		self.stop_inc();
 		self.mode = mode;
-		self.mode_changed = true;
 		self.cmd.clear();
 		self.hits.clear();
 		self.hit_i = None;
@@ -1307,6 +1385,26 @@ impl Jot {
 			"nosmartcase" => self.smart_case = false,
 			"hlsearch" => self.hl_search = true,
 			"nohlsearch" => self.hl_search = false,
+			"hlcount" => match value.trim() {
+				"all" => self.hl_count = None,
+				v => match v.parse::<usize>() {
+					Ok(n) if n > 0 => self.hl_count = Some(n),
+					_ => self.cmd = "E: hlcount needs a number from 1 up, or all".to_owned(),
+				},
+			},
+			"hlcount?" => self.cmd = format!("hlcount {}", self.hl_count.map_or("all".to_owned(), |n| n.to_string())),
+			"incsearch" | "is" => self.inc_search = true,
+			"noincsearch" | "nois" => self.inc_search = false,
+			"incsearch?" | "is?" => self.cmd = if self.inc_search { "incsearch" } else { "noincsearch" }.to_owned(),
+			"scrolloff" | "so" => match value.trim().parse() {
+				Ok(n) => self.scrolloff = n,
+				Err(_) => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "scrolloff".to_owned() }),
+			},
+			"noscrolloff" | "noso" => self.scrolloff = 0,
+			"scrolloff?" | "so?" => self.cmd = format!("scrolloff {}", self.scrolloff),
+			"ligatures" => self.ligatures = true,
+			"noligatures" => self.ligatures = false,
+			"ligatures?" => self.message_log(Message::LigaturesState),
 			"number?" => self.message_log(Message::NumberLines),
 			"caret" => self.set_caret(value),
 			"caret?" => self.message_log(Message::CaretType),
@@ -1317,6 +1415,11 @@ impl Jot {
 					self.cmd_font_px = px;
 				}
 			}
+			"termsize" => match value.trim().parse::<u16>() {
+				Ok(rows @ 1..=200) => self.panel.rows = rows,
+				_ => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "termsize".to_owned() }),
+			},
+			"termsize?" => self.cmd = format!("termsize {}", self.panel.rows),
 			"sfontsize" => {
 				if let Some(px) = self.parse_font_px(value) {
 					self.status_font_px = px;
@@ -1327,12 +1430,10 @@ impl Jot {
 	}
 	
 	fn set_font(&mut self, path : &str) {
-		let exe_dir = std::env::current_exe().expect("Failed to get executable path");
-		let font_path = exe_dir.parent().unwrap().join(APP_DIR_NAME).join(FONTS_DIR_NAME).join(path);
+		let font_path = self.config_dir.join(FONTS_DIR_NAME).join(path);
 
 		if font_path.is_file(){
-			self.fontfile = font_path.to_string_lossy().into_owned();
-			self.update_font = true;
+			self.font_file = Some(font_path);
 		} else {
 			self.error_log(Error::NoFontFile(path.to_owned()));
 		}
@@ -1340,11 +1441,18 @@ impl Jot {
 	
 	// ---------------------------------------------------------------- buffers
 
-	fn doc_id(&self, i: usize) -> egui::Id {
+	fn doc_id(&self, i: usize) -> u64 {
 		if i == self.cur { self.edit_id } else { self.docs[i].as_ref().map_or(self.edit_id, |d| d.id) }
 	}
 
+	fn doc_full(&self, i: usize) -> Option<usize> {
+		if i == self.cur { self.full } else { self.docs[i].as_ref()?.full }
+	}
+
 	fn doc_name(&self, i: usize) -> String {
+		if let Some(p) = self.doc_full(i).and_then(|n| self.panel.get(n)) {
+			return p.title();
+		}
 		let f = self.doc_path(i);
 		if f == NO_NAME {
 			if Some(self.doc_id(i)) == self.output_id { "[Output]".to_owned() } else { f }
@@ -1367,6 +1475,11 @@ impl Jot {
 		if i == self.cur { self.dirty } else { self.docs[i].as_ref().is_some_and(|d| d.dirty) }
 	}
 
+	// the current buffer is empty and unnamed, like the one you start with: opening something fills it
+	fn pristine(&self) -> bool {
+		self.filename == NO_NAME && !self.dirty && self.full.is_none() && self.ed.buf.len_chars() == 0
+	}
+
 	fn any_dirty(&self) -> bool {
 		(0..self.docs.len()).any(|i| self.doc_dirty(i))
 	}
@@ -1378,6 +1491,7 @@ impl Jot {
 			filename: std::mem::take(&mut self.filename),
 			dirty: std::mem::take(&mut self.dirty),
 			loading: self.loading.take(),
+			full: self.full.take(),
 		}
 	}
 
@@ -1387,12 +1501,13 @@ impl Jot {
 		self.filename = d.filename;
 		self.dirty = d.dirty;
 		self.loading = d.loading;
+		self.full = d.full;
 		self.swap_stale = false;
-		self.mode_changed = true;     // the new editor takes the keyboard focus
 		self.show_ls = false;
 	}
 
 	fn switch_to(&mut self, i: usize) {
+		self.panel.focus = false;     // it is the text that is asked for
 		if i == self.cur || i >= self.docs.len() {
 			return;
 		}
@@ -1408,6 +1523,7 @@ impl Jot {
 
 		// the current buffer is about to be parked: bring its swap file up to date, and autosave it
 		fn leaving_buffer(&mut self) {
+			self.stop_inc();
 			self.autosave_now();
 			if self.swap_stale {
 				self.write_swap();
@@ -1417,6 +1533,7 @@ impl Jot {
 	
 	// a new buffer, which becomes the current one
 	fn add_doc(&mut self, d: Doc) {
+		self.panel.focus = false;
 		self.cancel_search();
 		self.leaving_buffer();
 		let old = self.take_current();
@@ -1468,19 +1585,42 @@ impl Jot {
 	}
 
 	// :q closes the buffer (and quits when it was the last one), :bd closes it but keeps the app open
+	// While a terminal has the keyboard, they close that one.
 	fn close_buffer(&mut self, force: bool, quit_on_last: bool) {
+		if let Some(p) = self.pane() {
+			let (n, full) = (p.n, p.full);
+			self.panel.close(n);
+			if !full {
+				return;
+			}
+		}
 		if self.dirty && !force {
 			return self.message_log(Message::UnsavedProgress);
+		}
+		if self.docs.len() == 1 && quit_on_last {
+			self.drop_swap();
+			self.close = true;
+			return;
+		}
+		let last = self.docs.len() == 1;
+		self.remove_doc(self.cur);
+		if !last {
+			self.announce_buffer();
+		}
+	}
+
+	// without it, an empty buffer is left if it was the only one
+	fn remove_doc(&mut self, i: usize) {
+		if i != self.cur {
+			self.docs.remove(i);
+			self.cur -= (i < self.cur) as usize;
+			return;
 		}
 		self.cancel_search();
 		self.drop_swap();             // closing: nothing left to recover (the buffer is saved, or thrown away on purpose)
 		if self.docs.len() == 1 {
-			if quit_on_last {
-				self.close = true;
-			} else {
-				let empty = Doc { ed: Editor::new(), id: egui::Id::unique("edit_area"), filename: NO_NAME.to_owned(), dirty: false, loading: None };
-				self.put_current(empty);
-			}
+			let empty = Doc { ed: Editor::new(), id: new_id(), filename: NO_NAME.to_owned(), dirty: false, loading: None, full: None };
+			self.put_current(empty);
 			return;
 		}
 		self.docs.remove(self.cur);
@@ -1488,22 +1628,22 @@ impl Jot {
 		if let Some(d) = self.docs[self.cur].take() {
 			self.put_current(d);       // the buffer that was closed is dropped with the fields it replaces
 		}
-		self.announce_buffer();
 	}
 
 	// :wa, stops at the first buffer that cannot be written (and stays on it)
-	fn write_all(&mut self) -> bool {
-		let start = self.cur;
+	fn write_all(&mut self, force: bool) -> bool {
+		let (start, focus) = (self.cur, self.panel.focus);
 		for i in 0..self.docs.len() {
 			if !self.doc_dirty(i) {
 				continue;
 			}
 			self.switch_to(i);
-			if !self.write("") {
+			if !self.write_from("", None, force) {
 				return false;
 			}
 		}
 		self.switch_to(start);
+		self.panel.focus = focus;
 		true
 	}
 
@@ -1525,9 +1665,9 @@ impl Jot {
 		//  two Jot windows at once see each other's swap files as crash leftovers (:recover! would delete
 		// them); a swap write that is still running on its thread can bring back a file that was just deleted.
 	
-		fn swap_path(&self, name: &str, id: egui::Id) -> PathBuf {
+		fn swap_path(&self, name: &str, id: u64) -> PathBuf {
 			let key = if name == NO_NAME {
-				format!("noname-{:016x}", id.value())
+				format!("noname-{id:016x}")
 			} else {
 				let mut h = std::collections::hash_map::DefaultHasher::new();
 				path_key(Path::new(name)).hash(&mut h);
@@ -1567,6 +1707,10 @@ impl Jot {
 			if self.autosave.is_none() || !self.dirty || self.filename == NO_NAME || self.ed.buf.large() || !Path::new(&self.filename).is_file() {
 				return;
 			}
+			// another program changed the file: say so every time until the user decides (:w! or :e!), and stay on for the other files
+			if self.ed.buf.changed_outside(Path::new(&self.filename)) {
+				return self.error_log(Error::ChangedOutside(file_name_of(Path::new(&self.filename))));
+			}
 			if self.write("") {
 				self.message_log(Message::Autosaved(file_name_of(Path::new(&self.filename))));
 			} else {
@@ -1576,7 +1720,7 @@ impl Jot {
 		}
 	
 		// called every frame: the timers for swap files and autosave
-		fn tick_saves(&mut self, ctx: &egui::Context) {
+		fn tick_saves(&mut self, ctx: &Wake) {
 			let now = Instant::now();
 			if !self.swap_stale {
 				self.last_swap = now;
@@ -1585,7 +1729,7 @@ impl Jot {
 				self.last_auto = now;
 			}
 			if self.dirty && (self.swap.is_some() || self.autosave.is_some()) {
-				ctx.request_repaint_after(Duration::from_secs(1));   // wake up to check the timers
+				ctx.after(Duration::from_secs(1));   // wake up to check the timers
 			}
 			if let Some(secs) = self.swap {
 				if self.swap_stale && now.duration_since(self.last_swap).as_secs() >= secs {
@@ -1635,6 +1779,7 @@ impl Jot {
 		// :recover opens every recovery file as a modified buffer (save it with :w, or :bd! to throw it away);
 		// :recover! deletes them all
 		fn recover(&mut self, discard: bool) {
+			self.panel.focus = false;
 			let swaps = self.leftover_swaps();
 			if discard {
 				for (p, _, _) in &swaps {
@@ -1648,13 +1793,17 @@ impl Jot {
 			for (p, name, text) in &swaps {
 				let mut ed = Editor::new();
 				ed.load(Buffer::from_text(text));
-				let pristine = self.filename == NO_NAME && !self.dirty && self.ed.buf.len_chars() == 0;
+				// a file written after its recovery file was changed by another program: :w must ask first
+				//  a change from before the last recovery write is not noticed, the recovery file does not say what it was based on
+				let saved_at = buffer::stamp(p).map(|s| s.0);
+				ed.buf.disk = buffer::stamp(Path::new(name)).filter(|s| Some(s.0) <= saved_at);
+				let pristine = self.pristine();
 				if pristine {
 					self.ed = ed;
 					self.filename = name.clone();
 					self.dirty = true;
 				} else {
-					self.add_doc(Doc { ed, id: egui::Id::unique("edit_area"), filename: name.clone(), dirty: true, loading: None });
+					self.add_doc(Doc { ed, id: new_id(), filename: name.clone(), dirty: true, loading: None, full: None });
 				}
 				self.write_swap();                       // the recovered text is under this session's protection first,
 				if self.swap_path(&self.filename, self.edit_id) != *p {
@@ -1669,6 +1818,7 @@ impl Jot {
 	// :tutor / :help: the playground text in an unnamed buffer (the empty one you start with is filled)
 	//  no topics (:help set); the index at the top of the text is the table of contents
 	fn tutor(&mut self) {
+		self.panel.focus = false;
 		self.cancel_search();
 		self.link_back.clear();
 		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_path(i) == TUTOR_NAME) {
@@ -1676,12 +1826,12 @@ impl Jot {
 		} else {
 			let mut ed = Editor::new();
 			ed.load(Buffer::from_text(TUTOR));
-			if self.filename == NO_NAME && !self.dirty && self.ed.buf.len_chars() == 0 {
+			if self.pristine() {
 				self.ed = ed;
 				self.filename = TUTOR_NAME.to_owned();
 				self.swap_stale = false;
 			} else {
-				self.add_doc(Doc { ed, id: egui::Id::unique("edit_area"), filename: TUTOR_NAME.to_owned(), dirty: false, loading: None });
+				self.add_doc(Doc { ed, id: new_id(), filename: TUTOR_NAME.to_owned(), dirty: false, loading: None, full: None });
 			}
 		}
 		self.cmd = "tutor: the index is at the top, you can try everything, it cannot be saved".to_owned();
@@ -1715,7 +1865,6 @@ impl Jot {
 			links::Target::Command(text) => {
 				self.set_mode(Mode::Command);
 				self.cmd = text;
-				self.caret_end = true;
 			}
 			links::Target::Unknown(t) => self.error_log(Error::BadLink(t)),
 		}
@@ -1729,18 +1878,17 @@ impl Jot {
 		}
 	}
 
-	// Files handed over by a Jot that was started later: a buffer each, and this window comes to the front.
-	fn open_incoming(&mut self, ui: &egui::Ui) {
-		let Some(rx) = &self.inbox else { return };
+	// Files handed over by a Jot that was started later: a buffer each. True when there were some: the window comes to the front.
+	fn open_incoming(&mut self) -> bool {
+		let Some(rx) = &self.inbox else { return false };
 		let batches: Vec<Vec<String>> = rx.try_iter().collect();
 		if batches.is_empty() {
-			return;
+			return false;
 		}
 		for file in batches.concat() {
 			self.edit(&file, false);
 		}
-		ui.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-		ui.send_viewport_cmd(egui::ViewportCommand::Focus);   //  Windows may only flash the taskbar button instead
+		true
 	}
 
 	// :e file opens the file in a buffer of its own (or goes to the buffer that has it);
@@ -1748,15 +1896,21 @@ impl Jot {
 	fn edit(&mut self, arg: &str, force: bool) {
 		let arg = arg.trim();
 		let reload = arg.is_empty();
+		if reload && let Some(t) = self.term() {       // :e in the terminal of a command runs it again
+			match (&t.cmd, t.exit()) {
+				(Some(cmd), Some(_)) => {
+					let cmd = cmd.clone();
+					self.rerun(&cmd);
+				}
+				_ => self.error_log(Error::ShellBusy),
+			}
+			return;
+		}
+
 		if reload && self.filename == TUTOR_NAME {       // back to the text as it was written
 			self.ed.load(Buffer::from_text(TUTOR));
 			self.link_back.clear();
 			return;
-		}
-
-		if reload && self.shell_job.is_none() && self.output_index() == Some(self.cur) && !self.last_shell.is_empty() {
-			let cmd = self.last_shell.clone();      // :e in the output buffer runs the command again
-			return self.shell_cmd(&cmd, false);
 		}
 
 		// No argument: reload the current file. No argument and no name: error.
@@ -1775,6 +1929,7 @@ impl Jot {
 			return;
 		}
 
+		self.panel.focus = false;
 		let full = simplify(&self.resolve(&target));
 
 		if target.ends_with(['/', '\\']) || full.is_dir() {
@@ -1808,7 +1963,7 @@ impl Jot {
 
 		self.cancel_search();
 		// a reload, or the empty unnamed buffer you start with, is filled; anything else gets a buffer of its own
-		let pristine = self.filename == NO_NAME && !self.dirty && self.ed.buf.len_chars() == 0;
+		let pristine = self.pristine();
 		if reload || pristine {
 			self.ed.load(buf);
 			self.filename = path.clone();
@@ -1817,7 +1972,7 @@ impl Jot {
 		} else {
 			let mut ed = Editor::new();
 			ed.load(buf);
-			self.add_doc(Doc { ed, id: egui::Id::unique("edit_area"), filename: path.clone(), dirty: false, loading: None });
+			self.add_doc(Doc { ed, id: new_id(), filename: path.clone(), dirty: false, loading: None, full: None });
 		}
 
 		self.loading = None;
@@ -1833,17 +1988,29 @@ impl Jot {
 
 
 	fn write(&mut self, arg: &str) -> bool {
-		if self.filename == TUTOR_NAME {
+		self.write_from(arg, None, false)
+	}
+
+	// :w, while a terminal has the keyboard: what it shows is saved, and it goes on
+	fn write_cmd(&mut self, arg: &str, force: bool) -> bool {
+		let screen = self.term().map(|t| Buffer::from_text(&t.text()));
+		self.write_from(arg, screen, force)
+	}
+
+	// `screen`: the text to save, if it is not the current buffer
+	// `force`: also when another program changed the file since it was read or saved, or when the name is taken (:w!)
+	fn write_from(&mut self, arg: &str, mut screen: Option<Buffer>, force: bool) -> bool {
+		if self.filename == TUTOR_NAME && screen.is_none() {
 			self.error_log(Error::TutorNotSaved);
 			return false;
 		}
 		let arg = arg.trim();
-		let unnamed = self.filename == NO_NAME;
+		let unnamed = self.filename == NO_NAME && screen.is_none();
 
 		// No argument: use the current file name. No argument and no name: error.
 		let target: String = if !arg.is_empty() {
 			arg.to_owned()
-		} else if !unnamed {
+		} else if self.filename != NO_NAME && screen.is_none() {
 			self.filename.clone()
 		} else {
 			self.error_log(Error::NoFileName);
@@ -1865,11 +2032,27 @@ impl Jot {
 		}
 
 		// Are we saving the buffer's own file? Decide before anything changes.
-		let same_file = !unnamed
+		let same_file = self.filename != NO_NAME && screen.is_none()
 			&& path_key(&full) == path_key(&simplify(&self.resolve(&self.filename)));
 
+		if same_file && !force && self.ed.buf.changed_outside(&full) {
+			self.error_log(Error::ChangedOutside(file_name_of(&full)));
+			return false;
+		}
+		if !same_file && !force && full.exists() {
+			self.error_log(Error::FileExists(file_name_of(&full)));
+			return false;
+		}
+
 		self.cancel_search();   // it holds the file open, and Windows cannot replace an open file
-		if let Err(e) = self.ed.buf.save(&full) {
+		let before = buffer::stamp(&full);
+		let res = screen.as_mut().unwrap_or(&mut self.ed.buf).save(&full);
+		let after = buffer::stamp(&full);
+		// a save that failed halfway changed the file too, and that was us, not another program
+		if (unnamed || same_file) && (res.is_ok() || after != before) {
+			self.ed.buf.disk = after;
+		}
+		if let Err(e) = res {
 			if e.kind() == io::ErrorKind::NotFound {
 				let parent = full.parent().map(|p| p.display().to_string()).unwrap_or_default();
 				self.error_log(Error::NoSuchFile(parent));
@@ -1899,10 +2082,11 @@ impl Jot {
 			self.lsp.saved(&self.filename, &self.ed.buf);
 		}
 
+		let buf = screen.as_ref().unwrap_or(&self.ed.buf);
 		self.message_log(Message::Written {
 			path,
-			lines: self.ed.buf.text_lines(),
-			bytes: self.ed.buf.len_bytes(),
+			lines: buf.text_lines(),
+			bytes: buf.len_bytes(),
 		});
 		true
 	}
@@ -1919,12 +2103,82 @@ impl Jot {
 
 	// Which regex to paint right now, if any.
 	fn highlight_regex(&self) -> Option<&regex::Regex> {
-		if self.mode == Mode::Command {
-			if let Some(re) = &self.preview_re {
-				return Some(re);                  // live preview while typing /pattern
-			}
+		self.preview().or_else(|| if self.hl_search && !self.hl_off { self.search_re.as_ref() } else { None })
+	}
+
+	// the /pattern that is being typed
+	fn preview(&self) -> Option<&regex::Regex> {
+		self.preview_re.as_ref().filter(|_| self.mode == Mode::Command)
+	}
+
+	// ---------------------------------------------------------------- incremental search (:set incsearch), as in Neovim
+
+	// The command bar was edited: go to the first match after the place where the search began, or back to that place when
+	// there is none. (Not in a terminal: Enter searches it, as without incsearch.)
+	fn inc_typed(&mut self) {
+		if !self.inc_search || !self.cmd.starts_with(['/', '?']) || self.term().is_some() {
+			self.stop_inc();
+			return;
 		}
-		if self.hl_search && !self.hl_off { self.search_re.as_ref() } else { None }
+		let forward = self.cmd.starts_with('/');
+		let ed = &self.ed;
+		let inc = self.inc.get_or_insert_with(|| IncSearch { start: ed.place(), from: ed.caret, stepped: false, found: None });
+		if std::mem::take(&mut inc.stepped) && let Some((at, ..)) = inc.found {
+			// go on from the match F3 went to, which may still be one: a search does not look at the place it starts from
+			inc.from = match forward {
+				true if at == 0 => ed.buf.len_chars(),
+				true => ed.buf.prev_idx(at),
+				false => ed.buf.next_idx(at),
+			};
+		}
+		let from = inc.from;
+		self.cancel_search();
+		match self.preview_re.clone() {
+			Some(re) => self.inc_find(re, from, forward),
+			None => self.inc_found(None),
+		}
+	}
+
+	// F3 / Shift+F3 while the pattern is typed (Ctrl+G / Ctrl+T in Neovim)
+	fn inc_step(&mut self, same_direction: bool) {
+		let forward = self.cmd.starts_with('/') == same_direction;
+		let (Some(re), Some(found)) = (self.preview_re.clone(), self.inc.as_ref().and_then(|i| i.found)) else { return };
+		self.cancel_search();
+		if let Some(inc) = &mut self.inc {
+			(inc.stepped, inc.found) = (true, Some(found));      // Enter may come before a large file was searched
+		}
+		self.inc_find(re, found.0, forward);
+	}
+
+	fn inc_find(&mut self, re: regex::Regex, from: usize, forward: bool) {
+		if let Some(snap) = self.ed.buf.snapshot() {
+			return self.search_on_thread(snap, re, from, forward, true);
+		}
+		self.inc_found(self.ed.buf.find(&re, from, forward));
+	}
+
+	fn inc_found(&mut self, found: Option<(usize, usize, bool)>) {
+		let Some(inc) = &mut self.inc else { return };
+		inc.found = found;
+		match found {
+			Some((at, ..)) => self.ed.jump_to(at),
+			None => self.ed.go_back(&inc.start),
+		}
+	}
+
+	// The incremental search is over: the text goes back to where it was. Enter then goes to what was found.
+	fn stop_inc(&mut self) -> Option<IncSearch> {
+		let inc = self.inc.take()?;
+		self.cancel_search();
+		self.ed.go_back(&inc.start);
+		Some(inc)
+	}
+
+	// ... or it stays where it is
+	fn inc_stay(&mut self) {
+		if self.inc.take().is_some() {
+			self.cancel_search();
+		}
 	}
 
 	// :s/pattern/replacement/[gi] on the caret's line, :%s/... on the whole file. One undo step.
@@ -1962,8 +2216,11 @@ impl Jot {
 		}
 	}
 
-	// /pattern and ?pattern. An empty pattern reuses the last one.
+	// Enter after /pattern or ?pattern. An empty pattern reuses the last one.
 	fn search(&mut self, pat: &str, forward: bool) {
+		let typed = self.preview().is_some_and(|re| re.as_str() == pat);     // else a shortcut runs it
+		let inc = self.stop_inc();
+		self.set_mode(Mode::Edit);
 		let pat = if pat.is_empty() { self.search_pat.clone() } else { pat.to_owned() };
 		if pat.is_empty() {
 			self.error_log(Error::NoPreviousPattern);
@@ -1980,38 +2237,55 @@ impl Jot {
 		self.search_re = Some(re);
 		self.search_fwd = forward;
 		self.hl_off = false;
-		self.jump_to_match(forward);
+		match inc {
+			Some(IncSearch { found: Some(found), .. }) if typed => self.finish_search(Some(found), forward),
+			Some(inc) if typed => self.jump_to_match(forward, inc.from),
+			_ => self.jump_to_match(forward, self.ed.caret),
+		}
 	}
 
 	// n (same direction) and N (opposite direction)
 	fn search_again(&mut self, same_direction: bool) {
+		if self.inc.is_some() {
+			return self.inc_step(same_direction);
+		}
 		if self.search_re.is_none() {
 			self.error_log(Error::NoPreviousPattern);
 			return;
 		}
 		self.hl_off = false;
 		let forward = if same_direction { self.search_fwd } else { !self.search_fwd };
-		self.jump_to_match(forward);
+		self.jump_to_match(forward, self.ed.caret);
 	}
 
-	fn jump_to_match(&mut self, forward: bool) {
+	fn jump_to_match(&mut self, forward: bool, from: usize) {
 		let Some(re) = self.search_re.clone() else { return; };   // cloning a Regex is cheap
 		self.cancel_search();
+		if let Some(t) = self.term() {
+			if !t.search(&re, forward) {
+				self.error_log(Error::PatternNotFound(self.search_pat.clone()));
+			}
+			return;
+		}
 		// a large file is searched on another thread, on a frozen copy of the document
 		if let Some(snap) = self.ed.buf.snapshot() {
-			let (tx, rx) = mpsc::channel();
-			let stop = Arc::new(AtomicBool::new(false));
-			let (caret, stop2) = (self.ed.caret, stop.clone());
-			std::thread::spawn(move || {
-				let _ = tx.send(snap.find_until(&re, caret, forward, &stop2));
-			});
-			self.search_job = Some(SearchJob { rx, stop, forward });
+			self.search_on_thread(snap, re, from, forward, false);
 			let prefix = if self.search_fwd { '/' } else { '?' };
 			self.cmd = format!("{prefix}{} (searching, Esc cancels)", self.search_pat);
 			return;
 		}
-		let found = self.ed.buf.find(&re, self.ed.caret, forward);
+		let found = self.ed.buf.find(&re, from, forward);
 		self.finish_search(found, forward);
+	}
+
+	fn search_on_thread(&mut self, snap: Buffer, re: regex::Regex, from: usize, forward: bool, inc: bool) {
+		let (tx, rx) = mpsc::channel();
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop2 = stop.clone();
+		std::thread::spawn(move || {
+			let _ = tx.send(snap.find_until(&re, from, forward, &stop2));
+		});
+		self.search_job = Some(SearchJob { rx, stop, forward, inc });
 	}
 
 	// ---------------------------------------------------------------- language servers
@@ -2045,7 +2319,7 @@ impl Jot {
 		self.lsp.sync(self.lsp_on, &mut files);
 	}
 
-	fn poll_lsp(&mut self, ctx: &egui::Context) {
+	fn poll_lsp(&mut self, ctx: &Wake) {
 		self.lsp.set_ctx(ctx);
 		self.lsp_flush();                 // so a diagnostic for an older text is recognized as one
 		let events = self.lsp.poll();
@@ -2087,9 +2361,6 @@ impl Jot {
 			}
 			Event::Hover { text, full } => {
 				if full {
-					if self.shell_job.is_some() {
-						return self.error_log(Error::ShellBusy);
-					}
 					self.open_output(":hover");
 					self.ed.append(&format!("{}\n", text.trim_end()));
 				} else {
@@ -2185,8 +2456,6 @@ impl Jot {
 		}).collect();
 		if lines.is_empty() {
 			self.cmd = "no diagnostics".to_owned();
-		} else if self.shell_job.is_some() {
-			self.error_log(Error::ShellBusy);
 		} else {
 			self.open_output(":diag");
 			self.ed.append(&format!("{}\n", lines.join("\n")));
@@ -2207,34 +2476,31 @@ impl Jot {
 				self.cmd = "language servers stopped, they start again when a file needs one".to_owned();
 			}
 			"log" => match self.lsp.log(&self.filename) {
-				Some(log) if self.shell_job.is_none() => {
+				Some(log) => {
 					self.open_output(":lsp log");
 					self.ed.append(&format!("{log}\n"));
 				}
-				Some(_) => self.error_log(Error::ShellBusy),
 				None => self.cmd = "no running language server for this file".to_owned(),
 			},
 			"reload" => {
-				let n = self.lsp.load(&self.config_dir);
-				self.clear_diagnostics();
-				self.cmd = format!("{n} language server{} in {}", if n == 1 { "" } else { "s" }, lsp::SERVERS_FILE);
+				match self.load_servers() {
+					Ok(n) => {
+						self.clear_diagnostics();
+						self.cmd = format!("{n} language server{} in {}", if n == 1 { "" } else { "s" }, lsp::SERVERS_FILE);
+					}
+					Err(e) => self.cmd = e,        // the servers from before stay
+				}
 			}
 			other => self.error_log(Error::WrongArgument { arg: other.to_owned(), cmd: "lsp".to_owned() }),
 		}
 	}
 
-	// ---------------------------------------------------------------- commands (:! and :r !)
+	// ---------------------------------------------------------------- the output buffer
 
 	// The buffer that shows the output, as long as it is still unnamed (saved with :w <name> it is an ordinary file).
 	fn output_index(&self) -> Option<usize> {
 		let id = self.output_id?;
 		(0..self.docs.len()).find(|&i| self.doc_id(i) == id && self.doc_path(i) == NO_NAME)
-	}
-
-	// the editor of the output buffer, wherever it is (the one on screen, or parked)
-	fn output_ed(&mut self) -> Option<&mut Editor> {
-		let i = self.output_index()?;
-		if i == self.cur { Some(&mut self.ed) } else { self.docs[i].as_mut().map(|d| &mut d.ed) }
 	}
 
 	// show the output buffer, empty, with the command on its first line
@@ -2243,8 +2509,8 @@ impl Jot {
 			Some(i) => self.switch_to(i),
 			None => {
 				// the empty unnamed buffer you start with is used, otherwise a buffer of its own
-				if !(self.filename == NO_NAME && !self.dirty && self.ed.buf.len_chars() == 0) {
-					self.add_doc(Doc { ed: Editor::new(), id: egui::Id::unique("edit_area"), filename: NO_NAME.to_owned(), dirty: false, loading: None });
+				if !self.pristine() {
+					self.add_doc(Doc { ed: Editor::new(), id: new_id(), filename: NO_NAME.to_owned(), dirty: false, loading: None, full: None });
 				}
 				self.output_id = Some(self.edit_id);
 			}
@@ -2257,13 +2523,14 @@ impl Jot {
 		self.swap_stale = false;
 	}
 
-	// `insert`: `:r !cmd`, the output goes below the caret's line when the command ends. Otherwise it fills the
-	// [Output] buffer as it arrives.
+	// ---------------------------------------------------------------- :r !
+
+	// The output goes below the caret's line when the command ends.
 	//  a command that starts others and exits leaves them running (Esc does not reach them), and one that
 	// waits for input gets none (stdin is closed). A job object (Windows) or a process group (Unix) would fix the first.
-	fn shell_cmd(&mut self, cmd: &str, insert: bool) {
+	fn insert_output(&mut self, cmd: &str) {
 		if !self.source_stack.is_empty() {
-			return self.error_log(Error::ShellInSource);   // a sourced file could be someone else's
+			return self.error_log(Error::ShellInSource);
 		}
 		if self.shell_job.is_some() {
 			return self.error_log(Error::ShellBusy);
@@ -2272,23 +2539,25 @@ impl Jot {
 		if cmd.is_empty() {
 			return self.error_log(Error::ShellUsage);
 		}
-		if insert && (self.ed.buf.read_only() || self.ed.readonly) {
+		if self.ed.buf.read_only() || self.ed.readonly {
 			return;
 		}
-		let mut c = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
-		#[cfg(windows)]
-		{
-			use std::os::windows::process::CommandExt;
-			c.arg("/C").raw_arg(format!("({cmd}) 2>&1")).creation_flags(0x0800_0000);   // no console window
-		}
+		#[cfg(windows)]                 // else PowerShell writes in the code page of the system, with colors for its errors
+		let (program, args) = terminal::shell(&format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\n{cmd}"));
 		#[cfg(not(windows))]
-		c.arg("-c").arg(format!("exec 2>&1; {cmd}"));      // errors come in the same stream, in order
-		c.current_dir(&self.work_dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-		let mut child = match c.spawn() {
-			Ok(ch) => ch,
+		let (program, args) = terminal::shell(&cmd);
+		let spawn = || {
+			let (out, to) = io::pipe()?;           // one for both, so that errors come in their place
+			let mut c = Command::new(program);
+			c.args(args).current_dir(&self.work_dir).stdin(Stdio::null()).stdout(to.try_clone()?).stderr(to);
+			#[cfg(windows)]
+			std::os::windows::process::CommandExt::creation_flags(c.env("TERM", "dumb").env("NO_COLOR", "1"), 0x0800_0000);   // no console window
+			Ok::<_, io::Error>((c.spawn()?, out))      // `c` ends here and its side of the pipe with it, so reading can end
+		};
+		let (child, mut out) = match spawn() {
+			Ok(started) => started,
 			Err(e) => return self.error_log(Error::ShellFailed(e.to_string())),
 		};
-		let mut out = child.stdout.take().expect("stdout was piped");
 		let child = Arc::new(Mutex::new(child));
 		let (tx, rx) = mpsc::channel();
 		let c2 = child.clone();
@@ -2322,31 +2591,22 @@ impl Jot {
 		});
 		self.last_shell = cmd.clone();
 		self.cmd = format!("!{cmd} (running, Esc stops)");
-		if !insert {
-			self.open_output(&cmd);
-		}
-		self.shell_job = Some(ShellJob { rx, child, cmd, insert_into: insert.then_some(self.edit_id), collected: String::new() });
+		self.shell_job = Some(ShellJob { rx, child, cmd, insert_into: self.edit_id, collected: String::new() });
 	}
 
 	fn cancel_shell(&mut self) {
 		if let Some(job) = self.shell_job.take() {
 			let _ = job.child.lock().unwrap().kill();   // its thread ends when the pipe closes or its next send fails
-			if job.insert_into.is_none() {
-				if let Some(e) = self.output_ed() {
-					e.append("[stopped]\n");
-				}
-			}
 		}
 	}
 
 	// take what arrived from a running command (called every frame)
-	fn poll_shell(&mut self, ctx: &egui::Context) {
+	fn poll_shell(&mut self, ctx: &Wake) {
 		let Some(job) = &mut self.shell_job else { return };
-		let mut text = String::new();
 		let mut done = None;
 		loop {
 			match job.rx.try_recv() {
-				Ok(ShellMsg::Out(t)) => text += &t,
+				Ok(ShellMsg::Out(t)) => job.collected += &t,
 				Ok(ShellMsg::Done { code, cut }) => {
 					done = Some((code, cut));
 					break;
@@ -2358,22 +2618,8 @@ impl Jot {
 				}
 			}
 		}
-		let into = job.insert_into;
-		if into.is_some() {
-			job.collected += &text;
-		}
 		if done.is_none() {
-			ctx.request_repaint_after(Duration::from_millis(50));
-		}
-		if into.is_none() {
-			if self.output_index().is_none() {
-				return self.cancel_shell();        // the output buffer was closed: nothing to show it in
-			}
-			if !text.is_empty() {
-				if let Some(e) = self.output_ed() {
-					e.append(&text);
-				}
-			}
+			ctx.after(Duration::from_millis(50));
 		}
 		if let Some((code, cut)) = done {
 			let job = self.shell_job.take().expect("checked above");
@@ -2382,56 +2628,44 @@ impl Jot {
 	}
 
 	fn finish_shell(&mut self, job: ShellJob, code: Option<i32>, cut: bool) {
-		let mut notes = String::new();
-		match code {
-			Some(0) => {}
-			Some(c) => notes += &format!("[exit code {c}]\n"),
-			None => notes += "[ended without an exit code]\n",
+		let failed = match code {
+			_ if cut => format!(" (cut at {} MB)", SHELL_MAX >> 20),
+			Some(0) => String::new(),
+			Some(c) => format!(" (exit code {c})"),
+			None => " (it was stopped)".to_owned(),
+		};
+		if job.insert_into != self.edit_id {
+			return self.error_log(Error::ShellBufferChanged);
 		}
-		if cut {
-			notes += &format!("[output cut at {} MB]\n", SHELL_MAX >> 20);
+		let text = job.collected.trim_end_matches('\n');
+		if !text.is_empty() {
+			let line = self.ed.buf.line_col(self.ed.caret).0;
+			self.ed.jump_to(self.ed.buf.line_end(line));
+			self.ed.insert(&format!("\n{text}"));
 		}
-		let failed = if notes.is_empty() { "" } else { " (it failed)" };
-		if let Some(id) = job.insert_into {
-			if id != self.edit_id {
-				return self.error_log(Error::ShellBufferChanged);
-			}
-			let text = job.collected.trim_end_matches('\n');
-			if !text.is_empty() {
-				let line = self.ed.buf.line_col(self.ed.caret).0;
-				self.ed.jump_to(self.ed.buf.line_end(line));
-				self.ed.insert(&format!("\n{text}"));
-			}
-			self.cmd = format!("!{}: {} lines inserted{failed}", job.cmd, text.lines().count());
-			return;
-		}
-		let Some(e) = self.output_ed() else { return };
-		let n = e.buf.len_chars();
-		if n > 0 && e.buf.char_before(n) != Some('\n') {
-			e.append("\n");
-		}
-		e.append(&notes);
-		let lines = e.buf.text_lines();
-		self.cmd = format!("!{}: {} lines{failed}", job.cmd, lines);
+		self.cmd = format!("!{}: {} lines inserted{failed}", job.cmd, text.lines().count());
 	}
 
 	// stop a running background search (the document is about to change, or the user asked)
 	fn cancel_search(&mut self) {
+		if let Some(inc) = &mut self.inc {
+			inc.found = None;
+		}
 		if let Some(job) = self.search_job.take() {
 			job.stop.store(true, Ordering::Relaxed);
 		}
 	}
 
 	// pick up the result of a background search, if it is ready
-	fn poll_search(&mut self, ctx: &egui::Context) {
+	fn poll_search(&mut self, ctx: &Wake) {
 		let Some(job) = &self.search_job else { return; };
-		let forward = job.forward;
+		let (forward, inc) = (job.forward, job.inc);
 		match job.rx.try_recv() {
 			Ok(found) => {
 				self.search_job = None;
-				self.finish_search(found, forward);
+				if inc { self.inc_found(found) } else { self.finish_search(found, forward) }
 			}
-			Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+			Err(mpsc::TryRecvError::Empty) => ctx.after(std::time::Duration::from_millis(50)),
 			Err(mpsc::TryRecvError::Disconnected) => self.search_job = None,
 		}
 	}
@@ -2462,14 +2696,10 @@ impl Jot {
 	fn run(&mut self, line : &str){
 		// /pattern searches forward, ?pattern backward
 		if let Some(pat) = line.strip_prefix('/') {
-			self.set_mode(Mode::Edit);
-			self.search(pat, true);
-			return;
+			return self.search(pat, true);
 		}
 		if let Some(pat) = line.strip_prefix('?') {
-			self.set_mode(Mode::Edit);
-			self.search(pat, false);
-			return;
+			return self.search(pat, false);
 		}
 
 		let Some(rest) = line.strip_prefix(':') else {
@@ -2479,10 +2709,13 @@ impl Jot {
 		
 		let rest = rest.trim();
 		let (name, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+		if name == "mode" {
+			return self.mode_cmd(arg.trim());      // before the command bar is left: it may be where to stay
+		}
 		self.set_mode(Mode::Edit);
 
 		if let Some(shell) = rest.strip_prefix('!') {
-			return self.shell_cmd(shell.trim(), false);
+			return self.terminal_cmd(shell.trim());
 		}
 
 		// :s/a/b/ and :%s/a/b/ (the pattern may hold spaces, so this looks at all of `rest`)
@@ -2502,6 +2735,8 @@ impl Jot {
 		
 		match name {
 			"pwd" => self.message_log(Message::WorkDir),
+			"term" | "terminal" => self.term_cmd(arg),
+			"kill" => self.kill_cmd(arg),
 			"def" | "definition" | "gd" => self.lsp_ask(lsp::Req::Definition),
 			"hover" => self.lsp_ask(lsp::Req::Hover { full: false }),
 			"hover!" => self.lsp_ask(lsp::Req::Hover { full: true }),
@@ -2518,14 +2753,11 @@ impl Jot {
 			"back" => self.back_link(),
 			"syntax" => self.syntax_cmd(arg),
 			"r" => match arg.trim().strip_prefix('!') {
-				Some(cmd) => self.shell_cmd(cmd.trim(), true),
+				Some(cmd) => self.insert_output(cmd.trim()),
 				None => self.error_log(Error::ShellUsage),
 			},
 			"map" => self.map_cmd(arg),
-			"unmap" => match parse_key(arg.trim()) {
-				Some(k) => self.keymap.retain(|m| m.0 != k),
-				None => self.error_log(Error::BadKey(arg.trim().to_owned())),
-			},
+			"unmap" => self.unmap(arg.trim()),
 			"mapclear" => self.keymap.clear(),
 			"color" => self.color(arg),
 			"source" => {
@@ -2536,11 +2768,11 @@ impl Jot {
 					self.source(&path);
 				}
 			}
-			"w" => {self.write(arg);},
-			"wq" if self.output_index() == Some(self.cur) => self.close_buffer(true, true),   // nothing to write: it just closes
-			"wq" => { if self.write(arg) { self.close_buffer(false, true); } },
-			"wa" => { self.write_all(); },
-			"wqa" | "xa" => { if self.write_all() { self.close = true; } },
+			"w" | "w!" => { self.write_cmd(arg, name == "w!"); },
+			"wq" | "wq!" if self.output_index() == Some(self.cur) || self.term().is_some() => self.close_buffer(true, true),   // nothing to write: it just closes
+			"wq" | "wq!" => { if self.write_from(arg, None, name == "wq!") { self.close_buffer(false, true); } },
+			"wa" | "wa!" => { self.write_all(name == "wa!"); },
+			"wqa" | "xa" | "wqa!" | "xa!" => { if self.write_all(name.ends_with('!')) { self.close = true; } },
 			"qa" | "qa!" => {
 				if name == "qa!" || !self.any_dirty() {
 					for i in 0..self.docs.len() {      // thrown away on purpose: no recovery files either
@@ -2579,10 +2811,6 @@ impl Jot {
 		}
 	}
 	
-////////////////////////////////////////////////////////////////
-///////////////// UI DRAW //////////////////////////////////////
-////////////////////////////////////////////////////////////////
-
 	// The start screen shows when Jot starts with nothing to open. It reads <config>/splash.txt if there is one.
 	//  each paragraph is centered as a block (so ASCII art keeps its shape), no colors or images inside it.
 	fn start_screen(&mut self, nothing_to_open: bool) {
@@ -2594,503 +2822,14 @@ impl Jot {
 
 	// it goes away for good with the first text, file or buffer
 	fn update_splash(&mut self) {
-		if self.splash && (self.ed.buf.len_chars() > 0 || self.filename != NO_NAME || self.docs.len() > 1) {
+		if self.splash && (self.full.is_some() || self.ed.buf.len_chars() > 0 || self.filename != NO_NAME || self.docs.len() > 1) {
 			self.splash = false;
 		}
-	}
-
-	fn draw_splash(&self, ui: &egui::Ui) {
-		let font = egui::FontId::monospace(self.font_px);
-		let m = ui.painter().layout_no_wrap("M".to_owned(), font.clone(), self.theme.splash).size();
-		let text = self.splash_text.replace("{version}", env!("CARGO_PKG_VERSION"))
-									.replace("{home}", self.home_dir.as_str());
-
-		let lines: Vec<String> = text.lines().map(|l| l.trim_end().replace('\t', "    ")).collect();
-		// every paragraph (lines up to a blank one) is centered as a block, without the blanks all its lines start with, so ASCII art keeps its shape
-		// and a one-line paragraph is centered by itself
-		let (mut wide, mut cut) = (vec![0usize; lines.len()], vec![0usize; lines.len()]);
-		let mut i = 0;
-		while i < lines.len() {
-			let end = lines[i..].iter().position(|l| l.is_empty()).map_or(lines.len(), |p| i + p);
-			let indent = lines[i..end].iter().map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);   // blanks all its lines start with
-			let w = lines[i..end].iter().map(|l| l.chars().count()).max().unwrap_or(0) - indent;
-			wide[i..end].fill(w);
-			cut[i..end].fill(indent);
-			i = end + 1;
-		}
-		let area = ui.max_rect();
-		let y = (area.center().y - lines.len() as f32 * m.y / 2.0).max(area.min.y);
-		for (i, l) in lines.iter().enumerate() {
-			let x = (area.center().x - wide[i] as f32 * m.x / 2.0).max(area.min.x);
-			ui.painter().text(egui::pos2(x, y + i as f32 * m.y), egui::Align2::LEFT_TOP, &l[cut[i]..], font.clone(), self.theme.splash);
-		}
-	}
-
-	fn draw_edit_area(&mut self, ui: &mut egui::Ui) {
-		self.update_splash();
-		let style = EditorStyle {
-			background: self.theme.background,
-			font: self.theme.font,
-			caret: self.theme.caret,
-			selection: self.theme.selection,
-			search: self.theme.search,
-			block_caret: self.block_caret,
-			line_numbers: self.line_numbers || self.relative,
-			wrap: self.wrap,
-			pairs: if self.autopair { self.pairs.clone() } else { Vec::new() },
-			font_px: self.font_px,
-		};
-		self.registry.refresh(&self.config_dir.join(LANGUAGES_DIR_NAME), false);   // packs dropped in while running show up
-		let allowed = self.syntax_on && (self.syntax_only.is_empty()
-			|| self.registry.name_for(&self.filename).is_some_and(|n| self.syntax_only.contains(&n.to_lowercase())));
-		let grammar = if allowed { self.registry.for_path(&self.filename) } else { None };
-		self.ed.set_grammar(grammar);
-		self.ed.syntax_palette = self.syntax_on.then_some(self.theme.syntax);
-		if let Some(e) = self.registry.errors.pop() {
-			self.cmd = format!("E: syntax: {e}");
-		}
-		self.ed.conceal = self.filename == TUTOR_NAME;      // the tutor's links and anchors are drawn without their markup
-		self.ed.reveal_caret_line = self.mode == Mode::Command;
-		self.ed.link_color = self.theme.link;
-		self.ed.autoindent = self.autoindent;
-		self.ed.cursorline = self.cursorline.then_some(self.theme.cursorline);
-		self.ed.match_color = self.matchbracket.then_some(self.theme.matchbracket);
-		self.ed.diag_colors = self.lsp_on.then_some(self.theme.diag);
-		self.ed.popup_colors = self.theme.popup;
-		self.ed.diag_float = self.lsp_on;
-		self.ed.match_pairs = self.pairs.iter().filter(|p| p.0 != p.1).copied().collect();
-		self.ed.relative_range = self.relative_range;
-		self.ed.relative = self.relative.then_some(self.line_numbers);   // both on = hybrid
-		let focus = self.mode_changed && self.mode == Mode::Edit;
-		let re = self.highlight_regex().cloned();   // cloning a Regex is cheap
-		let caret = (self.ed.caret, self.ed.anchor);
-		if self.ed.show(ui, self.edit_id, &style, re.as_ref(), focus) {
-			self.cancel_search();   // its positions belong to the old text
-			self.dirty = true;
-			self.swap_stale = true;
-		}
-		if let Some(manual) = self.ed.comp_request.take() {
-			self.lsp_complete(manual);
-		}
-		if let Some(target) = self.ed.link_request.take() {
-			self.follow(&target);
-		}
-		if (self.ed.caret, self.ed.anchor) != caret {
-			self.show_ls = false;   // the :ls row stays until you do something in the text
-		}
-		self.update_splash();       // what was just typed ends it in this frame
-		if self.splash {
-			self.draw_splash(ui);
-		}
-	}
-	
-	// The tab bar: tabs on a strip in the border color. The current tab has the text box's background and is open
-	// at the bottom, so it flows into the text box below it. Returns the tab that was clicked.
-	//  tabs that do not fit are cut off (the current one is kept in view); :b reaches the rest.
-	fn draw_tabs(&mut self, ui: &mut egui::Ui) -> Option<usize> {
-		const LINE: f32 = 2.0;      // the strip's bottom edge, the same thickness as the text box's border
-		const PAD: f32 = 10.0;
-		const GAP: f32 = 2.0;
-		let font = egui::FontId::monospace(self.status_font_px);
-		let galleys: Vec<_> = (0..self.docs.len())
-			.map(|i| {
-				let label = format!("{}{}", if self.doc_dirty(i) { "+ " } else { "" }, self.doc_name(i));
-				ui.painter().layout_no_wrap(label, font.clone(), self.theme.font)
-			})
-			.collect();
-		let tab_h = galleys.iter().map(|g| g.size().y).fold(0.0, f32::max) + 8.0;
-		let (strip, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), tab_h + LINE), egui::Sense::hover());
-		let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 2.0 * PAD).collect();
-		let cur_end: f32 = widths[..=self.cur].iter().sum::<f32>() + GAP * self.cur as f32;
-		let mut x = strip.min.x - (cur_end - strip.width()).max(0.0);
-		let mut click = None;
-		let mut rects = Vec::new();
-		for (i, w) in widths.iter().enumerate() {
-			let r = egui::Rect::from_min_size(egui::pos2(x, strip.min.y), egui::vec2(*w, tab_h));
-			x += w + GAP;
-			if ui.interact(r.intersect(strip), ui.scope_id().with(("tab", i)), egui::Sense::click()).clicked() {
-				click = Some(i);
-			}
-			rects.push(r);
-		}
-		let painter = ui.painter_at(strip);
-		let top = egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 };
-		let idle = self.theme.tab.unwrap_or(self.theme.cborder);
-		let hover = idle.lerp_to_gamma(egui::Color32::WHITE, 0.12);
-		let hovered = ui.input(|i| i.pointer.hover_pos());
-		for (i, r) in rects.iter().enumerate().filter(|(i, _)| *i != self.cur) {
-			let hot = hovered.is_some_and(|p| r.contains(p) && strip.contains(p));
-			painter.rect_filled(*r, top, if hot { hover } else { idle });
-			painter.galley(egui::pos2(r.min.x + PAD, r.center().y - galleys[i].size().y / 2.0), galleys[i].clone(), self.theme.font.gamma_multiply(0.7));
-		}
-		// the current tab reaches down over the strip's bottom edge and into the text box
-		let r = rects[self.cur];
-		painter.rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, strip.max.y)), top, self.theme.tabselected.unwrap_or(self.theme.background));
-		painter.galley(egui::pos2(r.min.x + PAD, r.center().y - galleys[self.cur].size().y / 2.0), galleys[self.cur].clone(), self.theme.font);
-		click
-	}
-
-	// Vim's wildmenu: one row of candidates that takes the place of the status bar.
-	// Vim's wildmenu: one row of candidates that takes the place of the status bar.
-	fn draw_wildmenu(&mut self, ui: &mut egui::Ui) {
-		let (hits, sel) = (self.hits.clone(), self.hit_i);
-		self.draw_wild_row(ui, &hits, sel);
-	}
-
-	// the row itself: path completion candidates, or the :ls buffer list
-	fn draw_wild_row(&mut self, ui: &mut egui::Ui, hits: &[String], hit_i: Option<usize>) {
-		let font_id = egui::FontId::monospace(self.status_font_px);
-		let gap = 12.0;
-		let room = ui.available_width() - 40.0;     // leave space for the < and > markers
-
-		let widths: Vec<f32> = hits.iter()
-			.map(|h| ui.painter().layout_no_wrap(h.clone(), font_id.clone(), self.theme.font).size().x + gap)
-			.collect();
-		let sel = hit_i.unwrap_or(0).min(hits.len() - 1);
-
-		// scroll so the selected candidate is always visible
-		if sel < self.wild_start {
-			self.wild_start = sel;
-		}
-		while self.wild_start < sel && widths[self.wild_start..=sel].iter().sum::<f32>() > room {
-			self.wild_start += 1;
-		}
-
-		// how many candidates fit starting from wild_start
-		let start = self.wild_start;
-		let mut end = start;
-		let mut used = 0.0;
-		while end < widths.len() && (end == start || used + widths[end] <= room) {
-			used += widths[end];
-			end += 1;
-		}
-
-		ui.horizontal(|ui| {
-			ui.spacing_mut().item_spacing.x = gap;
-			if start > 0 { ui.label("<"); }
-			for i in start..end {
-				let mut text = egui::RichText::new(hits[i].as_str());
-				if Some(i) == hit_i {
-					text = text.background_color(self.theme.selection);
-				}
-				ui.label(text);
-			}
-			if end < hits.len() { ui.label(">"); }
-		});
-	}
-	
-	fn draw_status_bar(&mut self, ui: &mut egui::Ui){
-		ui.style_mut().override_font_id = Some(egui::FontId::monospace(self.status_font_px));
-		if self.show_ls {
-			let items: Vec<String> = (0..self.docs.len())
-				.map(|i| format!("{} {}{}", i + 1, if self.doc_dirty(i) { "[+] " } else { "" }, self.doc_name(i)))
-				.collect();
-			let cur = Some(self.cur);
-			self.draw_wild_row(ui, &items, cur);
-			return;
-		}
-		if self.mode == Mode::Command && self.show_hits && !self.hits.is_empty() {
-			self.draw_wildmenu(ui);
-			return;
-		}
-		let (line, col) = self.ed.line_col_1based();
-		let (label, bg) = match self.mode {
-			Mode::Edit => ("EDIT", self.theme.modeedit),
-			Mode::Command => ("COMMAND", self.theme.modecommand),
-		};
-		// the name as it is shown: just the file name (the full path stays in self.filename)
-		let mut name = self.doc_name(self.cur);
-		if self.ed.readonly {
-			name += " (read-only)";
-		}
-		if self.dirty {
-			name += " [+]";
-		}
-		if self.docs.len() > 1 {
-			name += &format!(" [{}/{}]", self.cur + 1, self.docs.len());
-		}
-		// problems of the language server: how many (the message of the one at the caret is in the box of the editor)
-		let (errors, warnings) = self.ed.diag_counts();
-		let counts = (errors + warnings > 0).then(|| (format!("E{errors} W{warnings}"), self.theme.diag[if errors > 0 { 0 } else { 1 }]));
-		ui.horizontal(|ui| {
-			// the mode in a colored label, the name right next to it; the position at the right end
-			egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
-				ui.label(egui::RichText::new(format!("{label:^7}")).color(self.theme.modefont).strong());   // padded: the same width for every mode (the font is monospace)
-			});
-			ui.label(name);
-			if let Some((t, c)) = counts {
-				ui.label(egui::RichText::new(t).color(c));
-			}
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
-					//  padded to 9 columns so the box keeps its size until a position gets longer than that
-					ui.label(egui::RichText::new(format!("{:^9}", format!("{line}:{col}"))).color(self.theme.modefont).strong());
-				});
-			});
-		});
-	}
-	
-	fn draw_command_bar(&mut self, ui: &mut egui::Ui) {
-		ui.style_mut().override_font_id = Some(egui::FontId::monospace(self.cmd_font_px));
-		self.apply_caret_style(ui);
-		
-		let cmd_id = egui::Id::unique("command_line");
-		
-		let has_focus = ui.memory(|m| m.has_focus(cmd_id));
-		// Shift+Tab must be checked first: a plain Tab check would also match it.
-		let (tab_back, tab_fwd, up, down) = if has_focus {
-			ui.input_mut(|i| (
-				i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab),
-				i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
-				i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-				i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-			))
-		} else {
-			(false, false, false, false)
-		};
-		if std::mem::take(&mut self.caret_end) {
-			let mut state = egui::TextEdit::load_state(ui.ctx(), cmd_id).unwrap_or_default();
-			state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(self.cmd.chars().count()))));
-			state.store(ui.ctx(), cmd_id);
-		}
-		let recalled = (up || down) && self.recall(up);
-		if recalled || ((tab_back || tab_fwd) && self.complete(!tab_back)) {
-			// Put the caret at the end of the new text.
-			let len = self.cmd.chars().count();
-			if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), cmd_id) {
-				state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(len))));
-				state.store(ui.ctx(), cmd_id);
-			}
-		}
-		
-		let out = egui::TextEdit::singleline(&mut self.cmd)
-			.id(cmd_id) 
-			.desired_width(f32::INFINITY)
-			.frame(egui::Frame::NONE.fill(self.theme.cbackground).inner_margin(egui::Margin::symmetric(4, 2)))
-			.interactive(self.mode == Mode::Command)
-			.show(ui);
-		let response = out.response.clone();       // a copy, so `out` stays usable below
-
-		if response.has_focus() {
-			ui.memory_mut(|m| m.set_focus_lock_filter(cmd_id, egui::EventFilter {
-				tab: true,
-				horizontal_arrows: true,
-				vertical_arrows: true,
-				..Default::default()
-			}));
-		}
-		
-		if response.changed() || recalled {
-			if response.changed() {
-				self.hist_pos = None;      // typing makes the text the user's own again
-			}
-			self.build_hits();
-			self.show_hits = false;   // the user typed, so hide the menu until the next Tab
-			// typing /pattern or ?pattern: compile it for the live highlight (errors are only shown on Enter)
-			self.preview_re = self.cmd.strip_prefix(['/', '?'])
-				.filter(|p| !p.is_empty())
-				.and_then(|p| self.compile_search(p).ok());
-		}
-
-		if self.mode_changed && self.mode == Mode::Command {
-			response.request_focus();
-		}
-
-		// Block caret, only while the command bar has focus
-		if self.block_caret && response.has_focus() {
-			if let Some(range) = out.state.cursor.char_range() {
-				// At the end of the text there is no next character, so use the width of a space.
-				let font_id = ui.style().override_font_id.clone()
-					.unwrap_or_else(|| egui::TextStyle::Body.resolve(ui.style()));
-				let space = ui.painter().layout_no_wrap(" ".to_owned(), font_id, self.theme.font).size().x;
-				let width = caret_width(&out.galley, range.primary, space);
-
-				paint_block_caret(ui, &out.galley, out.galley_pos, range.primary, width, self.theme.caret.gamma_multiply(0.5));
-			}
-		}
-
-		if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-			let line = std::mem::take(&mut self.cmd);
-			self.hist_pos = None;
-			//  kept in memory only (lost on exit), at most 100, no consecutive duplicates
-			if !line.trim().is_empty() && self.history.last() != Some(&line) {
-				self.history.push(line.clone());
-				if self.history.len() > 100 {
-					self.history.remove(0);
-				}
-			}
-			self.run(&line);
-		}
-	}
-	
-	fn draw_central_panel(&mut self, ui: &mut egui::Ui) {
-		self.draw_edit_area(ui);
-	}
-	
-	fn intercept_close(&mut self, ui: &mut egui::Ui) {
-		let close_requested = ui.input(|i| i.viewport().close_requested());
-		if close_requested && self.any_dirty() && !self.close {
-			ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-			self.message_log(Message::UnsavedProgress);
-		}
-	}	
-}
-
-//////////////////////////////////////////////////////////////////////////////////
-//////////////////////////////////////////////////////////////////////////////////
-//////////////////////////////////////////////////////////////////////////////////
-
-impl eframe::App for Jot {
-	fn ui(&mut self, ui: &mut egui::Ui, _:&mut eframe::Frame){
-		if self.filename == TUTOR_NAME {
-			self.dirty = false;       // edits to the tutor are never worth a warning, a swap file or an autosave
-			self.swap_stale = false;
-		}
-		self.open_incoming(ui);
-		self.intercept_close(ui);
-		
-		if self.close {
-			ui.send_viewport_cmd(egui::ViewportCommand::Close);
-		}
-		
-		if self.update_font {
-			let mut fonts = egui::FontDefinitions::default();
-			let font_data = std::fs::read(&self.fontfile).expect("Failed to load font");
-			
-		    fonts.font_data.insert(self.fontfile.clone(), egui::FontData::from_owned(font_data).into());
-		    fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, self.fontfile.clone());
-		    ui.set_fonts(fonts);
-			
-			self.update_font = false;
-		}
-		
-		ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
-		
-		let (zoom_in, zoom_out, zoom_reset, wheel) = ui.input_mut(|i| {
-			let m = egui::Modifiers::CTRL;   // Ctrl on Windows and Linux, Cmd on macOS
-			(
-				// `|` instead of `||` so both keys are checked and consumed, even if the first one fired
-				i.consume_key(m, egui::Key::Equals) | i.consume_key(m, egui::Key::Plus),
-				i.consume_key(m, egui::Key::Minus),
-				i.consume_key(m, egui::Key::Num0),
-				i.zoom_delta(),                 // Ctrl + wheel arrives here; 1.0 means "no zoom"
-			)
-		});
-		
-		if zoom_in { self.zoom(1.0); }
-		if zoom_out { self.zoom(-1.0); }
-		if zoom_reset { self.font_px = 16.0; }
-		
-		if wheel != 1.0 {
-			self.font_px = (self.font_px * wheel.powf(WHEEL_GAIN)).clamp(8.0, 72.0);
-		}
-		
-		// F3 repeats the search (n), Shift+F3 reverses it (N). Shift is checked first, as with Tab.
-		if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
-			self.search_again(false);
-		} else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-			self.search_again(true);
-		}
-
-		// Ctrl+Tab / Ctrl+Shift+Tab: next / previous buffer (Shift first, as with F3)
-		let step = if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab)) {
-			-1
-		} else if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) {
-			1
-		} else {
-			0
-		};
-		// the shortcuts of :map (they win over the built-in ones)
-		let hit = self.keymap.iter().find(|(k, _)| ui.input_mut(|i| i.consume_shortcut(k))).map(|(_, t)| t.clone());
-		if let Some(text) = hit {
-			self.apply_key(&text);
-		}
-		if step != 0 && self.docs.len() > 1 {
-			self.set_mode(Mode::Edit);
-			self.buffer_step(step);
-		}
-		
-		self.poll_search(ui.ctx());
-		self.tick_saves(ui.ctx());
-		self.ed.readonly = self.output_index() == Some(self.cur);   // saved under a name, it is an ordinary file
-		self.poll_shell(ui.ctx());
-		self.poll_lsp(ui.ctx());
-
-		// the line count of a large file is done: replace the "still counting" message (unless something else is shown by now)
-		if let Some(msg) = self.loading.clone() {
-			if !self.ed.buf.scanning() {
-				self.loading = None;
-				if self.cmd == msg {
-					self.message_log(Message::LoadedLarge { path: self.filename.clone(), lines: self.ed.buf.text_lines(), bytes: self.ed.buf.len_bytes() });
-				}
-			}
-		}
-
-		if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)){
-			if self.search_job.is_some() {
-				self.cancel_search();
-				self.message_log(Message::SearchCancelled);
-			} else if self.shell_job.is_some() {
-				self.cancel_shell();
-				self.cmd = "command stopped".to_owned();
-			} else if self.mode == Mode::Edit && (self.ed.close_completion() || self.ed.end_snippet()) {
-				// the first Esc closes the completion list, the next one gives up the placeholders
-			} else if self.mode == Mode::Edit && !self.ed.extra.is_empty() {
-				self.ed.extra.clear();      // the first Esc goes back to one cursor
-			} else {
-				let next = if self.mode == Mode::Edit {Mode::Command} else {Mode::Edit};
-				self.set_mode(next)
-			}
-		}
-	
-		let v = ui.visuals_mut();
-		v.override_text_color = Some(self.theme.font);
-		v.selection.bg_fill = self.theme.selection;
-	
-		if self.showtabs {
-			let mut click = None;
-			egui::Panel::top("tabs")
-				.show_separator_line(false)
-				.frame(egui::Frame::new().fill(self.theme.border).inner_margin(egui::Margin { left: 2, right: 2, top: 2, bottom: 0 }))
-				.show(ui, |ui| {
-					click = self.draw_tabs(ui);
-				});
-			if let Some(i) = click {
-				self.set_mode(Mode::Edit);
-				self.switch_to(i);
-			}
-		}
-
-		egui::Panel::bottom("command_bar")
-			.show_separator_line(false)
-			.frame(egui::Frame::new().fill(self.theme.cborder).inner_margin(egui::Margin { left: 2, right: 2, top: 2, bottom: 5 }))
-			.show(ui, |ui| {
-				self.draw_command_bar(ui);
-			});
-		
-		egui::Panel::bottom("status_bar")
-			.show_separator_line(false)
-			.frame(egui::Frame::new().fill(self.theme.sbackground)
-				.stroke(egui::Stroke::new(2.0, self.theme.sborder))
-				.inner_margin(egui::Margin::symmetric(5, 0)))
-			.show(ui, |ui| {
-				self.draw_status_bar(ui);
-			});
-		
-		egui::CentralPanel::default()
-			.frame(egui::Frame::new().fill(self.theme.border).inner_margin(egui::Margin { left: 2, right: 2, top: if self.showtabs { 0 } else { 2 }, bottom: 2 }))
-			.show(ui, 
-				|ui| {
-					self.draw_central_panel(ui);
-				}
-			);
-		
-		self.mode_changed = false;
 	}
 }
 
 // The shortcuts a fresh Jot starts with.  :unmap removes one, :mapclear all of them; there is no
-// "back to the defaults" other than restarting, since settings.jot is run on every start.
+// "back to the defaults" other than restarting, since settings.lua is run on every start.
 const DEFAULT_KEYS: &[(&str, &str)] = &[
 	("ctrl+s", ":w<CR>"),
 	("ctrl+w", ":q<CR>"),
@@ -3103,55 +2842,93 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
 	("ctrl+7", ":comment<CR>"),
 	("alt+up", ":mu<CR>"),
 	("alt+down", ":md<CR>"),
+	("ctrl+backslash", ":term<CR>"),
+	("alt+e", ":mode edit<CR>"),
+	("alt+c", ":mode command<CR>"),
+	("alt+t", ":mode terminal<CR>"),
 ];
 
-fn default_keymap() -> Vec<(egui::KeyboardShortcut, String)> {
+fn default_keymap() -> Vec<(Vec<Keystroke>, String)> {
 	DEFAULT_KEYS.iter().filter_map(|(k, t)| Some((parse_key(k)?, (*t).to_owned()))).collect()
 }
 
-// "ctrl+shift+tab", "alt+x", "f5", "ctrl+pagedown". Needs ctrl, alt or cmd, unless it is an F key: a bare letter is typing.
-fn parse_key(spec: &str) -> Option<egui::KeyboardShortcut> {
+// "ctrl+shift+tab", "alt+x", "f5", "ctrl+pagedown", or a chord: "ctrl+k a" is ctrl+k and then a.
+// The first step needs ctrl, alt or cmd, unless it is an F key: a bare letter is typing.
+fn parse_key(spec: &str) -> Option<Vec<Keystroke>> {
+	let steps = spec.split_whitespace().map(parse_step).collect::<Option<Vec<_>>>()?;
+	let first = steps.first()?;
+	let m = first.modifiers;
+	(m.control || m.alt || m.platform || is_f_key(&first.key)).then_some(steps)
+}
+
+fn is_f_key(name: &str) -> bool {
+	name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=35).contains(&n))
+}
+
+fn parse_step(spec: &str) -> Option<Keystroke> {
 	let spec = spec.to_lowercase();
 	let mut parts: Vec<&str> = spec.split('+').collect();
 	let name = parts.pop().filter(|n| !n.is_empty())?;
-	let mut m = egui::Modifiers::NONE;
+	let mut m = Modifiers::none();
 	for p in parts {
-		m = m | match p {
-			"ctrl" => egui::Modifiers::CTRL,
-			"shift" => egui::Modifiers::SHIFT,
-			"alt" => egui::Modifiers::ALT,
-			"cmd" => egui::Modifiers::COMMAND,
+		match p {
+			"ctrl" => m.control = true,
+			"shift" => m.shift = true,
+			"alt" => m.alt = true,
+			"cmd" if cfg!(target_os = "macos") => m.platform = true,
+			"cmd" => m.control = true,
 			_ => return None,
-		};
-	}
-	let key = match name {
-		"pageup" | "pgup" => egui::Key::PageUp,
-		"pagedown" | "pgdn" => egui::Key::PageDown,
-		_ => {
-			let mut c = name.chars();
-			let first = c.next()?.to_uppercase().collect::<String>();
-			egui::Key::from_name(&(first + c.as_str()))?
 		}
+	}
+	let key = match KEY_NAMES.iter().find(|(names, _)| names.contains(&name)) {
+		Some((_, key)) => *key,
+		None if is_f_key(name) || name.chars().count() == 1 => name,
+		None => return None,
 	};
-	let f_key = name.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
-	(m.ctrl || m.alt || m.command || f_key).then_some(egui::KeyboardShortcut::new(m, key))
+	Some(Keystroke { modifiers: m, key: key.to_owned(), key_char: None })
 }
 
-fn key_label(k: &egui::KeyboardShortcut) -> String {
+// "ctrl+shift+g+a" is no key, but "ctrl+shift+g a" may be what was meant
+fn chord_form(spec: &str) -> Option<String> {
+	let mut out = String::new();
+	for part in spec.to_lowercase().split('+') {
+		out += part;
+		out.push(if matches!(part, "ctrl" | "shift" | "alt" | "cmd") { '+' } else { ' ' });
+	}
+	Some(out.trim_end().to_owned()).filter(|c| parse_key(c).is_some())
+}
+
+// The names a key can be written with in :map (the first is the one Jot shows), and what gpui calls it.
+// Letters, digits, other single characters and the F keys are written as they are.
+const KEY_NAMES: &[(&[&str], &str)] = &[
+	(&["pageup", "pgup"], "pageup"), (&["pagedown", "pgdn"], "pagedown"), (&["up", "arrowup"], "up"), (&["down", "arrowdown"], "down"),
+	(&["left", "arrowleft"], "left"), (&["right", "arrowright"], "right"), (&["home"], "home"), (&["end"], "end"),
+	(&["escape", "esc"], "escape"), (&["tab"], "tab"), (&["backspace"], "backspace"), (&["enter", "return"], "enter"),
+	(&["insert"], "insert"), (&["delete"], "delete"), (&["space"], "space"), (&["plus"], "+"), (&["minus"], "-"), (&["equals", "equal"], "="),
+	(&["colon"], ":"), (&["comma"], ","), (&["period"], "."), (&["semicolon"], ";"), (&["backslash"], "\\"), (&["slash"], "/"),
+	(&["pipe"], "|"), (&["questionmark"], "?"), (&["exclamationmark"], "!"), (&["openbracket"], "["), (&["closebracket"], "]"),
+	(&["opencurlybracket"], "{"), (&["closecurlybracket"], "}"), (&["backtick", "backquote", "grave"], "`"), (&["quote"], "'"),
+];
+
+fn key_label(steps: &[Keystroke]) -> String {
+	steps.iter().map(step_label).collect::<Vec<_>>().join(" ")
+}
+
+fn step_label(k: &Keystroke) -> String {
 	let m = k.modifiers;
 	let mut s = String::new();
-	for (on, name) in [(m.ctrl || m.command, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+")] {
+	for (on, name) in [(m.control || m.platform, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+")] {
 		if on {
 			s += name;
 		}
 	}
-	s + &k.logical_key.name().to_lowercase()
+	s + KEY_NAMES.iter().find(|(_, key)| *key == k.key).map_or(k.key.as_str(), |(names, _)| names[0])
 }
 
 fn new_jot() -> Jot {
 	Jot{
 		ed: Editor::new(),
-		edit_id: egui::Id::unique("edit_area"),
+		edit_id: new_id(),
 		cmd: String::new(), 
 		dirty: false, 
 		filename: NO_NAME.to_owned(), 
@@ -3159,10 +2936,9 @@ fn new_jot() -> Jot {
 		home_dir: default_home_dir(), // should be loaded from the config file
 		config_dir: default_config_dir(),
 		source_stack: Vec::new(),
-		source_error: String::new(),
-		source_trace: Vec::new(),
+		converted: false,
+		lua: config::new_lua(),
 		mode: Mode::Edit,
-		mode_changed: true,
 		block_caret: true,
 		line_numbers: true,
 		wrap: false,
@@ -3181,12 +2957,16 @@ fn new_jot() -> Jot {
 		head: String::new(),
 		hit_i: None,
 		hits: Vec::new(),
-		update_font: false,
-		fontfile: String::new(),
+		font_family: view::DEFAULT_FONT.into(),
+		ligatures: true,
+		font_file: None,
 		show_hits: false,
 		wild_start: 0,
 		shell_job: None,
 		output_id: None,
+		panel: Panel::default(),
+		full: None,
+		wake: Wake::default(),
 		last_shell: String::new(),
 		search_job: None,
 		loading: None,
@@ -3201,10 +2981,10 @@ fn new_jot() -> Jot {
 		registry: syntax::Registry::default(),
 		show_ls: false,
 		autosave: None,
-		swap: None,               // off: :set swap turns it on (settings.jot to keep it)
+		swap: None,               // off: :set swap turns it on (settings.lua to keep it)
 		swap_stale: false,
 		keymap: default_keymap(),
-		caret_end: false,
+		pending: Vec::new(),
 		inbox: None,
 		history: Vec::new(),
 		hist_pos: None,
@@ -3221,6 +3001,10 @@ fn new_jot() -> Jot {
 		preview_re: None,
 		search_fwd: true,
 		hl_search: true,
+		hl_count: None,
+		inc_search: false,
+		inc: None,
+		scrolloff: 0,
 		hl_off: false,
 		ignore_case: false,
 		smart_case: false,
@@ -3229,47 +3013,33 @@ fn new_jot() -> Jot {
 	}
 }
 
-fn main() -> eframe::Result{
+fn main() {
 	println!("Starting Jot - Rust edition");
 
 	// Files to open (a double click or "Open with" passes them), as absolute paths: the Jot that gets them
 	// may have another working folder. A Jot that is already running takes them and this one ends here.
 	let files: Vec<PathBuf> = std::env::args_os().skip(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())).collect();
 	let server = match instance::claim(&default_config_dir(), &files) {
-		instance::Claim::Forwarded => return Ok(()),
+		instance::Claim::Forwarded => return,
 		instance::Claim::Server(listener, token) => Some((listener, token)),
 		instance::Claim::Alone => None,
 	};
 
 	let mut jot = new_jot();
 	
-	let options = eframe::NativeOptions {
-		viewport: egui::ViewportBuilder::default()
-		.with_icon(
-			eframe::icon_data::from_png_bytes(
-				include_bytes!("../assets/jot_icon.png")
-			).expect("Failed to load icon")
-		),
-		..Default::default()
-	};
-	
 	println!("config: {}", jot.config_dir.display());   // so you can find the folder
 	jot.load_config();
+	let note = (jot.cmd.starts_with("E:") || jot.converted).then(|| jot.cmd.clone());
 	for f in &files {
 		jot.edit(&f.to_string_lossy(), false);
+	}
+	if let Some(n) = note {
+		jot.cmd = n;         // opening a file has something to say too, but this is said only once
 	}
 	jot.start_screen(files.is_empty());
 	jot.check_swaps();       // after the files: its message about leftover swap files is the one to see
 	
-	return eframe::run_native("JoR", options, Box::new(move |cc| {
-		if let Some((listener, token)) = server {
-			let (tx, rx) = std::sync::mpsc::channel();
-			let ctx = cc.egui_ctx.clone();
-			instance::serve(listener, token, tx, move || ctx.request_repaint());
-			jot.inbox = Some(rx);
-		}
-		Ok(Box::new(jot))
-	}));
+	view::open(jot, server);
 }
 
 #[cfg(test)]

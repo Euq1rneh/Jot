@@ -6,31 +6,63 @@ fn ed(text: &str) -> Editor {
 	e
 }
 
-fn press(e: &mut Editor, key: Key, m: Modifiers) {
-	e.handle_event(&egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m }, &mut None);
+fn press(e: &mut Editor, key: &str, m: Modifiers) {
+	e.handle_event(&Event::Key(key.to_owned(), m), &mut None);
 }
 
 fn text(e: &mut Editor, t: &str) {
-	e.handle_event(&egui::Event::Text(t.to_owned()), &mut None);
+	e.handle_event(&Event::Text(t.to_owned()), &mut None);
 }
 
 fn doc(e: &Editor) -> String {
 	e.buf.slice_string(0, e.buf.len_chars())
 }
 
-// a real Ctrl key event on Linux/Windows carries both flags
-const CMD: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+const NONE: Modifiers = Modifiers { control: false, alt: false, shift: false, platform: false, function: false };
+const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+// Ctrl, or Cmd on a Mac
+pub const CMD: Modifiers = Modifiers { control: cfg!(not(target_os = "macos")), platform: cfg!(target_os = "macos"), ..NONE };
+
+// A window without a screen: `draw` gives what one frame paints. Its clock only moves when a test moves it.
+struct Screen<'a> {
+	cx: &'a mut gpui::VisualTestContext,
+	now: Instant,
+}
+
+impl<'a> Screen<'a> {
+	fn new(cx: &'a mut gpui::TestAppContext) -> Self {
+		Self { cx: cx.add_empty_window(), now: Instant::now() }
+	}
+
+	fn draw(&mut self, e: &mut Editor, st: &EditorStyle, width: f32, re: Option<&Regex>, focus: bool) -> Vec<Paint> {
+		let area = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(600.0)));
+		self.cx.update(|window, _| e.show(area, st, re, focus, self.now, &Wake::default(), window))
+	}
+
+	fn click(&mut self, e: &mut Editor, x: f32, y: f32) {
+		self.cx.update(|window, _| e.mouse_down(point(px(x), px(y)), 1, NONE, window));
+		e.mouse_up();
+	}
+}
+
+// how many rectangles of a color a frame paints
+fn quads(paint: &[Paint], color: Rgba) -> usize {
+	paint.iter().filter(|p| matches!(p, Paint::Quad(q) if q.background == color.into())).count()
+}
+
+const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+const WHITE: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 
 #[test]
 fn typing_enter_backspace() {
 	let mut e = ed("");
 	text(&mut e, "a");
 	text(&mut e, "b");
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	text(&mut e, "c");
 	assert_eq!(doc(&e), "ab\nc");
-	press(&mut e, Key::Backspace, Modifiers::NONE);
-	press(&mut e, Key::Backspace, Modifiers::NONE);
+	press(&mut e, "backspace", NONE);
+	press(&mut e, "backspace", NONE);
 	assert_eq!(doc(&e), "ab");
 	assert_eq!(e.line_col_1based(), (1, 3));
 }
@@ -39,26 +71,26 @@ fn typing_enter_backspace() {
 fn up_down_remember_the_column() {
 	let mut e = ed("abcdef\nab\nabcdef");
 	e.move_to(5, false);
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
+	press(&mut e, "down", NONE);
 	assert_eq!(e.line_col_1based(), (2, 3));
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
+	press(&mut e, "down", NONE);
 	assert_eq!(e.line_col_1based(), (3, 6));
-	press(&mut e, Key::ArrowUp, Modifiers::NONE);
-	press(&mut e, Key::ArrowLeft, Modifiers::NONE);
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
+	press(&mut e, "up", NONE);
+	press(&mut e, "left", NONE);
+	press(&mut e, "down", NONE);
 	assert_eq!(e.line_col_1based(), (3, 2));       // a horizontal move forgets the wanted column
 }
 
 #[test]
 fn selection_replace_and_collapse() {
 	let mut e = ed("hello world");
-	press(&mut e, Key::ArrowRight, Modifiers::SHIFT);
-	press(&mut e, Key::ArrowRight, Modifiers::SHIFT);
+	press(&mut e, "right", SHIFT);
+	press(&mut e, "right", SHIFT);
 	assert_eq!(e.selected_text().as_deref(), Some("he"));
-	press(&mut e, Key::ArrowRight, Modifiers::NONE);    // collapses to the right end
+	press(&mut e, "right", NONE);    // collapses to the right end
 	assert_eq!(e.caret, 2);
 	assert!(e.selection().is_none());
-	press(&mut e, Key::A, CMD);
+	press(&mut e, "a", CMD);
 	text(&mut e, "x");
 	assert_eq!(doc(&e), "x");
 }
@@ -69,40 +101,40 @@ fn cut_copy_paste_undo() {
 	e.anchor = 0;
 	e.caret = 3;
 	let mut copied = None;
-	e.handle_event(&egui::Event::Cut, &mut copied);
+	e.handle_event(&Event::Cut, &mut copied);
 	assert_eq!(copied.as_deref(), Some("one"));
 	assert_eq!(doc(&e), " two");
 	e.move_to(4, false);
-	e.handle_event(&egui::Event::Paste("1\r\n2".to_owned()), &mut None);
+	e.handle_event(&Event::Paste("1\r\n2".to_owned()), &mut None);
 	assert_eq!(doc(&e), " two1\n2");              // line endings follow the file
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), " two");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "one two");
-	press(&mut e, Key::Y, CMD);
+	press(&mut e, "y", CMD);
 	assert_eq!(doc(&e), " two");
 }
 
 #[test]
 fn crlf_file_keeps_crlf() {
 	let mut e = ed("a\r\nb");
-	press(&mut e, Key::ArrowRight, Modifiers::NONE);
-	press(&mut e, Key::ArrowRight, Modifiers::NONE);     // over the whole CRLF
+	press(&mut e, "right", NONE);
+	press(&mut e, "right", NONE);     // over the whole CRLF
 	assert_eq!(e.line_col_1based(), (2, 1));
-	press(&mut e, Key::Backspace, Modifiers::NONE);      // removes the whole CRLF
+	press(&mut e, "backspace", NONE);      // removes the whole CRLF
 	assert_eq!(doc(&e), "ab");
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!(doc(&e), "a\r\nb");
 }
 
 #[test]
 fn word_delete_and_home_end() {
 	let mut e = ed("foo bar");
-	press(&mut e, Key::End, Modifiers::NONE);
-	press(&mut e, Key::Backspace, CMD);
+	press(&mut e, "end", NONE);
+	press(&mut e, "backspace", CMD);
 	assert_eq!(doc(&e), "foo ");
-	press(&mut e, Key::Home, Modifiers::NONE);
-	press(&mut e, Key::Delete, CMD);
+	press(&mut e, "home", NONE);
+	press(&mut e, "delete", CMD);
 	assert_eq!(doc(&e), "");
 }
 
@@ -110,26 +142,26 @@ fn word_delete_and_home_end() {
 fn ctrl_backspace_and_delete_stay_on_their_line() {
 	let mut e = ed("abc  \ndef ghi");
 	e.jump_to(6);                                              // start of line 2
-	press(&mut e, Key::Backspace, CMD);
+	press(&mut e, "backspace", CMD);
 	assert_eq!(doc(&e), "abc  def ghi");                       // only the line break went
 	assert_eq!(e.caret, 5);
 	let mut e = ed("abc\n   x");
 	e.jump_to(7);                                              // after the blanks, before x
-	press(&mut e, Key::Backspace, CMD);
+	press(&mut e, "backspace", CMD);
 	assert_eq!(doc(&e), "abc\nx");                             // the blanks, not the line above
 	let mut e = ed("a\r\nb");
 	e.jump_to(3);
-	press(&mut e, Key::Backspace, CMD);
+	press(&mut e, "backspace", CMD);
 	assert_eq!(doc(&e), "ab");                                 // a CRLF is one break
 	let mut e = ed("foo bar");
 	e.jump_to(7);
-	press(&mut e, Key::Backspace, CMD);
+	press(&mut e, "backspace", CMD);
 	assert_eq!(doc(&e), "foo ");                               // inside a line: as before
 	let mut e = ed("abc  \ndef");
 	e.jump_to(3);
-	press(&mut e, Key::Delete, CMD);
+	press(&mut e, "delete", CMD);
 	assert_eq!(doc(&e), "abc\ndef");                           // the blanks up to the end of the line
-	press(&mut e, Key::Delete, CMD);
+	press(&mut e, "delete", CMD);
 	assert_eq!(doc(&e), "abcdef");                             // at the end: only the line break
 }
 
@@ -144,9 +176,9 @@ fn tab_columns() {
 }
 
 // Manual: JOT_BIG=/path/to/huge.txt cargo test --release big_file -- --ignored --nocapture
-#[test]
+#[gpui::test]
 #[ignore]
-fn big_file() {
+fn big_file(cx: &mut gpui::TestAppContext) {
 	use std::time::Instant;
 	let path = std::env::var("JOT_BIG").expect("set JOT_BIG to a big text file");
 	let t = Instant::now();
@@ -155,29 +187,14 @@ fn big_file() {
 	let mut e = Editor::new();
 	e.load(b);
 
-	let ctx = egui::Context::default();
-	let st = EditorStyle {
-		background: Color32::BLACK, font: Color32::WHITE, caret: Color32::WHITE, selection: Color32::GRAY,
-		search: Color32::YELLOW, block_caret: true, line_numbers: true, font_px: 16.0, wrap: false, pairs: Vec::new(),
-	};
-	let id = Id::new("big");
-	let clock = std::cell::Cell::new(0.0);   // egui animates scrolling, so frames need a real time
-	let frame = |e: &mut Editor, events: Vec<egui::Event>, re: Option<&Regex>| {
-		clock.set(clock.get() + 0.05);
-		let input = egui::RawInput {
-			screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
-			time: Some(clock.get()),
-			events,
-			..Default::default()
-		};
+	let mut s = Screen::new(cx);
+	let st = style(false);
+	let frame = |s: &mut Screen, e: &mut Editor, re: Option<&Regex>| {
 		let t = Instant::now();
-		let mut out = ctx.run_ui(input, |ui| {
-			e.show(ui, id, &st, re, false);
-		});
-		out.textures_delta.clear();
+		s.draw(e, &st, 1000.0, re, false);
 		t.elapsed()
 	};
-	println!("first frame while scanning: {:?}, lines so far {}", frame(&mut e, vec![], None), e.buf.len_lines());
+	println!("first frame while scanning: {:?}, lines so far {}", frame(&mut s, &mut e, None), e.buf.len_lines());
 	let t = Instant::now();
 	while e.buf.scanning() {
 		std::thread::sleep(std::time::Duration::from_millis(20));
@@ -190,18 +207,13 @@ fn big_file() {
 	e.jump_to(e.buf.line_to_char(target));
 	let re = Regex::new("some").unwrap();
 	for _ in 0..40 {
-		frame(&mut e, vec![], Some(&re));
+		frame(&mut s, &mut e, Some(&re));
 	}
-	println!("jump to line {target} + 40 frames: {:?}, one more frame: {:?}", t.elapsed(), frame(&mut e, vec![], Some(&re)));
+	println!("jump to line {target} + 40 frames: {:?}, one more frame: {:?}", t.elapsed(), frame(&mut s, &mut e, Some(&re)));
 	println!("caret is on line {}", e.buf.line_col(e.caret).0);
 
 	// a click near the top of the window must land close to the line we scrolled to
-	let click = |p: Pos2, pressed: bool| egui::Event::PointerButton {
-		pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-	};
-	frame(&mut e, vec![egui::Event::PointerMoved(pos2(300.0, 20.0))], None);
-	frame(&mut e, vec![click(pos2(300.0, 20.0), true)], None);
-	frame(&mut e, vec![click(pos2(300.0, 20.0), false)], None);
+	s.click(&mut e, 300.0, 20.0);
 	let hit = e.buf.line_col(e.caret).0;
 	println!("click at the top of the window landed on line {hit} (target {target})");
 	assert!(hit.abs_diff(target) < 60, "click landed far from the scroll target");
@@ -213,8 +225,8 @@ fn big_file() {
 	let t = Instant::now();
 	let back = e.buf.find(&Regex::new("^3 ").unwrap(), e.buf.len_chars(), false);
 	println!("backward search for line 3 from the end: {:?} -> {:?}", t.elapsed(), back.map(|(s, _, w)| (e.buf.line_col(s), w)));
-	press(&mut e, Key::End, CMD);
-	press(&mut e, Key::PageUp, Modifiers::NONE);
+	press(&mut e, "end", CMD);
+	press(&mut e, "pageup", NONE);
 	println!("Ctrl+End, PageUp -> line {} of {n}", e.buf.line_col(e.caret).0 + 1);
 
 	// editing: type in the middle, delete millions of lines, undo, save in place
@@ -222,24 +234,24 @@ fn big_file() {
 	e.jump_to(at);
 	let t = Instant::now();
 	text(&mut e, "HELLO");
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	println!("typed 5 chars + Enter: {:?}, lines now {}", t.elapsed(), e.buf.len_lines());
 	assert_eq!(e.buf.len_lines(), n + 1);
 	assert!(e.buf.line_text(target).starts_with("HELLO"));
 	for _ in 0..3 {
-		frame(&mut e, vec![], Some(&re));
+		frame(&mut s, &mut e, Some(&re));
 	}
 	let t = Instant::now();
 	e.anchor = e.buf.line_to_char(1000);
 	e.caret = e.buf.line_to_char(n - 1000);
-	press(&mut e, Key::Delete, Modifiers::NONE);
+	press(&mut e, "delete", NONE);
 	println!("deleted {} lines: {:?}, lines now {}", n - 2000, t.elapsed(), e.buf.len_lines());
 	assert_eq!(e.buf.len_lines(), n + 1 - (n - 2000));
-	frame(&mut e, vec![], Some(&re));
-	press(&mut e, Key::Z, CMD);
+	frame(&mut s, &mut e, Some(&re));
+	press(&mut e, "z", CMD);
 	assert_eq!(e.buf.len_lines(), n + 1);
-	press(&mut e, Key::Z, CMD);
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(e.buf.len_lines(), n);
 	println!("undo x3 -> back to {} lines, line {} = {:?}", e.buf.len_lines(), target, e.buf.line_text(target));
 	e.jump_to(0);
@@ -264,7 +276,7 @@ fn big_file() {
 	});
 	let mut worst = std::time::Duration::ZERO;
 	while !job.is_finished() {
-		worst = worst.max(frame(&mut e, vec![], None));
+		worst = worst.max(frame(&mut s, &mut e, None));
 		std::thread::sleep(std::time::Duration::from_millis(16));
 	}
 	println!("full search on a thread: {:?} -> {:?}; slowest frame meanwhile {:?}", t.elapsed(), job.join().unwrap(), worst);
@@ -287,100 +299,98 @@ fn big_file() {
 	println!("pasted {} MB, 3M lines: {:?}", big.len() >> 20, t.elapsed());
 	e.jump_to(e.buf.line_to_char(1_500_000));
 	for _ in 0..40 {
-		frame(&mut e, vec![], Some(&re));
+		frame(&mut s, &mut e, Some(&re));
 	}
 	let t = Instant::now();
-	let f = frame(&mut e, vec![], Some(&re));
+	let f = frame(&mut s, &mut e, Some(&re));
 	println!("frame inside the paste: {:?} (lookup {:?}), caret line {}", f, t.elapsed(), e.buf.line_col(e.caret).0);
 	assert_eq!(e.buf.line_col(e.caret).0, 1_500_000);
 	assert!(e.buf.line_text(1_500_000).starts_with("pasted"));
 	assert_eq!(e.buf.len_lines(), n + 3_000_000);
 }
 
-// A buffer that was parked comes back scrolled to where it was (the scroll area is shared by every buffer).
-#[test]
-fn a_parked_buffer_keeps_its_scroll_position() {
-	let ctx = egui::Context::default();
+// A buffer that was parked comes back scrolled to where it was, whatever was drawn in between.
+#[gpui::test]
+fn a_parked_buffer_keeps_its_scroll_position(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let st = style(false);
 	let mut e = ed(&"line\n".repeat(5000));
-	let st = EditorStyle {
-		background: Color32::BLACK, font: Color32::WHITE, caret: Color32::WHITE, selection: Color32::GRAY,
-		search: Color32::YELLOW, block_caret: true, line_numbers: true, font_px: 16.0, wrap: false, pairs: Vec::new(),
-	};
-	let mut t = 0.0;
-	let mut frame = |e: &mut Editor, name: &str| {
-		t += 0.016;
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("k"), &st, None, false); });
-		out.textures_delta.clear();
-	};
-	frame(&mut e, "a");
+	frame(&mut s, &mut e, &st, 800.0, false);
 	e.jump_to(3000 * 5);
-	for _ in 0..90 { frame(&mut e, "a"); }
+	frame(&mut s, &mut e, &st, 800.0, false);
 	let was = e.scroll.y;
 	assert!(was > 1000.0, "the window did not scroll");
-	// leave while the scroll animation of a far jump is still running, like switching right after :N
-	e.jump_to(100 * 5);
-	frame(&mut e, "a");
-	let mut other = ed(&"short\n".repeat(5000));          // the other buffer, with its own id, scrolled somewhere
-	frame(&mut other, "b");                                // shown once, then parked (the first frame also clears the reset after load)
-	other.restore_scroll = true;
-	other.scroll = Vec2::new(0.0, 4000.0);
-	frame(&mut other, "b");
-	let there = other.scroll.y;
-	assert!((there - 4000.0).abs() < 1.0, "restored to {there}");
-	for _ in 0..30 {
-		frame(&mut other, "b");
-		assert!((other.scroll.y - there).abs() < 1.0, "the window drifted from {there} to {}", other.scroll.y);   // no slow slide to the other buffer's position
+	let mut tiny = ed("x");
+	for _ in 0..3 { frame(&mut s, &mut tiny, &st, 800.0, false); }
+	assert_eq!(tiny.scroll.y, 0.0);
+	for _ in 0..3 {
+		frame(&mut s, &mut e, &st, 800.0, false);
+		assert_eq!(e.scroll.y, was);
 	}
-	// and back: the first buffer is where its own scrolling leaves it
-	let mut tiny = ed("x");                              // a short buffer sets the shared area's limits to nothing
-	for _ in 0..3 { frame(&mut tiny, "c"); }
-	let parked = e.scroll.y;
-	e.restore_scroll = true;
-	for _ in 0..40 {
-		frame(&mut e, "a");
-		assert!((e.scroll.y - parked).abs() < 1.0, "the window drifted from {parked} to {}", e.scroll.y);
-	}
+	e.scroll_by(0.0, 100.0);                             // the wheel: moves, and stays although the caret is out of sight
+	e.scroll_by(0.0, 4000.0);
+	frame(&mut s, &mut e, &st, 800.0, false);
+	assert_eq!(e.scroll.y, was - 4100.0);
+	e.scroll_by(0.0, 1e9);
+	assert_eq!(e.scroll.y, 0.0);
+}
+
+// The held button selects and scrolls, and the scroll bar is dragged.
+#[gpui::test]
+fn the_mouse_selects_drags_and_scrolls(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let st = style(false);
+	let mut e = ed(&"one two three\n".repeat(500));
+	let at = |x: f32, y: f32| point(px(x), px(y));
+	frame(&mut s, &mut e, &st, 800.0, true);
+	let v = e.view.clone().unwrap();
+	let (col, row) = (|c: f32| v.text_x + (c + 0.1) * v.char_w, |r: f32| v.pad + (r + 0.5) * v.row_h);
+	s.cx.update(|w, _| {
+		e.mouse_down(at(col(5.0), row(1.0)), 2, NONE, w);
+		assert_eq!(e.selected_text().as_deref(), Some("two"));
+		e.mouse_down(at(col(5.0), row(1.0)), 3, NONE, w);
+		assert_eq!(e.selected_text().as_deref(), Some("one two three\n"));
+		e.mouse_down(at(col(4.0), row(0.0)), 1, NONE, w);
+		assert!(!e.mouse_move(at(col(4.0) + 2.0, row(0.0)), true, w), "a small move is still a click");
+		assert!(e.mouse_move(at(col(3.0), row(1.0)), true, w));
+		assert_eq!(e.selected_text().as_deref(), Some("two three\none"));
+		e.mouse_move(at(col(3.0), 900.0), true, w);         // below the window: every frame scrolls on
+	});
+	let caret = e.caret;
+	for _ in 0..5 { frame(&mut s, &mut e, &st, 800.0, true); }
+	assert!(e.scroll.y > 0.0 && e.caret > caret);
+	e.mouse_up();
+	let (scroll, caret) = (e.scroll.y, e.caret);
+	for _ in 0..5 { frame(&mut s, &mut e, &st, 800.0, true); }
+	assert_eq!((e.scroll.y, e.caret), (scroll, caret));
+	s.cx.update(|w, _| {
+		e.mouse_down(at(796.0, 300.0), 1, NONE, w);           // beside the thumb: it jumps there
+		e.mouse_move(at(796.0, 5000.0), true, w);
+	});
+	assert_eq!((e.scroll.y, e.caret), (e.scroll_max(&v).y, caret));
+	e.mouse_up();
 }
 
 // Runs real frames without a window: layout, painting, mouse and scrolling must not panic.
-#[test]
-fn headless_frames() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn headless_frames(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let mut e = ed(&"line of text\twith a tab\n".repeat(5000));
-	let st = EditorStyle {
-		background: Color32::BLACK, font: Color32::WHITE, caret: Color32::WHITE, selection: Color32::GRAY,
-		search: Color32::YELLOW, block_caret: true, line_numbers: true, font_px: 16.0, wrap: false, pairs: Vec::new(),
-	};
+	let st = style(false);
 	let re = regex::Regex::new("text").unwrap();
-	let id = Id::new("ed");
-	let run = |e: &mut Editor, events: Vec<egui::Event>, focus: bool| {
-		let input = egui::RawInput {
-			screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
-			events,
-			..Default::default()
-		};
-		let mut out = ctx.run_ui(input, |ui| {
-			e.show(ui, id, &st, Some(&re), focus);
-		});
-		out.textures_delta.clear();   // egui panics if the texture deltas are dropped unhandled
-	};
-	run(&mut e, vec![], true);
-	run(&mut e, vec![], false);
+	let mut run = |e: &mut Editor, focus: bool| { s.draw(e, &st, 800.0, Some(&re), focus); };
+	run(&mut e, true);
+	run(&mut e, false);
 	assert!(e.page_rows > 10 && e.page_rows < 60, "page_rows = {}", e.page_rows);
 
-	run(&mut e, vec![egui::Event::Text("x".into())], false);
+	text(&mut e, "x");
+	run(&mut e, false);
 	assert_eq!(e.buf.slice_string(0, 1), "x");
 
-	press(&mut e, Key::PageDown, Modifiers::NONE);
-	run(&mut e, vec![], false);
-	let click = |p: Pos2, pressed: bool| egui::Event::PointerButton {
-		pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-	};
-	run(&mut e, vec![egui::Event::PointerMoved(pos2(100.0, 100.0))], false);
-	run(&mut e, vec![click(pos2(100.0, 100.0), true)], false);
-	run(&mut e, vec![click(pos2(100.0, 100.0), false)], false);
-	run(&mut e, vec![], false);
+	press(&mut e, "pagedown", NONE);
+	run(&mut e, false);
+	s.click(&mut e, 100.0, 100.0);
+	s.draw(&mut e, &st, 800.0, Some(&re), false);
 	assert!(e.selection().is_none());
 	let (line, _) = e.buf.line_col(e.caret);
 	assert!(line < 20, "the click should land near the top, was line {line}");
@@ -390,26 +400,20 @@ fn headless_frames() {
 
 fn style(wrap: bool) -> EditorStyle {
 	EditorStyle {
-		background: Color32::BLACK, font: Color32::WHITE, caret: Color32::WHITE, selection: Color32::GRAY,
-		search: Color32::YELLOW, block_caret: true, line_numbers: true, font_px: 16.0, wrap, pairs: Vec::new(),
+		ligatures: true,
+		family: "Hack".into(), background: BLACK, font: WHITE, caret: WHITE, selection: rgb(128, 128, 128),
+		search: rgb(255, 255, 0), block_caret: true, line_numbers: true, font_px: 16.0, wrap, pairs: Vec::new(), one_line: false,
+		scrolloff: 0, search_count: None, search_forward: true, found: None,
 	}
 }
 
-fn frame(ctx: &egui::Context, e: &mut Editor, st: &EditorStyle, width: f32, events: Vec<egui::Event>, focus: bool) {
-	let input = egui::RawInput {
-		screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
-		events,
-		..Default::default()
-	};
-	let mut out = ctx.run_ui(input, |ui| {
-		e.show(ui, Id::new("w"), st, None, focus);
-	});
-	out.textures_delta.clear();
+fn frame(s: &mut Screen, e: &mut Editor, st: &EditorStyle, width: f32, focus: bool) {
+	s.draw(e, st, width, None, focus);
 }
 
 fn breaks(t: &str, cols: usize) -> Vec<usize> {
 	let mut v = vec![];
-	wrap_rows(t, cols, |c| v.push(c));
+	wrap_rows(t, cols, &Widths::default(), |c| v.push(c));
 	v
 }
 
@@ -425,10 +429,42 @@ fn wrap_breaks_after_blanks_or_inside_a_long_word() {
 	assert_eq!(breaks("\t\t", 3), vec![0, 1]);                    // a tab wider than the row still gets a row
 }
 
+// "=>" is one glyph for two chars, "é" (e and an accent) as well: the caret goes into the first, not into the second
+#[test]
+fn positions_inside_a_ligature() {
+	let text = "a => e\u{301}b";
+	let glyphs = [(0, 0.0), (1, 10.0), (2, 20.0), (4, 40.0), (5, 50.0), (8, 60.0)];
+	let glyphs = glyphs.map(|(index, x)| gpui::ShapedGlyph { id: gpui::GlyphId(1), position: point(px(x), px(0.0)), index, is_emoji: false });
+	let line = LineLayout { width: px(70.0), len: text.len(), runs: vec![gpui::ShapedRun { font_id: FontId(0), glyphs: glyphs.into_iter().collect() }], ..Default::default() };
+	assert_eq!([0, 2, 3, 4, 5, 6, 8, 9].map(|b| x_of_byte(&line, text, b)), [0.0, 20.0, 30.0, 40.0, 50.0, 60.0, 60.0, 70.0]);
+	assert_eq!([0.0, 14.0, 24.0, 26.0, 34.0, 36.0, 54.0, 56.0, 99.0].map(|x| byte_at_x(&line, text, x)), [0, 1, 2, 3, 3, 4, 5, 8, 9]);
+}
+
+// a proportional font: rows are filled by width, not by the number of chars
+#[test]
+fn wrap_follows_the_width_of_each_char() {
+	let w = Widths { col: 10, ..Widths::default() };
+	{
+		let mut chars = w.chars.borrow_mut();
+		w.of(&mut chars, '界');                          // makes room in the table
+		for (c, width) in [('i', 2), ('M', 10), (' ', 3), ('\t', 12), ('界', 20)] {
+			chars[c as usize] = width;
+		}
+	}
+	let breaks = |t: &str, cols: usize| { let mut v = vec![]; wrap_rows(t, cols, &w, |c| v.push(c)); v };
+	assert_eq!(breaks(&"i".repeat(20), 4), vec![0]);               // 20 narrow letters fill 4 columns exactly
+	assert_eq!(breaks(&"i".repeat(21), 4), vec![0, 20]);
+	assert_eq!(breaks("MMMMM", 4), vec![0, 4]);
+	assert_eq!(breaks("iiii iiii MMM", 4), vec![0, 10]);          // the wide word does not fit behind the narrow ones
+	assert_eq!(breaks("界界界", 4), vec![0, 2]);
+	assert_eq!(breaks("界", 1), vec![0]);                          // wider than the row: still gets a row
+	assert_eq!(breaks("i\ti\tiiiiiii", 4), vec![0, 4]);           // 2 + 12 + 2 + 12 leaves 12, the word takes 14
+}
+
 // the row counts, kept in step by splicing, must equal counting everything again
 #[test]
 fn wrap_rows_follow_edits() {
-	let fresh = |e: &Editor| -> Vec<u32> { (0..e.buf.len_lines()).map(|l| Editor::count_rows(&e.buf, l, e.wrap.cols)).collect() };
+	let fresh = |e: &Editor| -> Vec<u32> { (0..e.buf.len_lines()).map(|l| Editor::count_rows(&e.buf, l, e.wrap.cols, &e.widths)).collect() };
 	let mut e = ed(&"some words that go on for a while and wrap around\n".repeat(30));
 	e.wrap_on = true;
 	e.wrap_cols = 20;
@@ -447,7 +483,7 @@ fn wrap_rows_follow_edits() {
 		assert_eq!(e.wrap.prefix.len(), e.wrap.rows.len() + 1);
 		assert_eq!(e.wrap.prefix.last().copied(), Some(e.wrap.rows.iter().map(|&r| r as usize).sum()));
 		if step % 50 == 25 {
-			press(&mut e, Key::Z, CMD);                  // undo is not tracked line by line: counted again
+			press(&mut e, "z", CMD);                  // undo is not tracked line by line: counted again
 			assert!(!e.wrap.valid);
 			e.rebuild_rows(20);
 			assert_eq!(e.wrap.rows, fresh(&e));
@@ -455,14 +491,14 @@ fn wrap_rows_follow_edits() {
 	}
 }
 
-#[test]
-fn wrap_on_screen() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn wrap_on_screen(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let line = "word ".repeat(200);       // 1000 chars: many rows
 	let mut e = ed(&format!("{line}\nsecond line\n{line}"));
 	let st = style(true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, true);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	assert!(e.wrap_on && e.wrap_cols > 20 && e.wrap_cols < 200, "cols = {}", e.wrap_cols);
 	let rows0 = e.wrap.rows[0] as usize;
 	assert!(rows0 >= 5 && e.wrap.rows[1] == 1, "rows = {:?}", e.wrap.rows);
@@ -472,166 +508,164 @@ fn wrap_on_screen() {
 	assert_eq!(e.line_to_row(2), rows0 + 1);
 
 	// a click on the third drawn row lands on line 0, a few rows of columns in
-	let click = |p: Pos2, pressed: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-	let p = pos2(300.0, 50.0);
-	frame(&ctx, &mut e, &st, 800.0, vec![egui::Event::PointerMoved(p)], false);
-	frame(&ctx, &mut e, &st, 800.0, vec![click(p, true)], false);
-	frame(&ctx, &mut e, &st, 800.0, vec![click(p, false)], false);
+	s.click(&mut e, 300.0, 50.0);
 	let (l, c) = e.buf.line_col(e.caret);
 	assert_eq!(l, 0);
 	assert!(c >= e.wrap_cols && c < 3 * e.wrap_cols, "col {c}, cols {}", e.wrap_cols);
 
 	// Down moves one drawn row, not one line
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
+	press(&mut e, "down", NONE);
 	let (l2, c2) = e.buf.line_col(e.caret);
 	assert_eq!(l2, 0);
 	assert!(c2 > c && c2 - c <= e.wrap_cols + 1, "{c} -> {c2}");
-	press(&mut e, Key::ArrowUp, Modifiers::NONE);
-	press(&mut e, Key::ArrowUp, Modifiers::NONE);
-	press(&mut e, Key::ArrowUp, Modifiers::NONE);
+	press(&mut e, "up", NONE);
+	press(&mut e, "up", NONE);
+	press(&mut e, "up", NONE);
 	assert_eq!(e.buf.line_col(e.caret).0, 0);        // already on the first row: stays in line 0 at the top
 	for _ in 0..rows0 {
-		press(&mut e, Key::ArrowDown, Modifiers::NONE);
+		press(&mut e, "down", NONE);
 	}
 	assert_eq!(e.buf.line_col(e.caret).0, 1);        // from the first row: through the rest of line 0, onto line 1
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
+	press(&mut e, "down", NONE);
 	assert_eq!(e.buf.line_col(e.caret).0, 2);
 
 	// typing, a selection over several rows, a narrower window and wrapping switched off: no panics, rows stay right
-	frame(&ctx, &mut e, &st, 800.0, vec![egui::Event::Text("x".into())], false);
+	text(&mut e, "x");
+	frame(&mut s, &mut e, &st, 800.0, false);
 	e.anchor = 10;
 	e.caret = e.buf.line_to_char(2) + 50;
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	let wide = e.wrap_cols;
-	frame(&ctx, &mut e, &st, 400.0, vec![], false);
+	frame(&mut s, &mut e, &st, 400.0, false);
 	assert!(e.wrap_cols < wide);
 	assert!(e.total_rows() > rows0 * 2 + 1);
-	frame(&ctx, &mut e, &style(false), 800.0, vec![], false);
+	// another size measures the letters again, even if a row happens to have as many columns as before
+	let zoomed = EditorStyle { font_px: 8.0, ..style(true) };
+	let before = e.widths.col;
+	frame(&mut s, &mut e, &zoomed, 400.0, false);
+	assert_eq!(e.widths.col * 2, before);
+	frame(&mut s, &mut e, &style(false), 800.0, false);
 	assert!(!e.wrap_on);
 	assert_eq!(e.total_rows(), e.buf.len_lines());
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	assert!(e.wrap_on);
 }
 
-#[test]
-fn large_files_never_wrap() {
+#[gpui::test]
+fn large_files_never_wrap(cx: &mut gpui::TestAppContext) {
 	let p = std::env::temp_dir().join("jot_wrap_large.txt");
 	std::fs::write(&p, "some words here and there\n".repeat(200)).unwrap();
-	let ctx = egui::Context::default();
+	let mut s = Screen::new(cx);
 	let mut e = Editor::new();
 	e.load(Buffer::open_mapped(&p).unwrap());
-	frame(&ctx, &mut e, &style(true), 300.0, vec![], true);
-	frame(&ctx, &mut e, &style(true), 300.0, vec![], false);
+	frame(&mut s, &mut e, &style(true), 300.0, true);
+	frame(&mut s, &mut e, &style(true), 300.0, false);
 	assert!(!e.wrap_on, "a large file must not wrap");
 	assert_eq!(e.total_rows(), e.buf.len_lines());
 	e.load(Buffer::from_text(&"some words here and there\n".repeat(200)));
-	frame(&ctx, &mut e, &style(true), 300.0, vec![], false);
+	frame(&mut s, &mut e, &style(true), 300.0, false);
 	assert!(e.wrap_on && e.total_rows() > 200);
 }
 
 // Manual: JOT_MID=/path/to/a/50MB/file cargo test --release wrap_mid_file -- --ignored --nocapture
-#[test]
+#[gpui::test]
 #[ignore]
-fn wrap_mid_file() {
+fn wrap_mid_file(cx: &mut gpui::TestAppContext) {
 	use std::time::Instant;
 	let path = std::env::var("JOT_MID").expect("set JOT_MID to a text file under 64 MB");
 	let mut e = Editor::new();
 	e.load(Buffer::open(std::path::Path::new(&path)).unwrap());
 	assert!(!e.buf.large());
-	let ctx = egui::Context::default();
+	let mut s = Screen::new(cx);
 	let st = style(true);
 	let t = Instant::now();
-	frame(&ctx, &mut e, &st, 800.0, vec![], true);
+	frame(&mut s, &mut e, &st, 800.0, true);
 	println!("first frame with wrap (counts the rows of {} lines): {:?}, {} rows", e.buf.len_lines(), t.elapsed(), e.total_rows());
 	let t = Instant::now();
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	println!("next frame: {:?}", t.elapsed());
 	e.jump_to(e.buf.line_to_char(e.buf.len_lines() / 2));
 	for _ in 0..20 {
-		frame(&ctx, &mut e, &st, 800.0, vec![], false);
+		frame(&mut s, &mut e, &st, 800.0, false);
 	}
 	let t = Instant::now();
-	frame(&ctx, &mut e, &st, 800.0, vec![egui::Event::Text("hello ".repeat(60))], false);
+	text(&mut e, &"hello ".repeat(60));
+	frame(&mut s, &mut e, &st, 800.0, false);
 	println!("type 360 chars (a line that now wraps more): {:?}", t.elapsed());
 	let t = Instant::now();
-	frame(&ctx, &mut e, &st, 800.0, vec![egui::Event::Text("x".into())], false);
+	text(&mut e, "x");
+	frame(&mut s, &mut e, &st, 800.0, false);
 	println!("type one char: {:?}", t.elapsed());
 	let t = Instant::now();
-	press(&mut e, Key::Z, CMD);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	press(&mut e, "z", CMD);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	println!("undo (counts everything again): {:?}", t.elapsed());
 	let t = Instant::now();
-	frame(&ctx, &mut e, &st, 700.0, vec![], false);
+	frame(&mut s, &mut e, &st, 700.0, false);
 	println!("window width changed: {:?}", t.elapsed());
-	for _ in 0..30 { press(&mut e, Key::ArrowDown, Modifiers::NONE); }
-	press(&mut e, Key::PageDown, Modifiers::NONE);
+	for _ in 0..30 { press(&mut e, "down", NONE); }
+	press(&mut e, "pagedown", NONE);
 	println!("caret line after 30 Down + PageDown: {}", e.buf.line_col(e.caret).0);
 }
 
 // how many search highlight rectangles one frame paints
-fn highlight_rects(ctx: &egui::Context, e: &mut Editor, st: &EditorStyle, re: &Regex) -> usize {
-	let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-	let mut out = ctx.run_ui(input, |ui| {
-		e.show(ui, Id::new("w"), st, Some(re), false);
-	});
-	out.textures_delta.clear();
-	let color = st.search.gamma_multiply(0.45);
-	out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == color)).count()
+fn highlight_rects(s: &mut Screen, e: &mut Editor, st: &EditorStyle, re: &Regex) -> usize {
+	quads(&s.draw(e, st, 800.0, Some(re), false), st.search.opacity(0.45))
 }
 
-#[test]
-fn match_across_a_wrap_break_is_painted_on_both_rows() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn match_across_a_wrap_break_is_painted_on_both_rows(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let mut e = ed(&"word ".repeat(200));
 	let re = Regex::new("(word ){30}").unwrap();          // 150 columns: wider than a row, so every match crosses a break
-	frame(&ctx, &mut e, &style(false), 800.0, vec![], true);
-	frame(&ctx, &mut e, &style(false), 800.0, vec![], false);
-	assert_eq!(highlight_rects(&ctx, &mut e, &style(false), &re), 6);       // not wrapped: one rectangle per match
+	frame(&mut s, &mut e, &style(false), 800.0, true);
+	frame(&mut s, &mut e, &style(false), 800.0, false);
+	assert_eq!(highlight_rects(&mut s, &mut e, &style(false), &re), 6);       // not wrapped: one rectangle per match
 	let st = style(true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, false);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	assert!(e.wrap_cols < 150);
-	let n = highlight_rects(&ctx, &mut e, &st, &re);
+	let n = highlight_rects(&mut s, &mut e, &st, &re);
 	assert!(n >= 12, "{n} rectangles for 6 matches that each take at least 2 rows");
 	// a match inside one row is still one rectangle each
-	assert_eq!(highlight_rects(&ctx, &mut e, &st, &Regex::new("word").unwrap()), 200);
+	assert_eq!(highlight_rects(&mut s, &mut e, &st, &Regex::new("word").unwrap()), 200);
 }
 
-#[test]
-fn home_and_end_follow_the_drawn_row() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn home_and_end_follow_the_drawn_row(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let st = style(true);
 	let mut e = ed(&"word ".repeat(200));
-	frame(&ctx, &mut e, &st, 800.0, vec![], true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	frame(&mut s, &mut e, &st, 800.0, true);
+	frame(&mut s, &mut e, &st, 800.0, false);
 	let breaks = e.line_breaks(0);
 	assert!(breaks.len() >= 3);
 	let col = |e: &Editor| e.buf.line_col(e.caret).1;
 	e.jump_to(breaks[1] + 7);                       // inside the second row
-	press(&mut e, Key::Home, Modifiers::NONE);
+	press(&mut e, "home", NONE);
 	assert_eq!(col(&e), breaks[1]);
-	press(&mut e, Key::End, Modifiers::NONE);
+	press(&mut e, "end", NONE);
 	assert_eq!(col(&e), breaks[2] - 1);
-	press(&mut e, Key::End, Modifiers::NONE);        // again: the end of the whole line
+	press(&mut e, "end", NONE);        // again: the end of the whole line
 	assert_eq!(e.caret, e.buf.line_end(0));
 	e.jump_to(breaks[1] + 7);
-	press(&mut e, Key::Home, Modifiers::NONE);
-	press(&mut e, Key::Home, Modifiers::NONE);       // again: the start of the whole line
+	press(&mut e, "home", NONE);
+	press(&mut e, "home", NONE);       // again: the start of the whole line
 	assert_eq!(e.caret, 0);
 	e.jump_to(breaks[2] + 1);
-	press(&mut e, Key::End, Modifiers::NONE);
+	press(&mut e, "end", NONE);
 	assert!(col(&e) >= breaks[2]);                  // still in the third row, not thrown to the line's end
 	e.jump_to(e.buf.len_chars());
-	press(&mut e, Key::Home, Modifiers::NONE);
+	press(&mut e, "home", NONE);
 	assert_eq!(col(&e), *breaks.last().unwrap());   // the last row starts where it starts, not at column 0
-	press(&mut e, Key::Home, Modifiers::NONE);
+	press(&mut e, "home", NONE);
 	assert_eq!(col(&e), 0);
 	// no wrap: the whole line, as before
 	let mut e = ed("abc def\nxyz");
 	e.jump_to(5);
-	press(&mut e, Key::Home, Modifiers::NONE);
+	press(&mut e, "home", NONE);
 	assert_eq!(e.caret, 0);
-	press(&mut e, Key::End, Modifiers::NONE);
+	press(&mut e, "end", NONE);
 	assert_eq!(e.caret, 7);
 }
 
@@ -656,7 +690,7 @@ fn brackets_find_their_partner() {
 	e.jump_to(3);
 	assert!(e.jump_to_partner());
 	assert_eq!(e.caret, 15);
-	press(&mut e, Key::M, CMD);                     // Ctrl+M goes back
+	press(&mut e, "m", CMD);                     // Ctrl+M goes back
 	assert_eq!(e.caret, 3);
 	e.match_pairs.clear();
 	assert!(!e.jump_to_partner());
@@ -667,18 +701,13 @@ fn brackets_find_their_partner() {
 	assert!(bracketed(&near).bracket_match().is_some());
 }
 
-#[test]
-fn matching_brackets_are_painted() {
-	let ctx = egui::Context::default();
-	let color = Color32::from_rgb(4, 5, 6);
+#[gpui::test]
+fn matching_brackets_are_painted(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let color = rgb(4, 5, 6);
 	let mut e = bracketed("a (b) c");
 	e.jump_to(2);
-	let count = |e: &mut Editor| {
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("m"), &style(false), None, false); });
-		out.textures_delta.clear();
-		out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == color)).count()
-	};
+	let mut count = |e: &mut Editor| quads(&s.draw(e, &style(false), 800.0, None, false), color);
 	assert_eq!(count(&mut e), 0);                   // off
 	e.match_color = Some(color);
 	assert_eq!(count(&mut e), 2);                   // the bracket and its partner
@@ -686,16 +715,11 @@ fn matching_brackets_are_painted() {
 	assert_eq!(count(&mut e), 0);                   // not on a bracket
 }
 
-#[test]
-fn cursorline_paints_the_caret_line_on_all_its_rows() {
-	let ctx = egui::Context::default();
-	let color = Color32::from_rgb(1, 2, 3);
-	let count = |e: &mut Editor, st: &EditorStyle| {
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("c"), st, None, false); });
-		out.textures_delta.clear();
-		out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == color)).count()
-	};
+#[gpui::test]
+fn cursorline_paints_the_caret_line_on_all_its_rows(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let color = rgb(1, 2, 3);
+	let mut count = |e: &mut Editor, st: &EditorStyle| quads(&s.draw(e, st, 800.0, None, false), color);
 	let mut e = ed("a\nb\nc");
 	e.jump_to(2);                                   // line 2
 	assert_eq!(count(&mut e, &style(false)), 0);    // off: nothing painted
@@ -704,22 +728,21 @@ fn cursorline_paints_the_caret_line_on_all_its_rows() {
 	let mut e = ed(&"word ".repeat(200));
 	e.cursorline = Some(color);
 	let st = style(true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], true);
-	frame(&ctx, &mut e, &st, 800.0, vec![], false);
+	count(&mut e, &st);
 	assert!(count(&mut e, &st) >= 2);               // one rectangle per row of the wrapped line
 }
 
 // a match at the wrap point is painted wherever the break falls (78 columns, the phrase around the end of row 1)
-#[test]
-fn quick_brown_is_highlighted_wherever_it_wraps() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn quick_brown_is_highlighted_wherever_it_wraps(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let st = style(true);
 	let re = regex::RegexBuilder::new("quick brown").case_insensitive(true).multi_line(true).build().unwrap();
 	for n_a in 55..76 {
 		let mut e = ed(&format!("{} quick brown fox", "a".repeat(n_a)));
-		frame(&ctx, &mut e, &st, 800.0, vec![], true);
-		frame(&ctx, &mut e, &st, 800.0, vec![], false);
-		assert!(highlight_rects(&ctx, &mut e, &st, &re) >= 1, "nothing painted with {n_a} a's");
+		frame(&mut s, &mut e, &st, 800.0, true);
+		frame(&mut s, &mut e, &st, 800.0, false);
+		assert!(highlight_rects(&mut s, &mut e, &st, &re) >= 1, "nothing painted with {n_a} a's");
 	}
 }
 
@@ -751,16 +774,16 @@ fn autopair_brackets_and_stepping_over() {
 fn autopair_undo_and_backspace() {
 	let mut e = paired("");
 	text(&mut e, "(");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "");                         // the pair is one undo step
 	text(&mut e, "(");
 	text(&mut e, "a");
 	text(&mut e, "b");
-	press(&mut e, Key::Backspace, Modifiers::NONE);   // not empty: only "b" goes
+	press(&mut e, "backspace", NONE);   // not empty: only "b" goes
 	assert_eq!(doc(&e), "(a)");
-	press(&mut e, Key::Backspace, Modifiers::NONE);
+	press(&mut e, "backspace", NONE);
 	assert_eq!(doc(&e), "()");
-	press(&mut e, Key::Backspace, Modifiers::NONE);   // empty pair: both go
+	press(&mut e, "backspace", NONE);   // empty pair: both go
 	assert_eq!((doc(&e).as_str(), e.caret), ("", 0));
 }
 
@@ -805,7 +828,7 @@ fn autopair_wraps_a_selection() {
 	assert_eq!(e.selected_text().as_deref(), Some("foo"));    // still selected, so it can be wrapped again
 	text(&mut e, "(");
 	assert_eq!(doc(&e), "[(foo)] bar");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "[foo] bar");
 	e.anchor = 1;
 	e.caret = 4;
@@ -830,21 +853,21 @@ fn autoindent_copies_the_blanks_before_the_caret() {
 	let mut e = ed("\t  foo");
 	e.caret = e.buf.len_chars();
 	e.anchor = e.caret;
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!(doc(&e), "\t  foo\n");               // off: nothing copied
 	let mut e = ed("\t  foo");
 	e.autoindent = true;
 	e.caret = e.buf.len_chars();
 	e.anchor = e.caret;
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!((doc(&e).as_str(), e.caret), ("\t  foo\n\t  ", 10));
 	let mut e = ed("    foo");
 	e.autoindent = true;
 	e.caret = 2;
 	e.anchor = 2;                                   // inside the indent: only what is left of the caret
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!(doc(&e), "  \n    foo");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "    foo");                // one undo step
 }
 
@@ -853,27 +876,27 @@ fn tab_and_shift_tab_move_whole_lines() {
 	let mut e = ed("a\nb\n\nc");
 	e.anchor = 0;
 	e.caret = e.buf.len_chars();
-	press(&mut e, Key::Tab, Modifiers::NONE);
+	press(&mut e, "tab", NONE);
 	assert_eq!(doc(&e), "\ta\n\tb\n\n\tc");         // the blank line stays blank
 	assert_eq!((e.anchor, e.caret), (0, e.buf.len_chars()));   // still selected
-	press(&mut e, Key::Tab, Modifiers::SHIFT);
+	press(&mut e, "tab", SHIFT);
 	assert_eq!(doc(&e), "a\nb\n\nc");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "\ta\n\tb\n\n\tc");         // one step each
 	let mut e = ed("a\nb\n");
 	e.anchor = 0;
 	e.caret = 2;                                   // ends at the start of "b": b is not touched
-	press(&mut e, Key::Tab, Modifiers::NONE);
+	press(&mut e, "tab", NONE);
 	assert_eq!(doc(&e), "\ta\nb\n");
 	let mut e = ed("      x\ny");
 	e.caret = 7;
 	e.anchor = 7;
-	press(&mut e, Key::Tab, Modifiers::SHIFT);     // no selection: just the caret's line, 4 spaces
+	press(&mut e, "tab", SHIFT);     // no selection: just the caret's line, 4 spaces
 	assert_eq!((doc(&e).as_str(), e.caret), ("  x\ny", 3));
 	let mut e = ed("ab\ncd");
 	e.anchor = 0;
 	e.caret = 1;                                   // a selection inside one line is replaced, as before
-	press(&mut e, Key::Tab, Modifiers::NONE);
+	press(&mut e, "tab", NONE);
 	assert_eq!(doc(&e), "\tb\ncd");
 }
 
@@ -912,7 +935,7 @@ fn edit_lines_and_goto_line() {
 	assert_eq!(e.edit_lines(false, |t| (t.replace('a', "x"), 2)), Some(2));
 	assert_eq!(doc(&e), "x x\nb a\nc");
 	assert_eq!(e.edit_lines(true, |t| (t.to_owned(), 0)), Some(0));   // nothing changed, nothing recorded
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "a a\nb a\nc");
 }
 
@@ -935,31 +958,31 @@ fn autopair_in_a_large_file_counts_bytes() {
 	assert_eq!(e.buf.slice_string(0, 99), "héllo(ö) wörld\n");
 }
 
-const CTRL_ALT: Modifiers = Modifiers { ctrl: true, alt: true, command: true, ..Modifiers::NONE };
+const CTRL_ALT: Modifiers = Modifiers { alt: true, ..CMD };
 
 #[test]
 fn ctrl_d_adds_the_next_occurrence_and_edits_all_of_them() {
 	let mut e = ed("foo bar foo baz foo");
-	press(&mut e, Key::D, CMD);                      // selects the word
+	press(&mut e, "d", CMD);                      // selects the word
 	assert_eq!(e.selection(), Some((0, 3)));
-	press(&mut e, Key::D, CMD);
-	press(&mut e, Key::D, CMD);
+	press(&mut e, "d", CMD);
+	press(&mut e, "d", CMD);
 	assert_eq!(e.extra.len(), 2);
-	press(&mut e, Key::D, CMD);                      // nothing left: no new cursor
+	press(&mut e, "d", CMD);                      // nothing left: no new cursor
 	assert_eq!(e.extra.len(), 2);
 	text(&mut e, "X");
 	assert_eq!(doc(&e), "X bar X baz X");
 	text(&mut e, "Y");
 	assert_eq!(doc(&e), "XY bar XY baz XY");
-	press(&mut e, Key::Backspace, Modifiers::NONE);
+	press(&mut e, "backspace", NONE);
 	assert_eq!(doc(&e), "X bar X baz X");
-	press(&mut e, Key::Z, CMD);                      // one step per keystroke, and Ctrl+Z goes back to one cursor
+	press(&mut e, "z", CMD);                      // one step per keystroke, and Ctrl+Z goes back to one cursor
 	assert_eq!(doc(&e), "XY bar XY baz XY");
 	assert!(e.extra.is_empty());
-	press(&mut e, Key::Z, CMD);
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "foo bar foo baz foo");
-	press(&mut e, Key::Y, CMD);
+	press(&mut e, "y", CMD);
 	assert_eq!(doc(&e), "X bar X baz X");
 }
 
@@ -967,17 +990,17 @@ fn ctrl_d_adds_the_next_occurrence_and_edits_all_of_them() {
 fn ctrl_alt_arrows_add_cursors_in_the_same_column() {
 	let mut e = ed("abc\nde\nfghi\n");
 	e.move_to(2, false);
-	press(&mut e, Key::ArrowDown, CTRL_ALT);          // "de" is shorter: the cursor is at its end
-	press(&mut e, Key::ArrowDown, CTRL_ALT);
+	press(&mut e, "down", CTRL_ALT);          // "de" is shorter: the cursor is at its end
+	press(&mut e, "down", CTRL_ALT);
 	assert_eq!(e.extra.len(), 2);
 	text(&mut e, "-");
 	assert_eq!(doc(&e), "ab-c\nde-\nfg-hi\n");
-	press(&mut e, Key::ArrowLeft, Modifiers::NONE);   // every cursor moves
+	press(&mut e, "left", NONE);   // every cursor moves
 	text(&mut e, "+");
 	assert_eq!(doc(&e), "ab+-c\nde+-\nfg+-hi\n");
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!(doc(&e), "ab+\n-c\nde+\n-\nfg+\n-hi\n");
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "z", CMD);
 	assert_eq!(doc(&e), "ab+-c\nde+-\nfg+-hi\n");
 }
 
@@ -985,31 +1008,31 @@ fn ctrl_alt_arrows_add_cursors_in_the_same_column() {
 fn cursors_that_meet_become_one_and_copy_paste_goes_line_by_line() {
 	let mut e = ed("ab\ncd\nef");
 	e.move_to(0, false);
-	press(&mut e, Key::ArrowDown, CTRL_ALT);
-	press(&mut e, Key::ArrowDown, CTRL_ALT);
-	press(&mut e, Key::Delete, Modifiers::NONE);      // each cursor removes the char after it
+	press(&mut e, "down", CTRL_ALT);
+	press(&mut e, "down", CTRL_ALT);
+	press(&mut e, "delete", NONE);      // each cursor removes the char after it
 	assert_eq!(doc(&e), "b\nd\nf");
-	press(&mut e, Key::ArrowRight, Modifiers::NONE);
-	press(&mut e, Key::ArrowRight, Modifiers::NONE);  // the cursors cannot pass the end of their lines... they run into the next one
+	press(&mut e, "right", NONE);
+	press(&mut e, "right", NONE);  // the cursors cannot pass the end of their lines... they run into the next one
 	assert!(e.extra.len() <= 2);
 	// copy: one line per selection, in text order
 	let mut e = ed("one two three");
-	press(&mut e, Key::D, CMD);
+	press(&mut e, "d", CMD);
 	e.move_to(4, false);
 	e.anchor = 4;
 	e.caret = 7;
 	e.extra = vec![(3, 0), (13, 8)];
 	let mut copied = None;
-	e.handle_event(&egui::Event::Copy, &mut copied);
+	e.handle_event(&Event::Copy, &mut copied);
 	assert_eq!(copied.as_deref(), Some("one\ntwo\nthree"));
-	e.handle_event(&egui::Event::Paste("A\nB\nC".into()), &mut None);
+	e.handle_event(&Event::Paste("A\nB\nC".into()), &mut None);
 	assert_eq!(doc(&e), "A B C");
-	e.handle_event(&egui::Event::Paste("only".into()), &mut None);
+	e.handle_event(&Event::Paste("only".into()), &mut None);
 	assert_eq!(doc(&e), "Aonly Bonly Conly");      // not as many lines as cursors: the whole text at each
 }
 
-#[test]
-fn alt_click_adds_and_removes_cursors_and_they_are_drawn() {
+#[gpui::test]
+fn alt_click_adds_and_removes_cursors_and_they_are_drawn(cx: &mut gpui::TestAppContext) {
 	let mut e = ed("abc\ndef");
 	e.add_cursor(5);
 	assert_eq!((e.caret, e.extra.clone()), (5, vec![(0, 0)]));
@@ -1017,9 +1040,9 @@ fn alt_click_adds_and_removes_cursors_and_they_are_drawn() {
 	assert!(e.extra.is_empty());
 	e.add_cursor(2);
 	e.extra.push((1, 0));
-	let ctx = egui::Context::default();
+	let mut s = Screen::new(cx);
 	let st = style(false);
-	frame(&ctx, &mut e, &st, 400.0, vec![], true);    // draws without panicking, and keeps the cursors
+	frame(&mut s, &mut e, &st, 400.0, true);    // draws without panicking, and keeps the cursors
 	assert_eq!(e.extra.len(), 2);
 }
 
@@ -1030,53 +1053,47 @@ fn a_large_file_has_one_cursor() {
 	let mut e = ed("");
 	e.load(Buffer::open_mapped(&p).unwrap());
 	while e.buf.scanning() {}
-	press(&mut e, Key::D, CMD);
-	press(&mut e, Key::D, CMD);
-	press(&mut e, Key::ArrowDown, CTRL_ALT);
+	press(&mut e, "d", CMD);
+	press(&mut e, "d", CMD);
+	press(&mut e, "down", CTRL_ALT);
 	e.add_cursor(4);
 	assert!(e.extra.is_empty());
 }
 
-// the colors a frame paints: every color a text shape's galley uses
-fn painted_colors(ctx: &egui::Context, e: &mut Editor, st: &EditorStyle) -> Vec<Color32> {
-	let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-	let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("s"), st, None, false); });
-	out.textures_delta.clear();
-	let mut v: Vec<Color32> = out.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Text(t) => Some(t), _ => None })
-		.flat_map(|t| t.galley.job.sections.iter().map(|s| s.format.color)).collect();
-	v.sort_by_key(|c| c.to_array());
-	v.dedup();
-	v
+// whether a frame paints some text in this color (gpui shows the colors of a shaped line only in its Debug text)
+fn paints_text_in(s: &mut Screen, e: &mut Editor, st: &EditorStyle, color: Rgba) -> bool {
+	let color = format!("{:?}", gpui::Hsla::from(color));
+	s.draw(e, st, 800.0, None, false).iter().any(|p| matches!(p, Paint::Text(_, line, _) if format!("{line:?}").contains(&color)))
 }
 
-#[test]
-fn syntax_colors_are_painted_followed_through_edits_and_switched_off() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn syntax_colors_are_painted_followed_through_edits_and_switched_off(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let st = style(false);
 	let pal = syntax::default_palette();
 	let kw = pal[0];                                                     // "keyword"
 	let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
 	let g = Arc::new(Grammar::new("rust", lang, tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap());
 	let mut e = ed("fn main() {}\n\tlet x = 1;\n");
-	for _ in 0..2 { painted_colors(&ctx, &mut e, &st); }
-	assert!(!painted_colors(&ctx, &mut e, &st).contains(&kw));            // off: the plain colour only
+	for _ in 0..2 { frame(&mut s, &mut e, &st, 800.0, false); }
+	assert!(!paints_text_in(&mut s, &mut e, &st, kw));            // off: the plain colour only
 	e.set_grammar(Some(g.clone()));
-	assert!(!painted_colors(&ctx, &mut e, &st).contains(&kw));            // a grammar but no palette: still off
+	assert!(!paints_text_in(&mut s, &mut e, &st, kw));            // a grammar but no palette: still off
 	e.syntax_palette = Some(pal);
-	painted_colors(&ctx, &mut e, &st);
-	assert!(painted_colors(&ctx, &mut e, &st).contains(&kw));             // on
+	frame(&mut s, &mut e, &st, 800.0, false);
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));             // on
 	e.jump_to(0);
 	text(&mut e, "pub ");                                                 // typed: followed in the tree
 	assert_eq!(doc(&e), "pub fn main() {}\n\tlet x = 1;\n");
-	painted_colors(&ctx, &mut e, &st);
-	assert!(painted_colors(&ctx, &mut e, &st).contains(&kw));
-	press(&mut e, Key::Z, CMD);                                           // undone: parsed again
+	frame(&mut s, &mut e, &st, 800.0, false);
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));
+	press(&mut e, "z", CMD);                                           // undone: parsed again
 	assert_eq!(doc(&e), "fn main() {}\n\tlet x = 1;\n");
-	painted_colors(&ctx, &mut e, &st);
-	assert!(painted_colors(&ctx, &mut e, &st).contains(&kw));
+	frame(&mut s, &mut e, &st, 800.0, false);
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));
 	e.set_grammar(Some(g));                                               // the same grammar again: nothing is rebuilt
 	e.set_grammar(None);                                                  // off: the tree is gone
-	assert!(!painted_colors(&ctx, &mut e, &st).contains(&kw));
+	assert!(!paints_text_in(&mut s, &mut e, &st, kw));
 	assert!(e.syntax.is_none());
 	// a large file is never colored
 	let p = std::env::temp_dir().join("jot_syntax_large.rs");
@@ -1086,13 +1103,13 @@ fn syntax_colors_are_painted_followed_through_edits_and_switched_off() {
 	big.load(Buffer::open_mapped(&p).unwrap());
 	big.set_grammar(Some(Arc::new(Grammar::new("rust", lang, tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap())));
 	big.syntax_palette = Some(pal);
-	for _ in 0..3 { assert!(!painted_colors(&ctx, &mut big, &st).contains(&kw)); }
+	for _ in 0..3 { assert!(!paints_text_in(&mut s, &mut big, &st, kw)); }
 }
 
 // a text too big to parse on the spot: colors arrive from the worker, and typing meanwhile is not held up
-#[test]
-fn a_big_text_is_colored_from_a_thread() {
-	let ctx = egui::Context::default();
+#[gpui::test]
+fn a_big_text_is_colored_from_a_thread(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
 	let st = style(false);
 	let pal = syntax::default_palette();
 	let kw = pal[0];
@@ -1102,17 +1119,17 @@ fn a_big_text_is_colored_from_a_thread() {
 	e.set_grammar(Some(g));
 	e.syntax_palette = Some(pal);
 	let mut frames = 0;
-	while !painted_colors(&ctx, &mut e, &st).contains(&kw) {
+	while !paints_text_in(&mut s, &mut e, &st, kw) {
 		frames += 1;
 		assert!(frames < 5000, "never colored");
 		std::thread::sleep(std::time::Duration::from_millis(1));
 	}
 	e.jump_to(0);
 	text(&mut e, "pub ");                                                // typed while colored: the frame still paints
-	painted_colors(&ctx, &mut e, &st);
-	assert!(painted_colors(&ctx, &mut e, &st).contains(&kw));
-	while e.syntax.as_ref().unwrap().busy() { painted_colors(&ctx, &mut e, &st); std::thread::sleep(std::time::Duration::from_millis(1)); }
-	assert!(painted_colors(&ctx, &mut e, &st).contains(&kw));
+	frame(&mut s, &mut e, &st, 800.0, false);
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));
+	while e.syntax.as_ref().unwrap().busy() { frame(&mut s, &mut e, &st, 800.0, false); std::thread::sleep(std::time::Duration::from_millis(1)); }
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));
 }
 
 #[test]
@@ -1177,17 +1194,17 @@ fn the_completion_list_filters_walks_and_inserts() {
 	assert!(e.open_completion(vec![item("foo"), item("food"), item("bar"), item("Fox")], 8));
 	let shown = |e: &Editor| e.comp.as_ref().map(|c| c.shown.iter().map(|&i| c.items[i].insert.clone()).collect::<Vec<_>>());
 	assert_eq!(shown(&e), Some(vec!["foo".to_owned(), "food".to_owned(), "Fox".to_owned()]));   // case does not matter
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);
-	press(&mut e, Key::ArrowDown, Modifiers::NONE);         // wraps
+	press(&mut e, "down", NONE);
+	press(&mut e, "down", NONE);
+	press(&mut e, "down", NONE);         // wraps
 	assert_eq!(e.comp.as_ref().unwrap().sel, 0);
-	press(&mut e, Key::ArrowUp, Modifiers::NONE);
+	press(&mut e, "up", NONE);
 	assert_eq!(e.comp.as_ref().unwrap().sel, 2);
 	text(&mut e, "o");                                       // typing narrows it: "foo" is exact, so only "food" is left
 	assert_eq!(shown(&e), Some(vec!["food".to_owned()]));
-	press(&mut e, Key::Backspace, Modifiers::NONE);
+	press(&mut e, "backspace", NONE);
 	assert_eq!(shown(&e).unwrap().len(), 3);
-	press(&mut e, Key::Tab, Modifiers::NONE);                // accepts the first: replaces "fo", not the rest of the line
+	press(&mut e, "tab", NONE);                // accepts the first: replaces "fo", not the rest of the line
 	assert_eq!(doc(&e), "let x = foo");
 	assert!(e.comp.is_none());
 	e.buf.undo();                                            // one undo step for the insertion
@@ -1200,7 +1217,7 @@ fn the_completion_list_filters_walks_and_inserts() {
 	assert!(e.comp.is_none());
 	assert_eq!(doc(&e), "let x = fo.");
 	assert!(!e.open_completion(vec![item("foo")], 8), "the caret is not in that word any more");
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	assert_eq!(doc(&e), "let x = fo.\n");
 	assert!(e.open_completion(vec![item("bar")], e.word_start()), "an empty word matches everything");
 	assert!(e.close_completion() && e.comp.is_none());
@@ -1221,7 +1238,7 @@ fn the_editor_asks_for_a_list_after_two_letters_a_dot_or_two_colons() {
 	assert_eq!(e.comp_request.take(), None);
 	text(&mut e, ":");
 	assert_eq!(e.comp_request.take(), Some(false));
-	press(&mut e, Key::Space, CMD);
+	press(&mut e, "space", CMD);
 	assert_eq!(e.comp_request.take(), Some(true));
 	e.readonly = true;
 	text(&mut e, "q");
@@ -1229,52 +1246,45 @@ fn the_editor_asks_for_a_list_after_two_letters_a_dot_or_two_colons() {
 	assert_eq!(e.comp_request.take(), None);
 }
 
-#[test]
-fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard() {
-	let ctx = egui::Context::default();
-	let (bg, sel) = (Color32::from_rgb(9, 8, 7), Color32::from_rgb(7, 8, 9));
+#[gpui::test]
+fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let (bg, sel) = (rgb(9, 8, 7), rgb(7, 8, 9));
 	let mut e = ed("let x = fo");
-	e.popup_colors = [bg, sel, Color32::WHITE];
+	e.popup_colors = [bg, sel, WHITE];
 	e.jump_to(10);
-	let frame = |e: &mut Editor, focus: bool| {
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("p"), &style(false), None, focus); });
-		out.textures_delta.clear();
-		let n = |c: Color32| out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == c)).count();
-		(n(bg), n(sel))
+	let mut frame = |e: &mut Editor, focus: bool| {
+		let out = s.draw(e, &style(false), 800.0, None, focus);
+		(quads(&out, bg), quads(&out, sel))
 	};
 	frame(&mut e, true);
-	frame(&mut e, false);
 	let items = (0..30).map(|i| CompItem { label: format!("fo{i}"), insert: format!("fo{i}"), filter: format!("fo{i}"), kind: 'f', snippet: false }).collect();
 	assert!(e.open_completion(items, 8));
-	assert_eq!(frame(&mut e, false), (1, 1));       // the list and its selected row
+	assert_eq!(frame(&mut e, true), (1, 1));       // the list and its selected row
 	for _ in 0..12 {
-		press(&mut e, Key::ArrowDown, Modifiers::NONE);
+		press(&mut e, "down", NONE);
 	}
-	assert_eq!(frame(&mut e, false), (1, 1));       // the window of ten rows follows the selection
+	assert_eq!(frame(&mut e, true), (1, 1));       // the window of ten rows follows the selection
 	e.extra.push((0, 0));                            // a second cursor: no list
-	assert_eq!(frame(&mut e, false), (0, 0));
+	assert_eq!(frame(&mut e, true), (0, 0));
+	assert!(e.comp.is_none());
+	e.extra.clear();
+	let items = vec![CompItem { label: "foo".into(), insert: "foo".into(), filter: "foo".into(), kind: 'f', snippet: false }];
+	assert!(e.open_completion(items, 8));
+	frame(&mut e, false);                            // the keyboard went to the command bar
 	assert!(e.comp.is_none());
 }
 
 #[test]
 fn enter_on_the_completion_list_inserts_and_adds_no_line() {
-	let ctx = egui::Context::default();
 	let mut e = ed("let x = fo");
 	e.jump_to(10);
-	let frame = |e: &mut Editor, focus: bool, events: Vec<egui::Event>| {
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("q"), &style(false), None, focus); });
-		out.textures_delta.clear();
-	};
-	frame(&mut e, true, vec![]);
-	frame(&mut e, false, vec![]);
 	let item = |l: &str| CompItem { label: l.to_owned(), insert: l.to_owned(), filter: l.to_owned(), kind: 'f', snippet: false };
 	assert!(e.open_completion(vec![item("foo"), item("food")], 8));
-	let key = |k: Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-	let release = |k: Key| egui::Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
-	// what a keyboard sends for Enter: the key, a text event for the line break on some systems, the release
-	frame(&mut e, false, vec![key(Key::ArrowDown), key(Key::Enter), egui::Event::Text("\r".into()), egui::Event::Text("\n".into()), release(Key::Enter)]);
+	press(&mut e, "down", NONE);
+	press(&mut e, "enter", NONE);
+	text(&mut e, "\r");                                // some systems send the line break as text too
+	text(&mut e, "\n");
 	assert_eq!(doc(&e), "let x = food");
 	assert!(e.comp.is_none());
 }
@@ -1297,99 +1307,185 @@ fn tab_walks_through_the_parameters_of_an_inserted_function() {
 	let mut e = ed("let x = fu");
 	e.jump_to(10);
 	assert!(e.open_completion(vec![item("func(${1:alpha}, ${2:b})$0")], 8));
-	press(&mut e, Key::Enter, Modifiers::NONE);              // inserts: no line break
+	press(&mut e, "enter", NONE);              // inserts: no line break
 	assert_eq!(doc(&e), "let x = func(alpha, b)");
 	assert_eq!(e.selected_text().as_deref(), Some("alpha")); // the first parameter is selected
 	text(&mut e, "hi");                                      // typing replaces it
 	assert_eq!(doc(&e), "let x = func(hi, b)");
-	press(&mut e, Key::Tab, Modifiers::NONE);                // the second, which moved
+	press(&mut e, "tab", NONE);                // the second, which moved
 	assert_eq!(e.selected_text().as_deref(), Some("b"));
-	press(&mut e, Key::Tab, Modifiers::SHIFT);               // and back
+	press(&mut e, "tab", SHIFT);               // and back
 	assert_eq!(e.selected_text().as_deref(), Some("hi"));
 	text(&mut e, "hello");                                   // grows: the next one moves again
-	press(&mut e, Key::Tab, Modifiers::NONE);
+	press(&mut e, "tab", NONE);
 	text(&mut e, "zed");
 	assert_eq!(doc(&e), "let x = func(hello, zed)");
-	press(&mut e, Key::Tab, Modifiers::NONE);                // after the last: out of the parentheses, session over
+	press(&mut e, "tab", NONE);                // after the last: out of the parentheses, session over
 	assert_eq!(e.caret, doc(&e).chars().count());
 	assert!(e.snippet.is_none());
-	press(&mut e, Key::Tab, Modifiers::NONE);                // an ordinary Tab again
+	press(&mut e, "tab", NONE);                // an ordinary Tab again
 	assert_eq!(doc(&e), "let x = func(hello, zed)\t");
 
 	// no $0: the end of the text; Esc gives the placeholders up; an edit elsewhere does too; so does undo
 	let mut e = ed("fu");
 	e.jump_to(2);
 	assert!(e.open_completion(vec![item("func(${1:a})")], 0));
-	press(&mut e, Key::Tab, Modifiers::NONE);                // Tab accepts while the list is open
+	press(&mut e, "tab", NONE);                // Tab accepts while the list is open
 	assert!(e.end_snippet() && !e.end_snippet());
 	let mut e = ed("fu");
 	e.jump_to(2);
 	assert!(e.open_completion(vec![item("func(${1:a}, ${2:b})")], 0));
-	press(&mut e, Key::Enter, Modifiers::NONE);
+	press(&mut e, "enter", NONE);
 	e.jump_to(0);
 	text(&mut e, "x");                                      // outside the placeholder
 	assert!(e.snippet.is_none());
 	let mut e = ed("fu");
 	e.jump_to(2);
 	assert!(e.open_completion(vec![item("func(${1:a}, ${2:b})")], 0));
-	press(&mut e, Key::Enter, Modifiers::NONE);
-	press(&mut e, Key::Z, CMD);
+	press(&mut e, "enter", NONE);
+	press(&mut e, "z", CMD);
 	assert!(e.snippet.is_none());
 }
 
-#[test]
-fn the_message_of_a_problem_is_wrapped_and_shown_when_the_caret_rests() {
+#[gpui::test]
+fn the_message_of_a_problem_is_wrapped_and_shown_when_the_caret_rests(cx: &mut gpui::TestAppContext) {
 	let mut out = Vec::new();
 	wrap_words("one two  three", 7, &mut out);
 	wrap_words("abcdefghij", 4, &mut out);
 	assert_eq!(out, ["one two", "three", "abcd", "efgh", "ij"]);
-	let ctx = egui::Context::default();
-	let (bg, bar) = (Color32::from_rgb(9, 8, 7), Color32::from_rgb(200, 1, 2));
+	let mut s = Screen::new(cx);
+	let (bg, bar) = (rgb(9, 8, 7), rgb(200, 1, 2));
 	let mut e = ed("let x = 1;\nlet y = 2;\n");
-	e.popup_colors = [bg, Color32::GRAY, Color32::WHITE];
-	e.diag_colors = Some([bar, Color32::RED, Color32::BLUE, Color32::GREEN]);
+	e.popup_colors = [bg, rgb(128, 128, 128), WHITE];
+	e.diag_colors = Some([bar, rgb(255, 0, 0), rgb(0, 0, 255), rgb(0, 255, 0)]);
 	e.diag_float = true;
 	e.diagnostics = vec![Diag { line: 0, from: 4, to: 5, severity: 1, message: "unused variable: `x`\nhelp: prefix it with an underscore".to_owned() }];
-	let frame = |e: &mut Editor, t: f64, focus: bool| {
-		let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("d"), &style(false), None, focus); });
-		out.textures_delta.clear();
-		out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == bg)).count()
+	let start = s.now;
+	let mut frame = |e: &mut Editor, t: f64| {
+		s.now = start + Duration::from_secs_f64(t);
+		quads(&s.draw(e, &style(false), 800.0, None, true), bg)
 	};
 	e.jump_to(5);                                    // at the end of the range: still on it
-	assert_eq!(frame(&mut e, 1.0, true), 0);
-	assert_eq!(frame(&mut e, 1.1, false), 0);        // it has not rested yet
-	assert_eq!(frame(&mut e, 2.0, false), 1);        // now it has: the box (the underline of the range does not use its color)
+	assert_eq!(frame(&mut e, 1.0), 0);
+	assert_eq!(frame(&mut e, 1.1), 0);        // it has not rested yet
+	assert_eq!(frame(&mut e, 2.0), 1);        // now it has: the box (the underline of the range does not use its color)
 	e.jump_to(15);                                   // another line: no problem here
-	frame(&mut e, 2.1, false);
-	assert_eq!(frame(&mut e, 3.0, false), 0);
+	frame(&mut e, 2.1);
+	assert_eq!(frame(&mut e, 3.0), 0);
 	e.jump_to(5);
-	frame(&mut e, 3.1, false);
+	frame(&mut e, 3.1);
 	e.diag_float = false;
-	assert_eq!(frame(&mut e, 5.0, false), 0);        // switched off
+	assert_eq!(frame(&mut e, 5.0), 0);        // switched off
 }
 
-#[test]
-fn the_message_of_a_problem_is_also_shown_when_the_mouse_rests_on_it() {
-	let ctx = egui::Context::default();
-	let (bg, bar) = (Color32::from_rgb(9, 8, 7), Color32::from_rgb(200, 1, 2));
+#[gpui::test]
+fn the_message_of_a_problem_is_also_shown_when_the_mouse_rests_on_it(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let (bg, bar) = (rgb(9, 8, 7), rgb(200, 1, 2));
 	let mut e = ed("let x = 1;\nlet y = 2;\n");
-	e.popup_colors = [bg, Color32::GRAY, Color32::WHITE];
-	e.diag_colors = Some([bar, Color32::RED, Color32::BLUE, Color32::GREEN]);
+	e.popup_colors = [bg, rgb(128, 128, 128), WHITE];
+	e.diag_colors = Some([bar, rgb(255, 0, 0), rgb(0, 0, 255), rgb(0, 255, 0)]);
 	e.diag_float = true;
 	e.diagnostics = vec![Diag { line: 0, from: 4, to: 5, severity: 1, message: "unused".to_owned() }];
 	e.jump_to(15);                                   // the caret is elsewhere
-	let mut clock = 0.0;
+	let st = style(false);
 	let mut frame = |x: f32, t: f64| {
-		let t = { clock += t; clock };
-		let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
-		input.events.push(egui::Event::PointerMoved(pos2(x, 12.0)));
-		let mut out = ctx.run_ui(input, |ui| { e.show(ui, Id::new("d"), &style(false), None, false); });
-		out.textures_delta.clear();
-		out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == bg)).count()
+		s.now += Duration::from_secs_f64(t);
+		s.cx.update(|w, _| e.mouse_move(point(px(x), px(12.0)), false, w));
+		quads(&s.draw(&mut e, &st, 800.0, None, true), bg)
 	};
 	// the pointer walks along the first row; the box must show for some place on "x" once it has rested, and nowhere else
 	let shown: Vec<f32> = (0..40).map(|k| 5.0 + k as f32 * 4.0).filter(|&x| { frame(x, 1.0); frame(x, 2.0) == 1 }).collect();
 	assert!(!shown.is_empty() && shown.len() <= 3, "{shown:?}");
 	assert_eq!(frame(300.0, 3.0) + frame(300.0, 4.0), 0);
+}
+
+// the rows between the caret and the top and the bottom of the window (600 pixels high)
+fn rows_around(e: &Editor) -> (f32, f32) {
+	let (top, h) = (f32::from(e.caret_bounds.top()), f32::from(e.caret_bounds.size.height));
+	(top / h, (600.0 - top - h) / h)
+}
+
+#[gpui::test]
+fn scrolloff_keeps_lines_around_the_caret(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	for wrap in [false, true] {
+		let mut e = ed(&"line\n".repeat(300));
+		let mut st = style(wrap);
+		frame(&mut s, &mut e, &st, 800.0, true);
+		for _ in 0..100 { press(&mut e, "down", NONE); frame(&mut s, &mut e, &st, 800.0, true); }
+		assert!(rows_around(&e).1.abs() < 0.1, "0: the caret goes to the edge");
+		st.scrolloff = 5;                                        // counts at once
+		frame(&mut s, &mut e, &st, 800.0, true);
+		assert!((rows_around(&e).1 - 5.0).abs() < 0.1, "{:?}", rows_around(&e));
+		for _ in 0..60 {
+			press(&mut e, "up", NONE);
+			frame(&mut s, &mut e, &st, 800.0, true);
+			assert!(rows_around(&e).0 > 4.9);
+		}
+		assert!((rows_around(&e).0 - 5.0).abs() < 0.1);
+		press(&mut e, "home", CMD);
+		frame(&mut s, &mut e, &st, 800.0, true);
+		assert_eq!((e.caret, e.scroll.y), (0, 0.0));                 // no empty rows at the ends of the text
+		press(&mut e, "end", CMD);
+		frame(&mut s, &mut e, &st, 800.0, true);
+		let v = e.view.clone().unwrap();
+		assert_eq!(e.scroll.y, e.scroll_max(&v).y);
+		st.scrolloff = 999;
+		e.jump_to(500);
+		frame(&mut s, &mut e, &st, 800.0, true);
+		for key in ["down", "down", "up", "pagedown"] {
+			press(&mut e, key, NONE);
+			frame(&mut s, &mut e, &st, 800.0, true);
+			let (a, b) = rows_around(&e);
+			assert!((a - b).abs() < 0.1, "in the middle: {a} {b}");
+		}
+	}
+}
+
+// The window scrolls when the button is released, and the second click of a double click still gets the word of the first.
+#[gpui::test]
+fn a_click_near_the_edge_scrolls_after_the_button_is_up(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let st = EditorStyle { scrolloff: 5, ..style(false) };
+	let mut e = ed(&(0..300).map(|i| format!("word{i}\n")).collect::<String>());
+	frame(&mut s, &mut e, &st, 800.0, true);
+	let at = point(px(70.0), px(590.0));
+	s.cx.update(|window, _| e.mouse_down(at, 1, NONE, window));
+	frame(&mut s, &mut e, &st, 800.0, true);
+	let line = e.buf.line_col(e.caret).0;
+	assert_eq!(e.scroll.y.min(20.0), e.scroll.y, "only a row that was cut off is brought in");
+	e.mouse_up();
+	frame(&mut s, &mut e, &st, 800.0, true);
+	assert!((rows_around(&e).1 - 5.0).abs() < 0.1);
+	s.cx.update(|window, _| e.mouse_down(at, 2, NONE, window));
+	assert_eq!(e.selected_text(), Some(format!("word{line}")));
+	e.mouse_up();
+	s.click(&mut e, 70.0, 300.0);                             // the next click is a new one
+	assert_ne!(e.buf.line_col(e.caret).0, line);
+}
+
+#[gpui::test]
+fn only_some_matches_are_highlighted(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let re = Regex::new("word").unwrap();
+	for wrap in [false, true] {
+		let mut e = ed(&"a word\n".repeat(10));
+		let mut st = style(wrap);
+		frame(&mut s, &mut e, &st, 800.0, false);
+		let mut count = |e: &mut Editor, n, st: &mut EditorStyle| { st.search_count = n; highlight_rects(&mut s, e, st, &re) };
+		assert_eq!(count(&mut e, None, &mut st), 10);
+		assert_eq!([1, 3, 10, 50].map(|n| count(&mut e, Some(n), &mut st)), [1, 3, 10, 10]);
+		text(&mut e, "word ");                                 // the matches are looked up again when the text changes
+		e.move_to(0, false);
+		assert_eq!(count(&mut e, Some(50), &mut st), 11);
+		press(&mut e, "z", CMD);
+		assert_eq!(count(&mut e, Some(50), &mut st), 10);
+	}
+	// those that are far away from the window are not painted
+	let mut e = ed(&"a word\n".repeat(1000));
+	let st = EditorStyle { search_count: Some(3), ..style(false) };
+	frame(&mut s, &mut e, &st, 800.0, false);
+	e.scroll_by(0.0, -5000.0);
+	assert_eq!(highlight_rects(&mut s, &mut e, &st, &re), 0);
 }

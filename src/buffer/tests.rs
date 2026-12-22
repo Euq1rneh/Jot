@@ -509,3 +509,82 @@ fn a_large_file_is_never_tracked() {
 	assert_eq!(m.lsp_position(m.idx_at(0, 2)), (0, 2));
 	assert_eq!(m.idx_from_lsp(0, 2), m.idx_at(0, 2));
 }
+
+#[test]
+#[cfg(unix)]      // Windows does not let another program replace a mapped file
+fn a_large_file_that_was_replaced_outside_is_written_back_even_without_edits() {
+	let dir = std::env::temp_dir().join("jot_buffer_replaced");
+	std::fs::create_dir_all(&dir).unwrap();
+	let (path, other) = (dir.join("big.txt"), dir.join("other.txt"));
+	std::fs::write(&path, "mine\n").unwrap();
+	let mut m = Buffer::open_mapped(&path).unwrap();
+	m.disk = stamp(&path);
+	assert!(!m.changed_outside(&path));
+	std::fs::write(&other, "theirs, longer\n").unwrap();
+	std::fs::rename(&other, &path).unwrap();
+	assert!(m.changed_outside(&path));
+	m.save(&path).unwrap();
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+}
+
+#[test]
+fn saving_replaces_the_file_in_one_step_and_a_failed_save_leaves_it_whole() {
+	let dir = std::env::temp_dir().join("jot_safe_save");
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let (path, tmp) = (dir.join("a.txt"), dir.join("a.txt.jot-tmp"));
+	let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+	Buffer::from_text("one\n").save(&path).unwrap();                // a new file
+	Buffer::from_text("two\r\nlines\n").save(&path).unwrap();       // one that is there
+	assert_eq!((read(&path).as_str(), tmp.exists()), ("two\r\nlines\n", false));
+
+	std::fs::create_dir(&tmp).unwrap();                             // the temp file cannot be written
+	assert!(Buffer::from_text("three").save(&path).is_err());
+	assert_eq!(read(&path), "two\r\nlines\n");
+	std::fs::remove_dir(&tmp).unwrap();
+
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+		symlink(&path, dir.join("link")).unwrap();
+		Buffer::from_text("through the link").save(&dir.join("link")).unwrap();
+		assert!(std::fs::symlink_metadata(dir.join("link")).unwrap().is_symlink());
+		assert_eq!((read(&path).as_str(), path.metadata().unwrap().mode() & 0o777), ("through the link", 0o750));
+		std::fs::hard_link(&path, dir.join("twin")).unwrap();
+		Buffer::from_text("both names").save(&path).unwrap();
+		assert_eq!((read(&dir.join("twin")).as_str(), tmp.exists()), ("both names", false));
+	}
+}
+
+#[test]
+fn the_next_matches_are_counted_from_the_caret_and_go_round() {
+	let re = Regex::new("ab?").unwrap();
+	let text = "ab é a\r\nx\r\nab a\r\n";          // matches at 0, 5, 11 and 14
+	let dir = std::env::temp_dir().join("jot_near_test");
+	std::fs::create_dir_all(&dir).unwrap();
+	let path = dir.join("near.txt");
+	std::fs::write(&path, text).unwrap();
+	let mapped = Buffer::open_mapped(&path).unwrap();
+	while mapped.scanning() { std::thread::yield_now(); }
+	for b in [Buffer::from_text(text), mapped] {
+		let near = |caret: usize, forward: bool, n: usize| -> Vec<String> {
+			b.matches_near(&re, b.idx_at(caret / 10, caret % 10), forward, n).into_iter().map(|(s, e)| {
+				assert_eq!(b.slice_string(s, e).len(), e - s);
+				let (l, c) = b.line_col(s);
+				format!("{l}:{}", b.line_slice(l, 0, c).chars().count())
+			}).collect()
+		};
+		// carets are written as line * 10 + column
+		assert_eq!(near(0, true, 1), ["0:0"]);
+		assert_eq!(near(1, true, 2), ["0:0", "0:5"]);             // inside a match: it is the current one
+		assert_eq!(near(2, true, 2), ["0:5", "2:0"]);
+		assert_eq!(near(20, true, 3), ["2:0", "2:3", "0:0"]);
+		assert_eq!(near(23, true, 99), ["2:3", "0:0", "0:5", "2:0"]);      // every one once
+		assert_eq!(near(20, false, 2), ["2:0", "0:5"]);
+		assert_eq!(near(0, false, 2), ["0:0", "2:3"]);
+		assert_eq!(near(10, false, 99), ["0:5", "0:0", "2:3", "2:0"]);
+	}
+	let blank = Regex::new("x*").unwrap();
+	assert!(Buffer::from_text("abc\n").matches_near(&blank, 0, true, 5).is_empty());
+}

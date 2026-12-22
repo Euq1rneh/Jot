@@ -1,4 +1,4 @@
-// The text of the document, independent of egui. Two storages behind one interface:
+// The text of the document, independent of the UI. Two storages behind one interface:
 //   - a rope (normal files): editable, positions are CHAR indices
 //   - a memory-mapped file (files >= LARGE_FILE): a piece table over the file, positions are BYTE offsets
 // Callers treat a position as an opaque number and only ever combine it through the methods here
@@ -8,10 +8,11 @@
 // the "\r" and "\n" of a CRLF pair: `normalize` takes care of that.
 
 use std::borrow::Cow;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use regex::Regex;
 use ropey::{Rope, RopeSlice};
@@ -20,6 +21,7 @@ use crate::mapped::Mapped;
 
 const MAX_UNDO: usize = 20_000;
 pub const LARGE_FILE: u64 = 64 << 20;   // files this big or bigger are memory-mapped instead of loaded
+const NEAR_MAX: usize = 8 << 20;        // matches_near looks at this much text
 
 type Lines<'a> = Box<dyn Iterator<Item = (usize, Cow<'a, str>)> + 'a>;
 
@@ -50,7 +52,29 @@ pub struct Change {
 	pub text: String,
 }
 
+// What a file looks like from outside: another program that writes to it changes at least one of these.
+pub type Stamp = (SystemTime, u64);     // last change, size
+
+// None: there is no such file (or it cannot be looked at)
+pub fn stamp(path: &Path) -> Option<Stamp> {
+	let m = std::fs::metadata(path).ok()?;
+	Some((m.modified().ok()?, m.len()))
+}
+
+// A file with several names (hard links) would lose the others when it is replaced, and one of another user its owner.
+#[cfg(unix)]
+fn can_replace(old: &fs::Metadata, tmp: &Path) -> bool {
+	use std::os::unix::fs::MetadataExt;
+	old.nlink() == 1 && fs::metadata(tmp).is_ok_and(|t| (t.uid(), t.gid()) == (old.uid(), old.gid()))
+}
+
+#[cfg(not(unix))]
+fn can_replace(_: &fs::Metadata, _: &Path) -> bool {
+	true
+}
+
 pub struct Buffer {
+	pub disk: Option<Stamp>,  // the buffer's file when it was last read or saved (None: it was not there)
 	rope: Rope,
 	mapped: Option<Mapped>,   // Some: the text lives in the file, and rope is empty (it keeps its own undo history)
 	undo: Vec<Edit>,
@@ -87,7 +111,7 @@ impl Default for Buffer {
 
 impl Buffer {
 	pub fn new() -> Self {
-		Self { rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), group_open: false, crlf: false, step: 0, track: false, changes: Vec::new() }
+		Self { disk: None, rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), group_open: false, crlf: false, step: 0, track: false, changes: Vec::new() }
 	}
 
 	pub fn from_text(text: &str) -> Self {
@@ -99,14 +123,18 @@ impl Buffer {
 
 	// Errors: NotFound for a missing file, InvalidData for text that is not valid UTF-8 (rope only).
 	pub fn open(path: &Path) -> io::Result<Self> {
+		let disk = stamp(path);   // before reading: a change made meanwhile is noticed later
 		if std::fs::metadata(path)?.len() >= LARGE_FILE {
-			return Self::open_mapped(path);
+			let mut b = Self::open_mapped(path)?;
+			b.disk = disk;
+			return Ok(b);
 		}
 		let mut rope = Rope::from_reader(BufReader::new(File::open(path)?))?;
 		if rope.len_chars() > 0 && rope.char(0) == '\u{feff}' {
 			rope.remove(0..1);   // the invisible BOM Notepad adds
 		}
 		let mut b = Self::new();
+		b.disk = disk;
 		b.rope = rope;
 		b.crlf = b.detect_crlf();
 		Ok(b)
@@ -120,14 +148,58 @@ impl Buffer {
 		Ok(b)
 	}
 
-	// A large file is saved through a temp file and then swapped in (its undo history is kept).
+	// Did another program write to the buffer's file (`path`), or make it, since it was last read or saved?
+	// A file that was deleted does not count: there is nothing left to overwrite.
+	pub fn changed_outside(&self, path: &Path) -> bool {
+		let now = stamp(path);
+		now.is_some() && now != self.disk
+	}
+
+	// A file that is already there is saved through a temp file (<name>.jot-tmp, next to it), which then takes its place:
+	// when anything fails before that, the old file is untouched. A large file does the same in Mapped::save.
+	//  on Windows the new file gets the folder's permissions; ReplaceFileW would keep ones set on the file itself.
 	pub fn save(&mut self, path: &Path) -> io::Result<()> {
+		let stale = self.changed_outside(path);
 		if let Some(m) = &mut self.mapped {
-			return m.save(path);
+			return m.save(path, stale);
 		}
-		let mut w = BufWriter::new(File::create(path)?);
+		let Ok(path) = fs::canonicalize(path) else {
+			return self.write_to(File::create(path)?);           // a new file: there is nothing to lose
+		};
+		// through a link the file it points to is replaced, not the link
+		let old = File::options().write(true).open(&path)?.metadata()?;      // a file that may not be written stays as it is
+		let mut name = path.file_name().unwrap_or_default().to_os_string();
+		name.push(".jot-tmp");
+		let tmp = path.with_file_name(name);
+		let file = match File::create(&tmp) {
+			Ok(f) => f,
+			// the folder takes no new files: the only way is to write the file itself
+			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return self.write_to(File::create(&path)?),
+			Err(e) => return Err(e),
+		};
+		if let Err(e) = self.write_to(file) {
+			let _ = fs::remove_file(&tmp);
+			return Err(e);
+		}
+		if can_replace(&old, &tmp) && fs::set_permissions(&tmp, old.permissions()).is_ok() && fs::rename(&tmp, &path).is_ok() {
+			return Ok(());
+		}
+		// it cannot be replaced (on Windows: another program has it open), so write the file itself; the temp file is the safety copy
+		match File::create(&path).and_then(|f| self.write_to(f)) {
+			Ok(()) => {
+				let _ = fs::remove_file(&tmp);
+				Ok(())
+			}
+			Err(e) => Err(io::Error::new(e.kind(), format!("{e} (your text is in {})", tmp.display()))),
+		}
+	}
+
+	// the whole text, on the disk when this returns
+	fn write_to(&self, file: File) -> io::Result<()> {
+		let mut w = BufWriter::new(file);
 		self.rope.write_to(&mut w)?;
-		w.flush()
+		w.flush()?;
+		w.get_ref().sync_all()
 	}
 
 	fn detect_crlf(&self) -> bool {
@@ -753,6 +825,49 @@ impl Buffer {
 			}
 		}
 		None
+	}
+
+	// Up to `n` matches as (start, end): the one at the caret, then the next ones in the direction of the search, going
+	// round at the end like F3 does.
+	// ponytail: gives up after NEAR_MAX bytes of text; a thread (like find_until) would find the ones further away.
+	pub fn matches_near(&self, re: &Regex, caret: usize, forward: bool, n: usize) -> Vec<(usize, usize)> {
+		let line = self.line_col(caret).0;
+		let start = self.line_to_char(line);
+		// every line once, and the caret's line again at the end for the matches on the other side of the caret
+		let lines: Lines = if forward {
+			Box::new(self.lines_from(line))
+		} else {
+			Box::new(self.rev_lines(line + 1))
+		};
+		let round: Lines = if forward {
+			Box::new(self.lines_from(0).take_while(move |l| l.0 <= start))
+		} else {
+			Box::new(self.rev_lines(usize::MAX).take_while(move |l| l.0 >= start))
+		};
+		let (mut out, mut read) = (Vec::new(), 0);
+		for (first, (base, text)) in lines.map(|l| (true, l)).chain(round.map(|l| (false, l))) {
+			let (mut at, mut last) = (base, 0);
+			let mut found = Vec::new();
+			for m in re.find_iter(&text).filter(|m| !m.is_empty()) {
+				let a = at + self.units(&text[last..m.start()]);
+				at = a + self.units(m.as_str());
+				last = m.end();
+				let ahead = if forward { at > caret } else { a <= caret };
+				if ahead == first {
+					found.push((a, at));
+				}
+			}
+			if !forward {
+				found.reverse();
+			}
+			out.extend(found);
+			read += text.len() + 1;
+			if out.len() >= n || read > NEAR_MAX {
+				break;
+			}
+		}
+		out.truncate(n);
+		out
 	}
 }
 

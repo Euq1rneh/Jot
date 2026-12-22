@@ -9,9 +9,9 @@ fn kw(g: u8) -> bool { g == group_of("keyword") }
 
 // `want` made current: the parse (inline or on a thread) is waited for
 fn settle(s: &mut Syntax, r: &Rope, want: Range<usize>) {
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	for _ in 0..20_000 {
-		s.update(r, want.clone(), &ctx);
+		s.update(r, want.clone(), &wake);
 		if !s.busy() {
 			return;
 		}
@@ -79,15 +79,15 @@ fn incremental_equals_fresh() {
 // Many edits made while a parse is running (not waited for) are replayed onto its result.
 #[test]
 fn edits_made_during_a_parse_are_replayed() {
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	let mut r = Rope::from_str(&"fn a() { let s = \"x\"; } // c\nstruct T { f: u8 }\n".repeat(4000));
 	let mut s = Syntax::new(rust());
 	s.sync_max = 0;
-	s.update(&r, 0..2000, &ctx);                 // the first parse starts on a thread
+	s.update(&r, 0..2000, &wake);                 // the first parse starts on a thread
 	assert!(s.busy());
 	let mut calls = 0;
 	random_edits(&mut r, &mut s, 9, 80, |s, r, _| {
-		if calls % 7 == 0 { s.update(r, 0..2000, &ctx); }       // now and then a frame is drawn: collects, starts the next parse
+		if calls % 7 == 0 { s.update(r, 0..2000, &wake); }       // now and then a frame is drawn: collects, starts the next parse
 		calls += 1;
 	});
 	settle(&mut s, &r, 0..2000);
@@ -97,11 +97,11 @@ fn edits_made_during_a_parse_are_replayed() {
 // an invalidation while a parse runs: its result is for text that is gone
 #[test]
 fn a_parse_that_started_before_an_invalidation_is_thrown_away() {
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	let mut r = Rope::from_str(&"fn a() { let s = 1; }\n".repeat(4000));
 	let mut s = Syntax::new(rust());
 	s.sync_max = 0;
-	s.update(&r, 0..500, &ctx);
+	s.update(&r, 0..500, &wake);
 	r = Rope::from_str("struct T { f: u8 }\n");                     // undo made the text something else
 	s.invalidate();
 	settle(&mut s, &r, 0..r.len_bytes());
@@ -130,12 +130,12 @@ fn colors_follow_edits_before_the_parse_is_done() {
 fn runs_and_tabs() {
 	let hl = Hl { base: 10, groups: vec![0, 0, 1, 1, 0] };
 	let pal = default_palette();
-	let font = FontId::monospace(14.0);
-	assert!(job("abc", 100, &hl, &font, Color32::WHITE, &pal, 4).is_none());          // outside the colored bytes
-	let j = job("\tkw x", 10, &hl, &font, Color32::WHITE, &pal, 4).unwrap();
-	assert_eq!(j.text, "    kw x");
-	assert_eq!(j.sections.len(), 3);                                                    // blank+tab, "kw", " x"
-	assert_eq!(j.sections[1].format.color, pal[0]);
+	let font = gpui::font("Hack");
+	assert!(job("abc", 100, &hl, &font, crate::rgb(255, 255, 255), &pal, 4).is_none());          // outside the colored bytes
+	let j = job("\tkw x", 10, &hl, &font, crate::rgb(255, 255, 255), &pal, 4).unwrap();
+	assert_eq!(j.0, "    kw x");
+	assert_eq!(j.1.len(), 3);                                                    // blank+tab, "kw", " x"
+	assert_eq!(j.1[1].color, pal[0].into());
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn dropped_pack_is_found_loaded_colored_and_removed() {
 	let big = Rope::from_str(&"fn a() { let s = 1; }\n".repeat(50_000));
 	let mut s2 = Syntax::new(reg.for_path("/x/main.rs").unwrap());
 	s2.sync_max = 0;
-	s2.update(&big, 0..100, &egui::Context::default());
+	s2.update(&big, 0..100, &Wake::default());
 	assert!(s2.busy());
 	drop(s2);
 	std::fs::remove_dir_all(&dest).ok();                                                // taken away again
@@ -215,12 +215,12 @@ fn syntax_speed() {
 	let src = "fn f(a: u32) -> String { let s = \"text\"; // comment\n    if a > 1 { return s.to_string(); } s }\n".repeat(std::env::var("N").ok().and_then(|n| n.parse().ok()).unwrap_or(120_000));
 	let mut r = Rope::from_str(&src);
 	println!("{} MB, {} lines", r.len_bytes() >> 20, r.len_lines());
-	let ctx = egui::Context::default();
+	let wake = Wake::default();
 	let mut s = Syntax::new(rust());
 	let mid = r.line_to_byte(r.len_lines() / 2);
 	let want = mid..mid + 4000;
 	let t = Instant::now();
-	s.update(&r, want.clone(), &ctx);
+	s.update(&r, want.clone(), &wake);
 	println!("first frame (starts the parse): {:?}", t.elapsed());
 	settle(&mut s, &r, want.clone());
 	println!("first colors ready after: {:?}", t.elapsed());
@@ -232,7 +232,7 @@ fn syntax_speed() {
 		let p = pre(&r, at, at);
 		r.insert(at, "x");
 		s.edited(&r, p, 1);
-		s.update(&r, want.clone(), &ctx);
+		s.update(&r, want.clone(), &wake);
 		if f.elapsed() > worst { worst = f.elapsed(); println!("key {i}: {worst:?} (busy {})", s.busy()); }
 		std::thread::sleep(Duration::from_millis(30));       // typing speed
 	}
