@@ -32,7 +32,7 @@ fn errors_name_the_line_and_stop_the_file() {
 	assert!(error("jot.opt.number = 'off'").starts_with("t.lua:1: number is not an option that takes a value"));
 	assert!(error("jot.opt.font = nil").starts_with("t.lua:1: font cannot be a nil"));
 	assert!(error("local x = jot.opt.number").starts_with("t.lua:1: jot.opt.number can only be set"));
-	assert!(error("jot.map('f5', function() end)").starts_with("t.lua:1: usage: jot.map"));
+	assert!(error("jot.map('f5', true)").starts_with("t.lua:1: usage: jot.map"));
 	assert_eq!(asked("pcall(jot.cmd, 'bad') jot.cmd('x')").1, Ok(()));
 }
 

@@ -37,7 +37,8 @@ Index
 	17. [Large files](*large-files*)
 	18. [Running commands](*commands*)
 	19. [Language servers](*lsp*)
-	20. [Quitting](*quitting*)
+	20. [Plugins](*plugins*)
+	21. [Quitting](*quitting*)
 
 JUMPING COMMAND *jumping*
 Jot can jump to a line by its number, which can be absolute or relative to where you are.
@@ -209,11 +210,9 @@ SETTINGS *settings*
 About :set font: the font is a file in Jot's fonts folder, and it does not have to be monospace. The caret, clicks,
 selections and wrapping follow the real width of every letter. A monospace font is still the best choice for code. With
 a proportional font:
-	- text lined up with spaces or tabs, and ASCII art, does not line up
-	- Up and Down keep the number of letters before the caret, so the caret can move sideways on the screen
+	- text lined up with spaces, and ASCII art, does not line up. Use tabs: a tab goes to the next tab stop, in any font.
+	  There is one every 4 spaces
 	- the terminal gives every letter the same room, so its text looks unevenly spaced
-	- without wrapping, lines of more than 4000 characters can jump when you scroll sideways
-	- the completion list can be wider than its text
 
 About ligatures: a font for code can have one drawing for two or more signs. Only the picture changes: the text stays the
 same, and the caret still stops at every letter. The font has to have them. Hack, the font Jot starts with, has none, but JetBrains Mono
@@ -245,15 +244,20 @@ Jot never overwrites them. What you set in the command bar lasts until you close
 	jot.color["function"] = "#50fa7b"     in brackets, because function is a word of Lua
 	jot.map("ctrl+q", ":q<CR>")           :map ctrl+q :q<CR>
 	jot.unmap("ctrl+h")                   :unmap ctrl+h
-	jot.source("light.lua")               :source, the path starts at the folder of the file it is written in
+	jot.theme("light.lua")                :theme, for a file with colors (see below)
+	jot.plugin("git")                     load a plugin ([section 20](*plugins*))
+	jot.source("more.lua")                :source, the path starts at the folder of the file it is written in
 	jot.cmd("cd ~/projects")              any other command
 
 The rest is ordinary Lua: -- starts a comment, and there are variables, if and functions. The options can be set but not read. servers.lua and languages.lua are different, they return a table. The first error stops a file, and the command bar says the file and line.
-A configuration file cannot start programs or read and write files: the os, io, package and debug libraries of Lua are left out.
+The os, io, package and debug libraries of Lua are left out.
+
+A file that you source can do whatever your settings can: give a key a program to run, or save a file. So source only what you wrote or have read. For a theme that you downloaded there is jot.theme: it can set colors and nothing else.
 
 	:source file    run a Lua file
+	:theme file     take the colors of a Lua file
 
-Open a configuration file with :e, edit it, and :source it to try the change without restarting. :source is also how to keep several themes: :source ~/themes/light.lua. Files can source files.
+Open a configuration file with :e, edit it, and :source it to try the change without restarting. :theme is how to keep several themes: :theme ~/themes/light.lua. Files can source files. A cd in a file that you :source does not change your working folder, only the one in settings.lua does, when Jot starts.
 
 Coming from an older Jot: the configuration used to be in settings.jot, keybindings.jot, colors.jot, servers.jot and languages.jot, with one command per line. When Jot starts and one of the .lua files is missing, it looks for the .jot file of the same name:
 	there is one       Jot translates it and saves the result as the .lua file (settings.jot becomes settings.lua)
@@ -264,6 +268,7 @@ The manifest.jot files of the language packs are something else: they are still 
 
 FILES AND BUFFERS *files*
 	:e file     open a file in a buffer of its own (or go to it if it is already open)
+	:e folder   list what is in a folder (see below)
 	:e          reload the file from disk, :e! throws your changes away
 	:w          save, :w <name> saves under another name (not if there is a file with that name already)
 	:w!         save even if another program changed the file (see below), :w! <name> overwrites the file with that name
@@ -275,6 +280,15 @@ FILES AND BUFFERS *files*
 	:set showtabs shows the open buffers as tabs at the top. :color tab and :color tabselected paint them.
 There is only one Jot window: a file opened from outside (Open with, a double click, or jot file.txt in a terminal)
 while Jot is running opens as a new buffer in that window, which also keeps the swap files from clashing.
+
+:e with a folder lists it in a buffer: the folders first, then the files. :e . is the working folder, :e ~ your home folder.
+The status bar shows which folder it is, and its tab says [Explorer].
+	Enter        open the file or folder the cursor is on (so does a double click on its name)
+	Backspace    go to the folder above, like Enter on ../ (- does the same)
+	/word        find a name, as in any text
+	:e           list the folder again, to see what changed in it
+A file opens in a buffer of its own and the list stays open, so :q in the file comes back to it. A folder opens in place of
+the list you are in. The list cannot be edited, and there is nothing in it yet to create, rename or delete files.
 
 When another program changes a file that is open here, Jot does not write over it. :w, :wq, :wa and :wqa stop, say
 "not saved, another program changed it" and leave both versions alone: the new one on disk, and your text in the buffer. Then choose:
@@ -401,7 +415,7 @@ While a terminal has the keyboard :q closes it like :kill, / and ? search what i
 :w name saves that as a file.
 Drag the upper edge of the panel to make it higher, or set its rows: :set termsize 20 (jot.opt.termsize = 20 in settings.lua).
 If your keyboard has no easy backslash, give the panel another key: jot.map("f4", ":term<CR>") in keybindings.lua.
-Settings files cannot run commands ([section 9](*config*)); :map a key to one if you want it at hand.
+Settings files cannot run commands while Jot starts; :map a key to one if you want it at hand, or write a command of your own ([section 20](*plugins*)).
 
 LANGUAGE SERVERS *lsp*
 A language server is a program (rust-analyzer, clangd, pyright...) that understands a language. Jot talks to it in the
@@ -430,6 +444,32 @@ The status bar shows how many errors (E) and warnings (W) the file has.
 When the cursor, or the mouse, rests half a second on a problem, a box with the whole message opens under the line; moving or typing closes it.
 Large files ([section 17](*large-files*)) are never followed. A rust file with no Cargo.toml above it is analysed on its own. :set nolsp turns it all off. A language server is a program that Jot runs,
 so only name ones you trust. Not there yet: rename and code actions, and the list has no imports or documentation.
+
+PLUGINS *plugins*
+A plugin is a folder with a file init.lua in it. Put the folder in the plugins folder, next to settings.lua, and name it in settings.lua:
+	jot.plugin("git")
+	jot.plugin("git", { program = [[C:\Git\bin\git.exe]] })     with options, if the plugin has some
+A folder that settings.lua does not name is never run. A plugin that it names can do anything you can: read and delete files, start programs. So only name plugins you trust.
+	:plugin              list the plugins, their commands and their last errors
+	:source settings.lua (with its path) loads them again, after you changed one
+
+A plugin adds commands. Which key runs one is up to you, in keybindings.lua: jot.map("ctrl+shift+g c", ":git commit<CR>"). This is a whole plugin:
+	jot.command("hello", function(arg)
+		local name = jot.ask("Your name: ", arg)
+		if name then jot.print("Hello " .. name) end
+	end)
+These work in a plugin and in your own files:
+	jot.command(name, fn)            a command of your own; fn gets what is typed after its name
+	jot.map(key, fn)                 a function in place of a command
+	jot.print(text)                  a message in the command bar
+	jot.show(title, text)            a longer text, in the [Output] buffer
+	jot.ask(question, text)          asks in the command bar, and gives the answer, or nil after Esc
+	jot.run({ "git", "status" })     runs a program and gives a table with its exit code, out and err (its output and its errors)
+	jot.run({ ... }, { cwd = "~/x" })    the same in another folder than the working folder
+	jot.sleep(seconds)               waits
+jot.ask, jot.run and jot.sleep wait, but Jot does not: you can go on typing. They only work in a command or a shortcut, not while a file is loaded. jot.run starts the program itself and not a shell, so quotes and signs in its arguments are safe, but pipes and commands of the shell like dir need { "powershell", "-Command", "dir" }.
+In a plugin, ... is the table with its options, require("part") runs part.lua of the same folder and gives what it returns, and names without local belong to that plugin only.
+Code that runs for 2 seconds without waiting is stopped.
 
 QUITTING *quitting*
 

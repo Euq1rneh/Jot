@@ -189,14 +189,18 @@ fn chords_are_parsed_and_mapped() {
 #[test]
 fn the_tutor_index_points_at_its_headings_and_the_command_opens_it() {
 	let lines: Vec<&str> = TUTOR.lines().collect();
-	let mut n = 0;
+	let mut count = 0;
 	for l in &lines {
-		// "\t3. Indenting and de-indenting lines (:54)": line 54 is "INDENTING AND DE-INDENTING LINES"
-		let Some((title, num)) = l.strip_prefix('\t').and_then(|l| l.split_once(". ")).and_then(|(_, r)| r.rsplit_once(" (:")).and_then(|(t, r)| Some((t, r.strip_suffix(')')?.parse::<usize>().ok()?))) else { continue };
-		assert_eq!(lines[num - 1], title.to_uppercase(), "index entry {title}");
-		n += 1;
+		// "\t3. [Indenting and de-indenting lines](*indenting*)": one line is "INDENTING AND DE-INDENTING LINES *indenting*"
+		let Some((n, title, name)) = l.strip_prefix('\t').and_then(|l| l.split_once(". [")).and_then(|(n, r)| {
+			let (title, name) = r.strip_suffix("*)")?.split_once("](*")?;
+			Some((n.parse::<usize>().ok()?, title, name))
+		}) else { continue };
+		count += 1;
+		assert_eq!(n, count, "index entry {title}");
+		assert_eq!(lines.iter().filter(|l| l.ends_with(&format!(" *{name}*")) && l.to_uppercase().starts_with(&title.to_uppercase())).count(), 1, "index entry {title}");
 	}
-	assert_eq!(n, 19);
+	assert_eq!(count, 21);
 	let mut j = new_jot();
 	j.run(":tutor");
 	assert!(j.docs.len() == 1 && j.ed.buf.slice_string(0, 1000).contains("playground") && !j.dirty);
@@ -1006,6 +1010,30 @@ fn errors_in_sourced_files_say_where() {
 	write("b.lua", "jot.opt.cursorline = true");
 	j.source(&dir.join("a.lua"));
 	assert!(j.cursorline && j.cmd.starts_with("Sourced"), "{}", j.cmd);
+}
+
+#[test]
+fn only_startup_takes_the_working_folder_from_a_file() {
+	let (mut j, dir) = jot_in("jot_source_cd");
+	let (one, two) = (dir.join("one"), dir.join("two"));
+	fs::create_dir(&one).unwrap();
+	fs::create_dir(&two).unwrap();
+	let is_in = |j: &Jot, d: &Path| path_key(Path::new(&j.work_dir)) == path_key(d);
+	fs::write(dir.join("more.lua"), format!("jot.cmd([[cd {}]])", one.display())).unwrap();
+	for line in ["jot.source('more.lua')", "jot.cmd('source more.lua')"] {
+		fs::write(dir.join(SETTINGS_FILE), line).unwrap();
+		j.load_config();
+		assert!(is_in(&j, &one), "{}", j.work_dir);
+		j.run(&format!(":cd {}", two.display()));
+		j.run(&format!(":source {}", dir.join(SETTINGS_FILE).display()));
+		assert!(j.cmd.starts_with("Sourced") && is_in(&j, &two), "{} {}", j.cmd, j.work_dir);
+	}
+	// also when the file stops with an error, and from a shortcut
+	fs::write(dir.join("bad.lua"), format!("jot.cmd([[cd {}]])\nerror('x')", one.display())).unwrap();
+	j.run(&format!(":source {}", dir.join("bad.lua").display()));
+	assert!(j.cmd.starts_with("E: ") && is_in(&j, &two), "{}", j.work_dir);
+	j.host("source", &dir.join("more.lua").display().to_string(), "");
+	assert!(is_in(&j, &two), "{}", j.work_dir);
 }
 
 #[test]

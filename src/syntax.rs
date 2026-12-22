@@ -497,25 +497,23 @@ pub fn run(font: &Font, len: usize, color: Rgba) -> TextRun {
 	TextRun { len, font: font.clone(), color: color.into(), background_color: None, underline: None, strikethrough: None }
 }
 
-// One row of text as colored runs, tabs drawn as `tab` spaces. `base` is the document byte where `text` starts.
+// One row of text as colored runs. `base` is the document byte where `text` starts.
 // None when nothing in it has a color (the plain layout is cheaper then).
-pub fn job(text: &str, base: usize, hl: &Hl, font: &Font, default: Rgba, pal: &Palette, tab: usize) -> Option<(String, Vec<TextRun>)> {
+pub fn job(text: &str, base: usize, hl: &Hl, font: &Font, default: Rgba, pal: &Palette) -> Option<(String, Vec<TextRun>)> {
 	let group_at = |i: usize| hl.group_at(base + i);
 	if text.is_empty() || !text.char_indices().any(|(i, _)| group_at(i) != 0) {
 		return None;
 	}
-	let (mut out, mut runs, mut cur) = (String::new(), Vec::<TextRun>::new(), None);
+	let (mut runs, mut cur) = (Vec::<TextRun>::new(), None);
 	for (i, c) in text.char_indices() {
 		let g = group_at(i);
 		if cur != Some(g) {
 			cur = Some(g);
 			runs.push(run(font, 0, if g == 0 { default } else { pal[g as usize - 1] }));
 		}
-		let before = out.len();
-		if c == '\t' { out.extend(std::iter::repeat_n(' ', tab)) } else { out.push(c) }
-		runs.last_mut().expect("pushed above").len += out.len() - before;
+		runs.last_mut().expect("pushed above").len += c.len_utf8();
 	}
-	Some((out, runs))
+	Some((text.to_owned(), runs))
 }
 
 #[cfg(test)]

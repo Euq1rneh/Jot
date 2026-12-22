@@ -5,8 +5,10 @@ mod links;
 mod lsp;
 mod buffer;
 mod editor;
+mod folder;
 mod mapped;
 mod panel;
+mod plugins;
 mod syntax;
 mod terminal;
 mod view;
@@ -100,6 +102,7 @@ const COLORS_FILE: &str = "colors.lua";
 const FONTS_DIR_NAME: &str = "fonts";
 const LANGUAGES_DIR_NAME: &str = "grammars";
 const LANGUAGES_FILE: &str = "languages.lua";
+const PLUGINS_DIR_NAME: &str = "plugins";
 const MAX_SOURCE_DEPTH: usize = 16;
 const DEFAULT_PAIRS: &str = "()[]{}\"\"''``";   // what `set pairs` starts out as: two chars per pair
 const AUTOSAVE_DEFAULT: u64 = 30;                       // :set autosave without a number
@@ -260,6 +263,7 @@ enum Error {
 	BadFontSize(String),
 	CannotOpen(String),
 	SourceUsage,
+	ThemeUsage,
 	CircularSource { filepath: String, chain: String },
 	SourceTooDeep(usize),
 	CouldNotCreateConfig(String),
@@ -328,6 +332,7 @@ enum Message {
 	Written { path: String, lines: usize, bytes: usize },
 	Opened { path: String, lines: usize, bytes: usize },
 	NewFile(String),
+	Folder { path: String, folders: usize, files: usize },
 	OpenedLarge { path: String, bytes: usize },
 	LoadedLarge { path: String, lines: usize, bytes: usize },   // the line count of a large file is done
 	SearchWrapped(bool),   // true = went past the bottom, false = past the top
@@ -429,6 +434,7 @@ struct Jot {
 	source_stack: Vec<PathBuf>,  // the files currently being sourced, outermost first
 	converted: bool,			// .jot files of an older Jot were turned into Lua files at this start
 	lua: mlua::Lua,			// runs the configuration files (config.rs)
+	plugins: plugins::Plugins,	// what jot.plugin loaded, and what their code waits for
 	hits: Vec<String>,    		// the candidates for the command line text
 	hit_i: Option<usize>, 		// which candidate Tab last picked (None = none yet)
 	head: String,         		// the text before the candidate, e.g. ":source Jot/",
@@ -710,6 +716,7 @@ impl Jot {
 			Error::BadFontSize(v) => format!("E: Invalid font size '{v}' (use a number from 1 to 72)"),
 			Error::CannotOpen(path) => format!("E: Cannot open {path}"),
 			Error::SourceUsage => "E: source <file>".to_owned(),
+			Error::ThemeUsage => "E: theme <file>".to_owned(),
 			Error::CircularSource { filepath, chain } => format!("E: Circular source of {filepath} ({chain})"),
 			Error::SourceTooDeep(depth) => format!("E: Source nesting deeper than {depth}"),
 			Error::CouldNotCreateConfig(err) => format!("E: Could not create default config: {err}"),
@@ -792,6 +799,7 @@ impl Jot {
 			Message::Written { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B written"),
 			Message::Opened { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B"),
 			Message::NewFile(path) => format!("\"{path}\" [New File]"),
+			Message::Folder { path, folders, files } => format!("\"{path}\" {folders} folder{}, {files} file{} (Enter opens, Backspace goes up)", if folders == 1 {""} else {"s"}, if files == 1 {""} else {"s"}),
 			Message::LoadedLarge { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B (large file: ready)"),
 			Message::OpenedLarge { path, bytes } => format!("\"{path}\" {bytes}B (large file: lines are still being counted, editing starts when that is done)"),
 			Message::SearchCancelled => "search cancelled".to_owned(),
@@ -859,7 +867,7 @@ impl Jot {
 			self.head = cmd[..=sp].to_owned();
 			return;
 		}
-		if !["e", "e!", "w", "w!", "wq", "wq!", "cd", "source"].contains(&command) {
+		if !["e", "e!", "w", "w!", "wq", "wq!", "cd", "source", "theme"].contains(&command) {
 			return;                                      // this command takes no path
 		}
 
@@ -956,7 +964,10 @@ impl Jot {
 
 	// what a shortcut does: run the command (text ends in <CR>), or leave the text in the command bar to finish
 	fn apply_key(&mut self, text: &str) {
-		if let Some(cmd) = text.strip_suffix("<CR>") {
+		if let Some(n) = plugins::function_key(text) {
+			self.set_mode(Mode::Edit);
+			self.call_lua(("key", n));
+		} else if let Some(cmd) = text.strip_suffix("<CR>") {
 			self.run(cmd);
 		} else {
 			self.set_mode(Mode::Command);
@@ -1015,7 +1026,7 @@ impl Jot {
 	
 
 		let servers_dir = config_dir.join(lsp::LSP_DIR);
-		for dir in [&config_dir, &fonts_dir, &languages_dir, &servers_dir] {
+		for dir in [&config_dir, &fonts_dir, &languages_dir, &servers_dir, &config_dir.join(PLUGINS_DIR_NAME)] {
 			if let Err(e) = std::fs::create_dir_all(dir) {   // also succeeds if the folder already exists
 				self.error_log(Error::CouldNotCreateConfig(e.to_string()));
 				return false;
@@ -1091,6 +1102,9 @@ impl Jot {
 
 	// what a configuration file asks for (config/prelude.lua). Returns the error, without the "E: "
 	fn host(&mut self, what: &str, a: &str, b: &str) -> Option<String> {
+		if !["set", "color", "map", "unmap", "theme", "source", "cmd"].contains(&what) {
+			return self.plugin_host(what, a, b);
+		}
 		self.cmd.clear();
 		match what {
 			"set" => self.set(a),
@@ -1099,13 +1113,15 @@ impl Jot {
 				Some(k) => self.bind(k, b),
 				None => self.error_log(Error::BadKey(a.to_owned())),
 			},
+			"unmap" if plugins::function_key(a).is_some() => self.keymap.retain(|k| k.1 != a),
 			"unmap" => self.unmap(a),
-			"source" => {
+			"theme" => {
 				let path = self.resolve_for_source(a);
-				self.source(&path);
+				self.theme(&path);
 			}
+			"source" => self.source_cmd(a),
 			"cmd" => self.run(&if a.starts_with(':') { a.to_owned() } else { format!(":{a}") }),
-			other => unreachable!("prelude.lua asked for {other}"),
+			_ => unreachable!("it is in the list above"),
 		}
 		self.cmd.strip_prefix("E: ").map(str::to_owned)
 	}
@@ -1160,6 +1176,17 @@ impl Jot {
 		current.parent().unwrap_or(Path::new("")).join(expanded)
 	}
 
+	// :source and jot.source. A cd in the file counts until the file is done: only settings.lua at startup (load_config)
+	// sets the working folder.
+	fn source_cmd(&mut self, p: &str) {
+		let before = self.source_stack.is_empty().then(|| self.work_dir.clone());
+		let path = self.resolve_for_source(p);
+		self.source(&path);
+		if let Some(dir) = before {
+			self.work_dir = dir;
+		}
+	}
+
 	fn source(&mut self, filepath: &Path) {
 		let filepath = match migrate::lua_path(&simplify(filepath)) {
 			Ok(p) => p,
@@ -1180,6 +1207,9 @@ impl Jot {
 		self.source_stack.push(filepath.clone());
 		self.source_run(&filepath);
 		self.source_stack.pop();
+		if self.source_stack.is_empty() {
+			self.plugins_loaded();
+		}
 	}
 
 	// The first error stops the file, and the file that sourced it: "E: settings.lua:3: colors.lua:7: Invalid hex color x"
@@ -1206,6 +1236,7 @@ impl Jot {
 	}	
 
 	fn set_mode(&mut self, mode : Mode){
+		self.answer(None);               // the question of a plugin is given up
 		self.stop_inc();
 		self.mode = mode;
 		self.cmd.clear();
@@ -1457,7 +1488,11 @@ impl Jot {
 		if f == NO_NAME {
 			if Some(self.doc_id(i)) == self.output_id { "[Output]".to_owned() } else { f }
 		} else {
-			file_name_of(Path::new(&f))
+			match file_name_of(Path::new(&f)) {
+				name if !f.ends_with('/') => name,
+				name if name.is_empty() => f,          // the root of a drive
+				name => name + "/",                    // a folder (folder.rs)
+			}
 		}
 	}
 
@@ -1892,7 +1927,7 @@ impl Jot {
 	}
 
 	// :e file opens the file in a buffer of its own (or goes to the buffer that has it);
-	// :e reloads the current file, and :e! throws its changes away
+	// :e reloads the current file, and :e! throws its changes away. A folder is listed (folder.rs)
 	fn edit(&mut self, arg: &str, force: bool) {
 		let arg = arg.trim();
 		let reload = arg.is_empty();
@@ -1933,22 +1968,26 @@ impl Jot {
 		let full = simplify(&self.resolve(&target));
 
 		if target.ends_with(['/', '\\']) || full.is_dir() {
-			let cmd = if force { "e!" } else { "e" };
-			self.error_log(Error::WrongArgument { arg: target, cmd: cmd.to_owned() });
+			if let Some(dir) = self.resolve_dir(&target, if force { "e!" } else { "e" }) {
+				self.open_folder(&dir, None);
+			}
 			return;
 		}
+		self.open_file(&full, reload);
+	}
 
+	fn open_file(&mut self, full: &Path, reload: bool) {
 		let path = full.to_string_lossy().replace('\\', "/");
 
 		if !reload {
-			let key = path_key(&full);
+			let key = path_key(full);
 			if let Some(i) = (0..self.docs.len()).find(|&i| path_key(Path::new(&self.doc_path(i))) == key) {
 				self.switch_to(i);
 				return self.announce_buffer();
 			}
 		}
 
-		let (buf, new_file) = match Buffer::open(&full) {
+		let (buf, new_file) = match Buffer::open(full) {
 			Ok(b) => (b, false),
 			Err(e) if e.kind() == io::ErrorKind::NotFound => (Buffer::new(), true),
 			Err(e) => {
@@ -2308,7 +2347,7 @@ impl Jot {
 
 	// Tell the servers what the buffers hold now (see Lsp::sync). Every frame, and before anything that asks a server.
 	fn lsp_flush(&mut self) {
-		let named = |n: &str| n != NO_NAME && n != TUTOR_NAME && !n.is_empty();
+		let named = |n: &str| n != NO_NAME && n != TUTOR_NAME && !n.is_empty() && !n.ends_with('/');
 		let mut files: Vec<(String, &mut Buffer)> = Vec::new();
 		if named(&self.filename) {
 			files.push((self.filename.clone(), &mut self.ed.buf));
@@ -2764,12 +2803,17 @@ impl Jot {
 				if arg.trim().is_empty() {
 					self.error_log(Error::SourceUsage);
 				} else {
-					let path = self.resolve_for_source(arg.trim());
-					self.source(&path);
+					self.source_cmd(arg.trim());
 				}
 			}
+			"theme" if !arg.trim().is_empty() => {
+				let path = self.resolve_for_source(arg.trim());
+				self.theme(&path);
+			}
+			"theme" => self.error_log(Error::ThemeUsage),
+			"plugin" | "plugins" => self.plugin_cmd(arg),
 			"w" | "w!" => { self.write_cmd(arg, name == "w!"); },
-			"wq" | "wq!" if self.output_index() == Some(self.cur) || self.term().is_some() => self.close_buffer(true, true),   // nothing to write: it just closes
+			"wq" | "wq!" if self.output_index() == Some(self.cur) || self.in_folder() || self.term().is_some() => self.close_buffer(true, true),   // nothing to write: it just closes
 			"wq" | "wq!" => { if self.write_from(arg, None, name == "wq!") { self.close_buffer(false, true); } },
 			"wa" | "wa!" => { self.write_all(name == "wa!"); },
 			"wqa" | "xa" | "wqa!" | "xa!" => { if self.write_all(name.ends_with('!')) { self.close = true; } },
@@ -2807,6 +2851,7 @@ impl Jot {
 			"moveup" | "mu" => self.move_lines(false),
 			"movedown" | "md" => self.move_lines(true),
 			"q" | "q!" => self.close_buffer(name == "q!", true),
+			_ if self.plugins.has_command(name) => self.call_lua(("command", name, arg.trim())),
 			_ => self.error_log(Error::UnknownCommand(name.to_owned())),
 		}
 	}
@@ -2938,6 +2983,7 @@ fn new_jot() -> Jot {
 		source_stack: Vec::new(),
 		converted: false,
 		lua: config::new_lua(),
+		plugins: plugins::Plugins::default(),
 		mode: Mode::Edit,
 		block_caret: true,
 		line_numbers: true,

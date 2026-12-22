@@ -107,7 +107,7 @@ impl Jot {
 	// everything the editor needs to know from the settings, before it is laid out
 	fn prepare_editor(&mut self) {
 		self.registry.refresh(&self.config_dir.join(LANGUAGES_DIR_NAME), false);   // packs dropped in while running show up
-		let allowed = self.syntax_on && (self.syntax_only.is_empty()
+		let allowed = self.syntax_on && !self.in_folder() && (self.syntax_only.is_empty()
 			|| self.registry.name_for(&self.filename).is_some_and(|n| self.syntax_only.contains(&n.to_lowercase())));
 		let grammar = if allowed { self.registry.for_path(&self.filename) } else { None };
 		self.ed.set_grammar(grammar);
@@ -211,9 +211,11 @@ impl Jot {
 	}
 
 	// Esc stops or closes something. It does not switch modes: that is what the :mode shortcuts are for.
-	fn escape(&mut self) {
+	pub fn escape(&mut self) {
 		let in_text = self.mode == Mode::Edit && self.term().is_none();
-		if self.inc.is_some() {
+		if self.question().is_some() {
+			self.set_mode(Mode::Edit);
+		} else if self.inc.is_some() {
 			self.cmd.clear();
 			self.hist_pos = None;
 			self.cmd_edited();          // with nothing typed the text goes back to where it was
@@ -232,6 +234,9 @@ impl Jot {
 
 	// the text of the command bar is not what it was
 	fn cmd_edited(&mut self) {
+		if self.question().is_some() {
+			return;               // it is an answer, not a command
+		}
 		self.build_hits();
 		self.show_hits = false;   // the user typed, so hide the menu until the next Tab
 		// typing /pattern or ?pattern: compile it for the live highlight (errors are only shown on Enter)
@@ -242,9 +247,13 @@ impl Jot {
 	}
 
 	// Enter in the command bar
-	fn enter(&mut self) {
+	pub fn enter(&mut self) {
 		let line = std::mem::take(&mut self.cmd);
 		self.hist_pos = None;
+		if self.question().is_some() {
+			self.answer(Some(line));
+			return self.set_mode(Mode::Edit);
+		}
 		//  kept in memory only (lost on exit), at most 100, no consecutive duplicates
 		if !line.trim().is_empty() && self.history.last() != Some(&line) {
 			self.history.push(line.clone());
@@ -322,12 +331,16 @@ impl JotView {
 		j.load_font(cx);
 		j.poll_search(&self.wake);
 		j.tick_saves(&self.wake);
-		j.ed.readonly = j.output_index() == Some(j.cur) || j.full.is_some();   // saved under a name, it is an ordinary file
+		j.ed.readonly = j.output_index() == Some(j.cur) || j.in_folder() || j.full.is_some();   // saved under a name, it is an ordinary file
 		j.poll_shell(&self.wake);
 		if let Some(text) = j.poll_terminals() {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
 		}
 		j.poll_lsp(&self.wake);
+		j.poll_plugins();
+		if j.close {
+			window.remove_window();     // the code of a plugin ran :q
+		}
 
 		// the line count of a large file is done: replace the "still counting" message (unless something else is shown by now)
 		if let Some(msg) = j.loading.clone() {
@@ -371,7 +384,9 @@ impl JotView {
 		div().id("tabs").flex().flex_none().gap(px(2.0)).h(px(tab_h + LINE + 2.0)).pt(px(2.0)).px(px(2.0)).bg(t.border)
 			.overflow_x_scroll().track_scroll(&self.tabs).text_size(px(j.status_font_px)).line_height(px(row_h))
 			.children((0..j.docs.len()).map(|i| {
-				let label = format!("{}{}", if j.doc_dirty(i) { "+ " } else { "" }, j.doc_name(i));
+				// a folder's list has a fixed label: its name changes with every folder you go to (:ls and :b have the name)
+				let name = if j.doc_path(i).ends_with('/') { "[Explorer]".to_owned() } else { j.doc_name(i) };
+				let label = format!("{}{name}", if j.doc_dirty(i) { "+ " } else { "" });
 				let tab = div().id(i).debug_selector(move || format!("tab{i}")).flex_none().px(px(10.0)).pt(px(4.0)).rounded_t(px(5.0)).child(label)
 					.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
 						this.jot.set_mode(Mode::Edit);
@@ -452,7 +467,8 @@ impl JotView {
 			Mode::Command => ("COMMAND", j.theme.modecommand),
 		};
 		// the name as it is shown: just the file name (the full path stays in self.filename)
-		let mut name = j.doc_name(j.cur);
+		// of a folder the whole path: its list does not say where you are
+		let mut name = if j.in_folder() { j.filename.clone() } else { j.doc_name(j.cur) };
 		if j.ed.readonly && j.full.is_none() {
 			name += " (read-only)";
 		}
@@ -549,10 +565,18 @@ impl JotView {
 			j.escape();
 			return true;
 		}
+		if j.mode == Mode::Edit && j.in_folder() && !m.modified() {
+			match key {
+				"enter" => { j.open_entry(); return true; }
+				"backspace" | "-" => { j.folder_up(); return true; }
+				_ => {}
+			}
+		}
 		if j.mode == Mode::Command {
 			let plain = !m.control && !m.alt && !m.platform;
 			match key {
 				"enter" => { j.enter(); return true; }
+				"tab" | "up" | "down" if plain && j.question().is_some() => return true,
 				"tab" if plain => { j.complete(!m.shift); return true; }
 				"up" | "down" if plain => {
 					if j.recall(key == "up") {
@@ -671,7 +695,10 @@ impl Render for JotView {
 			.children(panel)
 			.child(status.flex_none().bg(t.sbackground).border_y_2().border_color(t.sborder).text_size(px(j.status_font_px)).line_height(px(status_h)))
 			.child(div().flex_none().bg(t.cborder).px(px(2.0)).pt(px(2.0)).pb(px(5.0))
-				.child(div().h(px(cmd_h + 4.0)).child(TextArea { view, bar: true })))
+				.child(div().h(px(cmd_h + 4.0)).flex().flex_row()
+					.children(j.question().map(|q| div().flex_none().max_w(relative(0.6)).overflow_hidden().h_full().px(px(4.0)).bg(t.cbackground)
+						.text_size(px(j.cmd_font_px)).line_height(px(cmd_h + 4.0)).child(q.to_owned())))
+					.child(div().flex_1().min_w_0().h_full().child(TextArea { view, bar: true }))))
 	}
 }
 
@@ -802,6 +829,10 @@ impl Element for TextArea {
 					}
 					let caret = (this.jot.ed.caret, this.jot.ed.anchor);
 					this.jot.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
+					// it selected a word, so the click was on a name and not on a scroll bar
+					if ev.click_count == 2 && this.jot.in_folder() && this.jot.ed.caret != this.jot.ed.anchor {
+						this.jot.open_entry();
+					}
 					this.moved(caret);
 				}
 				this.after_input(window, cx);

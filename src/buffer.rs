@@ -341,12 +341,12 @@ impl Buffer {
 		if self.crlf { "\r\n" } else { "\n" }
 	}
 
-	// chars in the longest line (one pass over the text; 0 for a large file, it is not worth a scan)
-	pub fn longest_line(&self) -> usize {
+	// the line with the most chars (one pass over the text; None for a large file, it is not worth a scan)
+	pub fn longest_line(&self) -> Option<usize> {
 		if self.mapped.is_some() {
-			return 0;
+			return None;
 		}
-		self.rope.lines().map(|l| strip_eol(l).len_chars()).max().unwrap_or(0)
+		self.rope.lines().map(|l| strip_eol(l).len_chars()).enumerate().max_by_key(|l| l.1).map(|l| l.0)
 	}
 
 	// ---------------------------------------------------------------- lines

@@ -7,11 +7,12 @@
 // laying any of them out. A large (memory-mapped) file never wraps.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{BorderStyle, Bounds, Font, FontId, LineLayout, Modifiers, PaintQuad, Pixels, Point, Rgba, ShapedLine, TextRun, SharedString, UnderlineStyle, Window, WindowTextSystem, fill, outline, point, px, size};
+use gpui::{BorderStyle, Bounds, Font, FontId, LineLayout, Modifiers, PaintQuad, Pixels, Point, Rgba, ShapedLine, ShapedRun, TextRun, SharedString, UnderlineStyle, Window, WindowTextSystem, fill, outline, point, px, size};
 use regex::Regex;
 
 use crate::buffer::{Buffer, EditKind};
@@ -21,10 +22,12 @@ use crate::syntax::{self, Grammar, Palette, Syntax};
 use crate::wake::Wake;
 
 const MATCH_LIMIT: usize = 50_000;   // how many chars to scan for a bracket's partner
-const TAB_WIDTH: usize = 4;           // a tab is drawn as this many spaces
+const TAB_WIDTH: usize = 4;           // tab stops are this many blanks apart
 const TOP_PAD: f32 = 5.0;             // space above the first line and below the last
 const LONG_LINE: usize = 4000;        // longer lines are only laid out around the visible part
 const LONG_MARGIN: usize = 200;       // extra columns laid out on each side of the visible part
+const MARK: usize = 1024;             // in a long line the x of every so many chars is remembered
+const MAX_MARKS: usize = 4096;        // ... for this many times (4 million chars), what is behind that is estimated
 const MAX_HIGHLIGHTS: usize = 2000;   // most search matches painted per frame
 const WRAP_MATCH_MAX: usize = 100_000;   // longer wrapped lines are searched row by row for the highlight (a match across a break is not painted)
 const WRAP_RIGHT_PAD: f32 = 15.0;     // room kept free at the right of wrapped text (scroll bar, a glyph that is wider than it should be)
@@ -60,7 +63,7 @@ pub struct Place {
 	caret: usize,
 	anchor: usize,
 	extra: Vec<(usize, usize)>,
-	want_disp: Option<usize>,
+	want_x: Option<f32>,
 	scroll: Point<f64>,
 }
 
@@ -276,7 +279,7 @@ pub struct Editor {
 	pub caret: usize,              // char index
 	pub anchor: usize,             // the other end of the selection (== caret when nothing is selected)
 	pub extra: Vec<(usize, usize)>, // the other cursors as (caret, anchor); empty = one cursor. Never on a large file
-	want_disp: Option<usize>,      // column Up/Down try to stay in (tabs expanded)
+	want_x: Option<f32>,           // where in the row Up/Down try to stay, in pixels
 	reveal: Option<Reveal>,        // scroll the caret into view next frame
 	pub readonly: bool,             // the text cannot be edited (the output buffer of `:diag`); append still works
 	pub scroll: Point<f64>,         // where the window is scrolled to, in pixels (f64: f32 is too coarse for millions of lines)
@@ -288,7 +291,7 @@ pub struct Editor {
 	pub caret_bounds: Bounds<Pixels>,   // where the caret was drawn (an input method puts its window there)
 	pub composing: String,          // what an input method is composing, not in the text yet
 	page_rows: usize,              // rows per PageUp/PageDown, measured from the last frame
-	max_disp_cols: usize,          // widest line seen so far, sets the horizontal scroll range
+	widest: Option<f32>,           // the widest line seen so far in pixels, sets the horizontal scroll range; None = look for it
 	pub changed: bool,             // the text was edited; the owner takes it
 	pairs: Vec<(char, char)>,      // auto-pairing, copied from the style each frame
 	pub autoindent: bool,          // Enter copies the indentation of the line it breaks
@@ -376,13 +379,14 @@ struct Widths {
 	font: Option<(Rc<WindowTextSystem>, FontId, f32)>,   // None before the first frame: every char is one column
 	col: usize,                   // the width of a column: an "M"
 	chars: RefCell<Vec<u32>>,     // by char code, as long as the highest one seen needs; UNSEEN = not measured yet
+	marks: RefCell<HashMap<usize, Vec<usize>>>,   // long lines that do not wrap: where the chars 0, MARK, 2 * MARK... are, by line
 }
 
 const UNSEEN: u32 = u32::MAX;
 
 impl Default for Widths {
 	fn default() -> Self {
-		Self { font: None, col: 1, chars: RefCell::default() }
+		Self { font: None, col: 1, chars: RefCell::default(), marks: RefCell::default() }
 	}
 }
 
@@ -398,8 +402,7 @@ impl Widths {
 	}
 
 	fn measure(&self, c: char) -> u32 {
-		let one = |c| self.font.as_ref().map_or(1, |(ts, id, size)| (f32::from(ts.layout_width(*id, px(*size), c)) * 1024.0).round() as u32);
-		if c == '\t' { TAB_WIDTH as u32 * one(' ') } else { one(c) }
+		self.font.as_ref().map_or(1, |(ts, id, size)| (f32::from(ts.layout_width(*id, px(*size), c)) * 1024.0).round() as u32)
 	}
 
 	fn of(&self, chars: &mut Vec<u32>, c: char) -> usize {
@@ -411,6 +414,37 @@ impl Widths {
 			chars[i] = self.measure(c);
 		}
 		chars[i] as usize
+	}
+
+	// Where a tab at x ends: at the next tab stop, or the one after that when it is less than half a blank away.
+	fn tab_end(&self, chars: &mut Vec<u32>, x: usize) -> usize {
+		let blank = self.of(chars, ' ').max(1);
+		let tab = TAB_WIDTH * blank;
+		((x + blank / 2) / tab + 1) * tab
+	}
+
+	// where a char that starts at x ends
+	fn after(&self, chars: &mut Vec<u32>, x: usize, c: char) -> usize {
+		if c == '\t' { self.tab_end(chars, x) } else { x + self.of(chars, c) }
+	}
+
+	// The tabs of a laid out line are still blanks: move what is behind each of them to its tab stop. `text` is the
+	// line with the tabs in it, `x0` where it starts, counted from column 0. Glyphs are in drawing order, left to right.
+	fn place_tabs(&self, line: &mut ShapedLine, text: &str, x0: f32) {
+		let mut chars = self.chars.borrow_mut();
+		let ends: Vec<Pixels> = line.runs.iter().flat_map(|r| r.glyphs.iter()).skip(1).map(|g| g.position.x).chain([line.width]).collect();
+		let (mut ends, mut shift) = (ends.into_iter(), px(0.0));
+		let runs = line.runs.iter().map(|r| ShapedRun { font_id: r.font_id, glyphs: r.glyphs.iter().map(|g| {
+			let mut g = g.clone();
+			g.position.x += shift;
+			let end = ends.next().unwrap_or(line.width);
+			if text.as_bytes().get(g.index) == Some(&b'\t') {
+				let x = ((f32::from(g.position.x) + x0) as f64 * 1024.0).round().max(0.0) as usize;
+				shift = px((self.tab_end(&mut chars, x) as f64 / 1024.0) as f32 - x0) - end;
+			}
+			g
+		}).collect() }).collect();
+		**line = Arc::new(LineLayout { font_size: line.font_size, width: line.width + shift, ascent: line.ascent, descent: line.descent, runs, len: line.len });
 	}
 }
 
@@ -428,17 +462,18 @@ fn wrap_rows(text: &str, cols: usize, widths: &Widths, mut row_start: impl FnMut
 	let (mut start, mut width, mut space, mut since) = (0, 0, 0, 0);
 	for (i, c) in text.chars().enumerate() {
 		let blank = c == ' ' || c == '\t';
-		let w = widths.of(&mut chars, c);
-		while width + w > max && i > start {
+		let mut end = widths.after(&mut chars, width, c);
+		while end > max && i > start {
 			let brk = if space > start { space } else { i };
 			row_start(brk);
 			start = brk;
 			width = if brk == i { 0 } else { since };    // what follows the blank starts the new row
 			since = width;
 			space = 0;
+			end = widths.after(&mut chars, width, c);      // a tab is not as wide there
 		}
-		width += w;
-		since += w;
+		since += end - width;
+		width = end;
 		if blank {
 			space = i + 1;
 			since = 0;
@@ -486,8 +521,14 @@ impl View {
 		Self { font, font_px: st.font_px, color: st.font, char_w, row_h, pad, text_x: 5.0, hx0: 0.0, hx1: f32::from(area.size.width), area, one_line: st.one_line }
 	}
 
-	fn shape(&self, window: &Window, text: String, runs: &[TextRun]) -> ShapedLine {
-		window.text_system().shape_line(text.into(), px(self.font_px), runs, None)
+	fn shape(&self, ts: &WindowTextSystem, text: String, runs: &[TextRun]) -> ShapedLine {
+		ts.shape_line(text.into(), px(self.font_px), runs, None)
+	}
+
+	// text in one color
+	fn label(&self, window: &Window, text: String, color: Rgba) -> ShapedLine {
+		let run = syntax::run(&self.font, text.len(), color);
+		self.shape(window.text_system(), text, &[run])
 	}
 
 	// where a box of that size goes: under the row at `at`, above it when there is no room, inside the window
@@ -497,16 +538,19 @@ impl View {
 		(at.0.min(right - w).max(left), if below + h <= bottom { below } else { (at.1 - h - 2.0).max(top) })
 	}
 
-	fn text(&self, window: &Window, text: String, x: f32, y: f32, color: Rgba) -> Paint {
-		let run = syntax::run(&self.font, text.len(), color);
-		Paint::Text(point(px(x), px(y)), self.shape(window, text, &[run]), px(self.row_h))
+	fn text(&self, line: ShapedLine, x: f32, y: f32) -> Paint {
+		Paint::Text(point(px(x), px(y)), line, px(self.row_h))
 	}
+}
+
+fn widest(lines: &[ShapedLine]) -> f32 {
+	lines.iter().map(|l| f32::from(l.width)).fold(0.0, f32::max)
 }
 
 // One laid out line (for a very long line: the part of it around the visible columns).
 struct Row {
-	shaped: ShapedLine,
-	text: String,       // the chars the line was made from, tabs NOT expanded
+	shaped: ShapedLine, // one char for every char of `text` that is not hidden, a blank for a tab
+	text: String,
 	first_col: usize,
 	last_col: usize,
 	x: f32,             // x of the text relative to the content origin
@@ -546,12 +590,6 @@ fn byte_at_x(line: &LineLayout, text: &str, x: f32) -> usize {
 	inside.fold(near, |best, b| if far(b) < far(best) { b } else { best })
 }
 
-// ---- tabs are stored as one char but drawn as TAB_WIDTH spaces
-
-fn expand_tabs(s: &str) -> String {
-	if s.contains('\t') { s.replace('\t', &" ".repeat(TAB_WIDTH)) } else { s.to_owned() }
-}
-
 // A row with links: the hidden chars left out, the linked ones in the link color with a line under them.
 fn link_job(text: &str, hide: &[std::ops::Range<usize>], styled: &[std::ops::Range<usize>], v: &View, link: Rgba) -> (String, Vec<TextRun>) {
 	let (mut out, mut runs, mut cur) = (String::new(), Vec::<TextRun>::new(), None);
@@ -566,14 +604,12 @@ fn link_job(text: &str, hide: &[std::ops::Range<usize>], styled: &[std::ops::Ran
 			run.underline = linked.then(|| UnderlineStyle { thickness: px(1.0), color: Some(link.into()), wavy: false });
 			runs.push(run);
 		}
-		let before = out.len();
-		if c == '\t' { out.extend(std::iter::repeat_n(' ', TAB_WIDTH)) } else { out.push(c) }
-		runs.last_mut().expect("pushed above").len += out.len() - before;
+		out.push(c);
+		runs.last_mut().expect("pushed above").len += c.len_utf8();
 	}
 	(out, runs)
 }
 
-// drawn columns taken by the first `col` chars of `s`
 // The number drawn in the gutter for `line` (from 0): its real number, or with `relative` its distance
 // from the caret line (hybrid: the caret line itself keeps its real number, otherwise it shows 0).
 // With `range`, lines further than that from the caret show their real number (hybrid) or nothing.
@@ -640,55 +676,42 @@ fn merge_cursors(mut v: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> 
 	out
 }
 
-fn disp_col(s: &str, col: usize) -> usize {
-	disp_col_h(s, col, &[])
+// Some chars are not drawn (link markup): `hide` has their ranges, in order. How many of the first `col` chars are drawn:
+fn drawn_col(hide: &[std::ops::Range<usize>], col: usize) -> usize {
+	col - hide.iter().map(|r| r.end.min(col).saturating_sub(r.start)).sum::<usize>()
 }
 
-// the same when the chars in `hide` are not drawn (they take no room)
-fn disp_col_h(s: &str, col: usize, hide: &[std::ops::Range<usize>]) -> usize {
-	s.chars().take(col).enumerate().filter(|&(i, _)| !hide.iter().any(|r| r.contains(&i))).map(|(_, c)| if c == '\t' { TAB_WIDTH } else { 1 }).sum()
-}
-
-// the char column nearest to a drawn column
-fn col_from_disp(s: &str, disp: usize) -> usize {
-	col_from_disp_h(s, disp, &[])
-}
-
-fn col_from_disp_h(s: &str, disp: usize, hide: &[std::ops::Range<usize>]) -> usize {
-	let mut acc = 0;
-	for (i, c) in s.chars().enumerate() {
-		if hide.iter().any(|r| r.contains(&i)) {
-			continue;
-		}
-		let w = if c == '\t' { TAB_WIDTH } else { 1 };
-		if disp < acc + w {
-			return if disp - acc < w - (disp - acc) { i } else { i + 1 };
-		}
-		acc += w;
-	}
-	s.chars().count()
+// the char that is drawn as number `n`
+fn col_of_drawn(hide: &[std::ops::Range<usize>], n: usize) -> usize {
+	hide.iter().fold(n, |c, r| if c >= r.start { c + r.len() } else { c })
 }
 
 impl Row {
-	// drawn columns taken by the first `rel` chars of the row's text (a hidden char takes none)
-	fn disp(&self, rel: usize) -> usize {
-		disp_col_h(&self.text, rel, &self.hide)
-	}
-
-	// the char column of the row's text nearest to a drawn column
-	fn col_from_disp(&self, disp: usize) -> usize {
-		col_from_disp_h(&self.text, disp, &self.hide)
+	// The char column nearest to x, which is relative to the content origin. `last`: this is the last row of its line. On
+	// another one the end of the row is no place for the caret, it would be drawn on the next.
+	fn col_at(&self, x: f32, last: bool) -> usize {
+		let drawn = &self.shaped.text;
+		let byte = byte_at_x(&self.shaped, drawn, x - self.x);
+		let n = drawn.get(..byte).map_or(0, |t| t.chars().count());
+		let end = if last { self.last_col } else { self.last_col.saturating_sub(1).max(self.first_col) };
+		(self.first_col + col_of_drawn(&self.hide, n)).min(end)
 	}
 
 	// x of a column relative to the content origin
 	fn x_of(&self, col: usize, v: &View) -> f32 {
-		if col >= self.first_col && col <= self.last_col {
-			let (d, drawn) = (self.disp(col - self.first_col), &self.shaped.text);
-			let byte = drawn.char_indices().nth(d).map_or(drawn.len(), |(i, _)| i);
-			self.x + x_of_byte(&self.shaped, drawn, byte)
+		if col < self.first_col {
+			self.x - (self.first_col - col) as f32 * v.char_w     // left of the laid out part of a long line: just somewhere there
+		} else if col > self.last_col {
+			self.right() + (col - self.last_col) as f32 * v.char_w     // the line ending, or as above
 		} else {
-			self.x + (col as f32 - self.first_col as f32) * v.char_w     // outside the laid out part of a long line: estimate
+			let (n, drawn) = (drawn_col(&self.hide, col - self.first_col), &self.shaped.text);
+			let byte = drawn.char_indices().nth(n).map_or(drawn.len(), |(i, _)| i);
+			self.x + x_of_byte(&self.shaped, drawn, byte)
 		}
+	}
+
+	fn right(&self) -> f32 {
+		self.x + f32::from(self.shaped.width)
 	}
 }
 
@@ -705,7 +728,7 @@ impl Editor {
 			caret: 0,
 			anchor: 0,
 			extra: Vec::new(),
-			want_disp: None,
+			want_x: None,
 			reveal: None,
 			scrolloff: 0,
 			clicked: None,
@@ -717,7 +740,7 @@ impl Editor {
 			readonly: false,
 			scroll: Point::default(),
 			page_rows: 20,
-			max_disp_cols: 0,
+			widest: None,
 			changed: false,
 			pairs: Vec::new(),
 			autoindent: false,
@@ -753,19 +776,17 @@ impl Editor {
 
 	// Replace the document (after :e). Caret, selection, undo history and scroll start over.
 	pub fn load(&mut self, buf: Buffer) {
-		self.max_disp_cols = buf.longest_line();
+		self.widest = None;
 		self.buf = buf;
 		self.caret = 0;
 		self.anchor = 0;
 		self.extra.clear();
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = None;
 		self.scroll = Point::default();
 		self.drag = None;
-		self.near = None;
-		self.wrap.valid = false;
 		self.snippet = None;
-		self.invalidate_syntax();
+		self.text_replaced();
 	}
 
 	// Move the caret to a char index and scroll it to the middle of the window (search results).
@@ -774,7 +795,7 @@ impl Editor {
 		self.caret = idx;
 		self.anchor = idx;
 		self.extra.clear();
-		self.want_disp = None;
+		self.want_x = None;
 		self.buf.break_group();
 		self.near = None;           // the same pattern may be searched with other settings (ignorecase)
 		self.reveal = Some(Reveal::Center);
@@ -786,14 +807,14 @@ impl Editor {
 	}
 
 	pub fn place(&self) -> Place {
-		Place { caret: self.caret, anchor: self.anchor, extra: self.extra.clone(), want_disp: self.want_disp, scroll: self.scroll }
+		Place { caret: self.caret, anchor: self.anchor, extra: self.extra.clone(), want_x: self.want_x, scroll: self.scroll }
 	}
 
 	// Back to a place. The text may have changed since.
 	pub fn go_back(&mut self, p: &Place) {
 		let fit = |i: usize| self.buf.normalize(i);
 		(self.caret, self.anchor, self.extra) = (fit(p.caret), fit(p.anchor), p.extra.iter().map(|&(c, a)| (fit(c), fit(a))).collect());
-		(self.want_disp, self.scroll, self.reveal) = (p.want_disp, p.scroll, None);
+		(self.want_x, self.scroll, self.reveal) = (p.want_x, p.scroll, None);
 	}
 
 	// The grammar that colors this text (None: none). The parse tree is kept while the same grammar stays set.
@@ -803,6 +824,14 @@ impl Editor {
 			Some(g) => self.syntax = Some(Syntax::new(g)),
 			None => self.syntax = None,
 		}
+	}
+
+	// the text changed in a way that was not tracked line by line
+	fn text_replaced(&mut self) {
+		self.near = None;
+		self.wrap.valid = false;
+		self.widths.marks.get_mut().clear();
+		self.invalidate_syntax();
 	}
 
 	fn invalidate_syntax(&mut self) {
@@ -841,7 +870,12 @@ impl Editor {
 		}
 		let after = a + self.buf.units(text);
 		self.snippet_edited(a, b, after - a);
-		let (la, lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);   // the lines this replaces
+		let ((la, col), lb) = (self.buf.line_col(a), self.buf.line_col(b).0);   // the lines this replaces
+		let marks = self.widths.marks.get_mut();
+		marks.retain(|&l, _| l <= la || (la == lb && !text.contains('\n')));     // the lines below may have another number now
+		if let Some(m) = marks.get_mut(&la) {
+			m.truncate(col / MARK + 1);
+		}
 		let pre = self.syntax.as_ref().and_then(|_| self.buf.rope()).map(|r| syntax::pre(r, a, b));
 		self.buf.edit(a, b - a, text, self.caret, after, kind);
 		if let (Some(s), Some(p), Some(r)) = (&mut self.syntax, pre, self.buf.rope()) {
@@ -858,7 +892,7 @@ impl Editor {
 		}
 		self.caret = after;
 		self.anchor = after;
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 		self.near = None;
 		self.changed = true;
@@ -1133,9 +1167,7 @@ impl Editor {
 		let n = self.buf.len_chars();
 		let follow = self.caret >= n;
 		self.buf.append(text);
-		self.near = None;
-		self.wrap.valid = false;
-		self.invalidate_syntax();
+		self.text_replaced();
 		if follow {
 			self.caret = self.buf.len_chars();
 			self.anchor = self.caret;
@@ -1272,7 +1304,7 @@ impl Editor {
 		let (a, b) = s.stops[i];
 		self.anchor = a;
 		self.caret = b;
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 		self.buf.break_group();
 	}
@@ -1355,14 +1387,14 @@ impl Editor {
 		let Some(c) = &self.comp else { return };
 		let rows = c.shown.len().min(COMP_ROWS);
 		let first = (c.sel + 1).saturating_sub(rows);
-		let labels: Vec<String> = (first..first + rows).map(|k| {
-			let it = &c.items[c.shown[k]];
-			format!("{} {}", it.kind, it.label).chars().take(COMP_WIDTH).collect::<String>().replace(['\n', '\t'], " ")
-		}).collect();
-		let (w, h) = (labels.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32 * v.char_w + 12.0, rows as f32 * v.row_h + 4.0);
-		let typed = (self.caret - c.start) as f32;
-		let (x, y) = v.place_box((at.0 - typed * v.char_w, at.1), w, h);
 		let [bg, selected, text] = self.popup_colors;
+		let labels: Vec<ShapedLine> = (first..first + rows).map(|k| {
+			let it = &c.items[c.shown[k]];
+			v.label(window, format!("{} {}", it.kind, it.label).chars().take(COMP_WIDTH).collect::<String>().replace(['\n', '\t'], " "), text)
+		}).collect();
+		let (w, h) = (widest(&labels) + 12.0, rows as f32 * v.row_h + 4.0);
+		let typed = f32::from(v.label(window, self.buf.slice_string(c.start, self.caret), text).width);
+		let (x, y) = v.place_box((at.0 - typed, at.1), w, h);
 		out.push(rect(x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0, 3.0, text.opacity(0.5)));
 		out.push(rect(x, y, x + w, y + h, 3.0, bg));
 		for (r, label) in labels.into_iter().enumerate() {
@@ -1370,7 +1402,7 @@ impl Editor {
 			if first + r == c.sel {
 				out.push(rect(x + 1.0, top, x + w - 1.0, top + v.row_h, 2.0, selected));
 			}
-			out.push(v.text(window, label, x + 6.0, top, text));
+			out.push(v.text(label, x + 6.0, top));
 		}
 	}
 
@@ -1414,15 +1446,15 @@ impl Editor {
 			lines.truncate(DIAG_LINES);
 			lines.push("…".to_owned());
 		}
-		let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32 * v.char_w + 16.0;
-		let h = lines.len() as f32 * v.row_h + 4.0;
-		let (x, y) = v.place_box(at, w, h);
 		let [bg, _, text] = self.popup_colors;
+		let lines: Vec<ShapedLine> = lines.into_iter().map(|l| v.label(window, l, text)).collect();
+		let (w, h) = (widest(&lines) + 16.0, lines.len() as f32 * v.row_h + 4.0);
+		let (x, y) = v.place_box(at, w, h);
 		let bar = colors[(here[0].severity as usize).clamp(1, 4) - 1];
 		out.push(rect(x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0, 3.0, bar));
 		out.push(rect(x + 3.0, y, x + w, y + h, 3.0, bg));
 		for (r, l) in lines.into_iter().enumerate() {
-			out.push(v.text(window, l, x + 9.0, y + 2.0 + r as f32 * v.row_h, text));
+			out.push(v.text(l, x + 9.0, y + 2.0 + r as f32 * v.row_h));
 		}
 	}
 
@@ -1514,7 +1546,7 @@ impl Editor {
 		self.buf.begin_step();
 		for i in (0..all.len()).rev() {
 			(self.caret, self.anchor) = (all[i].0, all[i].1);
-			self.want_disp = None;      // Up/Down do not remember the column with several cursors
+			self.want_x = None;      // Up/Down do not remember the column with several cursors
 			let len = self.buf.len_chars() as isize;
 			f(self);
 			let d = self.buf.len_chars() as isize - len;
@@ -1555,7 +1587,7 @@ impl Editor {
 		}
 		self.extra.push((self.caret, self.anchor));
 		(self.anchor, self.caret) = (s, e);
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 	}
 
@@ -1573,19 +1605,20 @@ impl Editor {
 		}
 		self.extra.push((self.caret, self.anchor));
 		(self.caret, self.anchor) = (at, at);
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 	}
 
 	// lines are logical lines, so with wrapping on this is not the row above / below
 	fn add_line_cursor(&mut self, down: bool) {
 		let (line, col) = self.buf.line_col(self.caret);
-		let want = disp_col(&self.buf.line_text(line), col);
 		let target = if down { line + 1 } else { line.wrapping_sub(1) };
 		if target >= self.buf.len_lines() {
 			return;
 		}
-		let at = self.buf.idx_at(target, col_from_disp(&self.buf.line_text(target), want));
+		let sub = self.line_breaks(line).partition_point(|&s| s <= col).saturating_sub(1);
+		let breaks = self.line_breaks(target);
+		let at = self.buf.idx_at(target, self.col_near(target, sub.min(breaks.len() - 1), &breaks, self.caret_x()));
 		self.add_cursor(at);
 	}
 
@@ -1611,12 +1644,10 @@ impl Editor {
 		let c = self.buf.normalize(c);
 		self.caret = c;
 		self.anchor = c;
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 		self.changed = true;
-		self.near = None;
-		self.wrap.valid = false;      // the text changed in a way that was not tracked line by line
-		self.invalidate_syntax();
+		self.text_replaced();
 	}
 
 	// ---------------------------------------------------------------- moving
@@ -1627,41 +1658,56 @@ impl Editor {
 		if !extend {
 			self.anchor = idx;
 		}
-		self.want_disp = None;
+		self.want_x = None;
 		self.buf.break_group();
 		self.reveal = Some(Reveal::Minimal);
 	}
 
-	// Up / Down / PageUp / PageDown. Remembers the column across short lines.
+	// where the caret is in its drawn row, in pixels
+	fn caret_x(&self) -> f32 {
+		let (line, col) = self.buf.line_col(self.caret);
+		match (&self.view, &self.widths.font) {
+			(Some(v), Some((ts, ..))) => self.caret_row(line, col, v, ts).2 - v.text_x,
+			_ => (col - self.line_breaks(line).into_iter().rev().find(|&s| s <= col).unwrap_or(0)) as f32,    // no frame yet: every char is 1 wide
+		}
+	}
+
+	// the column of a drawn row that is nearest to such an x
+	fn col_near(&self, line: usize, sub: usize, breaks: &[usize], x: f32) -> usize {
+		match (&self.view, &self.widths.font) {
+			(Some(v), Some((ts, ..))) => {
+				let x = v.text_x + x;
+				self.layout_vrow(ts, line, sub, breaks, &View { hx0: x, hx1: x, ..v.clone() }).col_at(x, sub + 1 == breaks.len())
+			}
+			_ => (breaks[sub] + x as usize).min(breaks.get(sub + 1).map_or(self.buf.line_len(line), |&next| next - 1)),
+		}
+	}
+
+	// Up / Down / PageUp / PageDown. Remembers the place in the row across short lines.
 	fn move_vertical(&mut self, delta: isize, extend: bool) {
 		if self.wrap_on {
 			return self.move_visual(delta, extend);
 		}
-		let (line, col) = self.buf.line_col(self.caret);
-		let want = self.want_disp.unwrap_or_else(|| disp_col_h(&self.buf.line_text(line), col, &self.hidden_of(line)));
-		let target = line as isize + delta;
+		let want = self.want_x.unwrap_or_else(|| self.caret_x());
+		let target = self.buf.line_col(self.caret).0 as isize + delta;
 		let new = if target < 0 {
 			0
 		} else if target as usize >= self.buf.len_lines() {
 			self.buf.len_chars()
 		} else {
 			let t = target as usize;
-			let col = col_from_disp_h(&self.buf.line_text(t), want, &self.hidden_of(t));
-			self.buf.idx_at(t, col)
+			self.buf.idx_at(t, self.col_near(t, 0, &[0], want))
 		};
 		self.move_to(new, extend);
-		self.want_disp = Some(want);
+		self.want_x = Some(want);
 	}
 
-	// Up / Down / PageUp / PageDown by drawn rows (wrapping on). `want_disp` is then the column inside the row.
+	// Up / Down / PageUp / PageDown by drawn rows (wrapping on).
 	fn move_visual(&mut self, delta: isize, extend: bool) {
 		let (mut line, col) = self.buf.line_col(self.caret);
 		let mut breaks = self.line_breaks(line);
 		let mut sub = breaks.partition_point(|&s| s <= col).saturating_sub(1);
-		let want = self.want_disp.unwrap_or_else(|| {
-			let text = self.buf.line_text(line);
-			disp_col(&text, col) - disp_col(&text, breaks[sub])
-		});
+		let want = self.want_x.unwrap_or_else(|| self.caret_x());
 		for _ in 0..delta.unsigned_abs() {
 			if delta < 0 {
 				if sub > 0 {
@@ -1683,14 +1729,8 @@ impl Editor {
 				return self.move_to(self.buf.len_chars(), extend);
 			}
 		}
-		let (first, end) = (breaks[sub], breaks.get(sub + 1).copied());
-		let row_text = self.buf.line_slice(line, first, end.unwrap_or(usize::MAX));
-		let mut c = first + col_from_disp(&row_text, want);
-		if let Some(e) = end {
-			c = c.min(e.saturating_sub(1).max(first));   // never onto the next row
-		}
-		self.move_to(self.buf.idx_at(line, c), extend);
-		self.want_disp = Some(want);
+		self.move_to(self.buf.idx_at(line, self.col_near(line, sub, &breaks, want)), extend);
+		self.want_x = Some(want);
 	}
 
 	// Home / End: the start / end of the drawn row the caret is on; pressed again at that spot, the start / end
@@ -1782,7 +1822,7 @@ impl Editor {
 			"a" if cmd => {
 				self.anchor = 0;
 				self.caret = self.buf.len_chars();
-				self.want_disp = None;
+				self.want_x = None;
 				self.buf.break_group();
 			}
 			"m" if cmd => { self.jump_to_partner(); }
@@ -1895,15 +1935,12 @@ impl Editor {
 
 	// One drawn row of a line (`breaks` is line_breaks(line)). A very long line that is not wrapped
 	// only gets the part around the visible columns.
-	fn layout_vrow(&self, window: &Window, line: usize, sub: usize, breaks: &[usize], v: &View) -> Row {
+	fn layout_vrow(&self, ts: &WindowTextSystem, line: usize, sub: usize, breaks: &[usize], v: &View) -> Row {
 		let len = self.buf.line_len(line);
 		let (first_col, last_col) = if self.wrap_on {
 			(breaks[sub].min(len), breaks.get(sub + 1).copied().unwrap_or(len).min(len))
 		} else if len > LONG_LINE {
-			let first = ((v.hx0 - v.text_x) / v.char_w).floor().max(0.0) as usize;
-			let first = first.saturating_sub(LONG_MARGIN).min(len);
-			let cols = ((v.hx1 - v.hx0) / v.char_w).ceil().max(0.0) as usize + 2 * LONG_MARGIN;
-			(first, (first + cols).min(len))
+			(self.col_in_line(line, v.hx0 - v.text_x).saturating_sub(LONG_MARGIN).min(len), (self.col_in_line(line, v.hx1 - v.text_x) + LONG_MARGIN).min(len))
 		} else {
 			(0, len)
 		};
@@ -1915,14 +1952,75 @@ impl Editor {
 			Some(job) => job,
 			None if marked => link_job(&text, &hide, &styled, v, self.link_color),
 			None => {
-				let t = expand_tabs(&text);
-				let run = syntax::run(&v.font, t.len(), v.color);
-				(t, vec![run])
+				let run = syntax::run(&v.font, text.len(), v.color);
+				(text.clone(), vec![run])
 			}
 		};
-		let shaped = v.shape(window, drawn, &runs);
-		let x = if self.wrap_on { v.text_x } else { v.text_x + first_col as f32 * v.char_w };   // a long line is assumed tab-free before the visible part
-		Row { shaped, text, first_col, last_col, x, hide }
+		let x = if self.wrap_on || first_col == 0 { 0.0 } else { self.x_in_line(line, first_col) };
+		let mut shaped = v.shape(ts, drawn.replace('\t', " "), &runs);
+		if drawn.contains('\t') {
+			self.widths.place_tabs(&mut shaped, &drawn, x);
+		}
+		Row { shaped, text, first_col, last_col, x: v.text_x + x, hide }
+	}
+
+	// ---- Where the chars of a line that is not wrapped are, from their widths alone. A long line is only laid out around the
+	// ---- visible part, and this says where that part goes: scrolling by a pixel must move it by a pixel, in any font.
+
+	// remember more marks of a line, until `enough` or the line ends
+	fn add_marks(&self, line: usize, marks: &mut Vec<usize>, enough: impl Fn(&[usize]) -> bool) {
+		if marks.is_empty() {
+			marks.push(0);
+		}
+		let mut chars = self.widths.chars.borrow_mut();
+		while marks.len() < MAX_MARKS && !enough(marks) {
+			let from = (marks.len() - 1) * MARK;
+			let (mut x, mut n) = (marks[marks.len() - 1], 0);
+			for c in self.buf.line_slice(line, from, from + 64 * MARK).chars() {
+				x = self.widths.after(&mut chars, x, c);
+				n += 1;
+				if n % MARK == 0 {
+					marks.push(x);
+				}
+			}
+			if n < 64 * MARK {
+				return;
+			}
+		}
+	}
+
+	// x of a column, from the start of the line
+	fn x_in_line(&self, line: usize, col: usize) -> f32 {
+		let mut all = self.widths.marks.borrow_mut();
+		let marks = all.entry(line).or_default();
+		self.add_marks(line, marks, |m| m.len() > col / MARK);
+		let k = (col / MARK).min(marks.len() - 1);
+		let mut x = marks[k];
+		if col >= MAX_MARKS * MARK {
+			x += ((col - k * MARK) as f64 * x as f64 / (k * MARK) as f64) as usize;      // chars as wide as those before them, on average
+		} else {
+			let mut chars = self.widths.chars.borrow_mut();
+			x = self.buf.line_slice(line, k * MARK, col).chars().fold(x, |x, c| self.widths.after(&mut chars, x, c));
+		}
+		(x as f64 / 1024.0) as f32
+	}
+
+	// the column at an x
+	fn col_in_line(&self, line: usize, x: f32) -> usize {
+		let x = (x.max(0.0) as f64 * 1024.0) as usize;
+		let mut all = self.widths.marks.borrow_mut();
+		let marks = all.entry(line).or_default();
+		self.add_marks(line, marks, |m| m[m.len() - 1] > x);
+		let k = marks.partition_point(|&m| m <= x).max(1) - 1;
+		let (mut at, col) = (marks[k], k * MARK);
+		if k + 1 >= MAX_MARKS {
+			return col + ((x - at) as f64 * col as f64 / at.max(1) as f64) as usize;
+		}
+		let mut chars = self.widths.chars.borrow_mut();
+		col + self.buf.line_slice(line, col, col + MARK).chars().take_while(|&c| {
+			at = self.widths.after(&mut chars, at, c);
+			at <= x
+		}).count()
 	}
 
 	// (hidden, underlined) char ranges of the row that shows chars first_col..last_col of a line, counted from first_col.
@@ -1939,12 +2037,6 @@ impl Editor {
 		let styled = clip(s.links.iter().map(|l| l.whole.clone()).collect());
 		let revealed = self.reveal_caret_line && self.buf.line_col(self.caret).0 == line;
 		(if revealed { Vec::new() } else { clip(s.hidden()) }, styled)
-	}
-
-	// the hidden chars of a whole line
-	fn hidden_of(&self, line: usize) -> Vec<std::ops::Range<usize>> {
-		let len = self.buf.line_len(line);
-		self.link_marks(line, len, 0, len).0
 	}
 
 	// The target of the link at a char position (None unless concealing, which only the tutor does).
@@ -1966,7 +2058,7 @@ impl Editor {
 			return None;
 		}
 		let base = self.buf.rope()?.line_to_byte(line) + if first_col > 0 { self.buf.line_slice(line, 0, first_col).len() } else { 0 };
-		syntax::job(text, base, hl, &v.font, v.color, pal, TAB_WIDTH)
+		syntax::job(text, base, hl, &v.font, v.color, pal)
 	}
 
 	// char index under a screen position
@@ -1977,15 +2069,9 @@ impl Editor {
 		let (line, sub) = self.row_to_line(vrow);
 		let breaks = self.line_breaks(line);
 		let sub = sub.min(breaks.len() - 1);
-		let row = self.layout_vrow(window, line, sub, &breaks, v);
-		let x = f32::from(pos.x - v.area.left()) + self.scroll.x as f32 - row.x;
-		let byte = byte_at_x(&row.shaped, &row.shaped.text, x);
-		let disp = row.shaped.text.get(..byte).map_or(0, |t| t.chars().count());
-		let mut col = row.first_col + row.col_from_disp(disp);
-		if sub + 1 < breaks.len() {
-			col = col.min(row.last_col.saturating_sub(1).max(row.first_col));   // a click right of a wrapped row stays on that row
-		}
-		self.buf.normalize(self.buf.idx_at(line, col))
+		let row = self.layout_vrow(window.text_system(), line, sub, &breaks, v);
+		let x = f32::from(pos.x - v.area.left()) + self.scroll.x as f32;
+		self.buf.normalize(self.buf.idx_at(line, row.col_at(x, sub + 1 == breaks.len())))
 	}
 
 	// ---------------------------------------------------------------- wrapping
@@ -2035,20 +2121,23 @@ impl Editor {
 		if wrap_on != self.wrap_on {
 			self.wrap_on = wrap_on;
 			self.wrap.valid = false;
-			self.want_disp = None;
+			self.want_x = None;
 			self.reveal = Some(Reveal::Center);    // the same text is somewhere else now
 		}
+		let font_id = window.text_system().resolve_font(&v.font);
+		if !self.widths.is_for(font_id, v.font_px) {
+			self.widths = Widths::new(window.text_system(), font_id, v.font_px);
+			self.wrap.valid = false;
+			(self.want_x, self.widest) = (None, None);
+		}
 		if self.wrap_on {
-			let font_id = window.text_system().resolve_font(&v.font);
-			if !self.widths.is_for(font_id, v.font_px) {
-				self.widths = Widths::new(window.text_system(), font_id, v.font_px);
-				self.wrap.valid = false;
-			}
 			let cols = ((width - text_x - WRAP_RIGHT_PAD) / char_w).floor().max(1.0) as usize;
 			if cols != self.wrap.cols || !self.wrap.valid || self.wrap.rows.len() != n_lines {
 				self.rebuild_rows(cols);
 			}
 			self.wrap_cols = cols;
+		} else if self.widest.is_none() {
+			self.widest = Some(self.buf.longest_line().map_or(0.0, |l| self.x_in_line(l, self.buf.line_len(l))));     // most chars, so about the widest
 		}
 
 		// the pointer is held outside the window: go on selecting and scrolling
@@ -2070,11 +2159,11 @@ impl Editor {
 
 		// scroll the caret into view (the gutter covers the left of the window), and stay inside the text
 		let reveal = self.reveal.take();
-		for _ in 0..2 {                 // twice: the first time, x in a very long line is an estimate
+		for _ in 0..2 {                 // twice: the first time, x in a very long line comes from the widths alone
 			let (cline, ccol) = self.buf.line_col(self.caret);
-			let (crow, row, x) = self.caret_row(cline, ccol, &v, window);
+			let (crow, row, x) = self.caret_row(cline, ccol, &v, window.text_system());
 			if !self.wrap_on {
-				self.max_disp_cols = self.max_disp_cols.max(crow.first_col + crow.disp(crow.last_col - crow.first_col));
+				self.widest = Some(self.widest.unwrap_or(0.0).max(crow.right().max(x) - text_x));
 			}
 			if let Some(r) = reveal {
 				let y = pad as f64 + row as f64 * row_h as f64;
@@ -2117,12 +2206,11 @@ impl Editor {
 			}
 			let breaks = &cached.as_ref().unwrap().1;
 			let sub = sub.min(breaks.len() - 1);
-			rows.push(VRow { vrow: r, line, sub, last: sub + 1 == breaks.len(), row: self.layout_vrow(window, line, sub, breaks, &v) });
+			rows.push(VRow { vrow: r, line, sub, last: sub + 1 == breaks.len(), row: self.layout_vrow(window.text_system(), line, sub, breaks, &v) });
 		}
 		if !self.wrap_on {
 			for vr in &rows {
-				let used = vr.row.disp(vr.row.text.chars().count()) + vr.row.first_col;
-				self.max_disp_cols = self.max_disp_cols.max(used);
+				self.widest = Some(self.widest.unwrap_or(0.0).max(vr.row.right() - text_x));
 			}
 		}
 
@@ -2253,7 +2341,7 @@ impl Editor {
 		let carets: Vec<usize> = std::iter::once(self.caret).chain(self.extra.iter().map(|e| e.0)).collect();
 		for (k, &caret) in carets.iter().enumerate() {
 			let (cline, ccol) = self.buf.line_col(caret);
-			let (crow, r, x) = self.caret_row(cline, ccol, &v, window);
+			let (crow, r, x) = self.caret_row(cline, ccol, &v, window.text_system());
 			let (x, y) = (origin_x + x, row_y(r));
 			if k == 0 {
 				caret_at = (x, y);
@@ -2287,8 +2375,8 @@ impl Editor {
 			for vr in rows.iter().filter(|vr| vr.sub == 0) {
 				if let Some(label) = gutter_label(vr.line, caret_line, self.relative, self.relative_range) {
 					let label = label.to_string();
-					let x = left + text_x - 6.0 - label.len() as f32 * char_w;
-					out.push(v.text(window, label, x, row_y(vr.vrow), st.font.opacity(0.5)));
+					let label = v.label(window, label, st.font.opacity(0.5));
+					out.push(v.text(label.clone(), left + text_x - 6.0 - f32::from(label.width), row_y(vr.vrow)));
 				}
 			}
 		}
@@ -2348,11 +2436,12 @@ impl Editor {
 	}
 
 	// the drawn row a caret position is on: its layout, its index among all drawn rows, and x relative to the content origin
-	fn caret_row(&self, line: usize, col: usize, v: &View, window: &Window) -> (Row, usize, f32) {
+	fn caret_row(&self, line: usize, col: usize, v: &View, ts: &WindowTextSystem) -> (Row, usize, f32) {
 		let breaks = self.line_breaks(line);
 		let sub = breaks.partition_point(|&s| s <= col).saturating_sub(1);   // at a row boundary the caret belongs to the next row
-		let row = self.layout_vrow(window, line, sub, &breaks, v);
-		let x = row.x_of(col, v);
+		let row = self.layout_vrow(ts, line, sub, &breaks, v);
+		let laid_out = (row.first_col..=row.last_col).contains(&col);     // not when a long line is scrolled away from the caret
+		let x = if laid_out { row.x_of(col, v) } else { v.text_x + self.x_in_line(line, col) };
 		(row, self.line_to_row(line) + sub, x)
 	}
 
@@ -2361,7 +2450,7 @@ impl Editor {
 	// how far the window can be scrolled
 	fn scroll_max(&self, v: &View) -> Point<f64> {
 		let (w, h) = (f32::from(v.area.size.width) as f64, f32::from(v.area.size.height) as f64);
-		let content_w = if self.wrap_on { w } else { v.text_x as f64 + (self.max_disp_cols as f64 + 4.0) * v.char_w as f64 + 5.0 };
+		let content_w = if self.wrap_on { w } else { (v.text_x + self.widest.unwrap_or(0.0)) as f64 + 4.0 * v.char_w as f64 + 5.0 };
 		let content_h = 2.0 * v.pad as f64 + self.total_rows() as f64 * v.row_h as f64;
 		point((content_w - w).max(0.0), (content_h - h).max(0.0))
 	}
@@ -2492,7 +2581,7 @@ impl Editor {
 	fn drag_to(&mut self, p: Point<Pixels>, window: &Window) {
 		let Some(v) = self.view.clone() else { return };
 		self.caret = self.hit(p, &v, window);
-		self.want_disp = None;
+		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 	}
 }
@@ -2513,11 +2602,8 @@ mod link_tests {
 	#[test]
 	fn hidden_chars_take_no_room() {
 		let hide = [3..4, 6..12];
-		assert_eq!(disp_col_h(T, 15, &hide), 8);
-		assert_eq!(disp_col_h(T, 5, &hide), 4);          // a, b, blank, c
-		assert_eq!(col_from_disp_h(T, 3, &hide), 4);     // the drawn "c" is the char at 4
-		assert_eq!(col_from_disp_h(T, 5, &hide), 12);    // the blank after the link
-		assert_eq!(disp_col(T, 5), 5);                   // nothing hidden: as before
+		assert_eq!([2, 5, 8, 15].map(|c| drawn_col(&hide, c)), [2, 4, 5, 8]);    // 5: a, b, blank, c
+		assert_eq!([2, 3, 5, 8].map(|n| col_of_drawn(&hide, n)), [2, 4, 12, 15]);    // the drawn "c" is the char at 4
 	}
 
 	#[test]

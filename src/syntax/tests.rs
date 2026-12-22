@@ -131,9 +131,9 @@ fn runs_and_tabs() {
 	let hl = Hl { base: 10, groups: vec![0, 0, 1, 1, 0] };
 	let pal = default_palette();
 	let font = gpui::font("Hack");
-	assert!(job("abc", 100, &hl, &font, crate::rgb(255, 255, 255), &pal, 4).is_none());          // outside the colored bytes
-	let j = job("\tkw x", 10, &hl, &font, crate::rgb(255, 255, 255), &pal, 4).unwrap();
-	assert_eq!(j.0, "    kw x");
+	assert!(job("abc", 100, &hl, &font, crate::rgb(255, 255, 255), &pal).is_none());          // outside the colored bytes
+	let j = job("\tkw x", 10, &hl, &font, crate::rgb(255, 255, 255), &pal).unwrap();
+	assert_eq!(j.0, "\tkw x");
 	assert_eq!(j.1.len(), 3);                                                    // blank+tab, "kw", " x"
 	assert_eq!(j.1[1].color, pal[0].into());
 }

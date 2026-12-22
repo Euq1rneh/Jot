@@ -165,14 +165,78 @@ fn ctrl_backspace_and_delete_stay_on_their_line() {
 	assert_eq!(doc(&e), "abcdef");                             // at the end: only the line break
 }
 
-#[test]
-fn tab_columns() {
-	assert_eq!(disp_col("\tab", 1), 4);
-	assert_eq!(disp_col("\tab", 3), 6);
-	assert_eq!(col_from_disp("\tab", 4), 1);
-	assert_eq!(col_from_disp("\tab", 1), 0);     // inside the tab: the nearer side
-	assert_eq!(col_from_disp("\tab", 3), 1);
-	assert_eq!(col_from_disp("\tab", 99), 3);
+// x of every column of a line, in letters (every char is as wide as the next in a test window)
+fn columns(s: &mut Screen, e: &mut Editor, line: usize) -> Vec<f32> {
+	let v = e.view.clone().unwrap();
+	let ts = s.cx.update(|window, _| window.text_system().clone());
+	let row = e.layout_vrow(&ts, line, 0, &e.line_breaks(line), &v);
+	(0..=row.last_col).map(|c| ((row.x_of(c, &v) - v.text_x) / v.char_w * 100.0).round() / 100.0).collect()
+}
+
+#[gpui::test]
+fn tabs_go_to_the_next_tab_stop(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let mut e = ed("\tab\tc\nabcd\te\n\t\té\tx");
+	for wrap in [false, true] {
+		frame(&mut s, &mut e, &style(wrap), 800.0, true);
+		assert_eq!(columns(&mut s, &mut e, 0), [0.0, 4.0, 5.0, 6.0, 8.0, 9.0]);
+		assert_eq!(columns(&mut s, &mut e, 1), [0.0, 1.0, 2.0, 3.0, 4.0, 8.0, 9.0]);      // on a tab stop: a whole tab
+		assert_eq!(columns(&mut s, &mut e, 2), [0.0, 4.0, 8.0, 9.0, 12.0, 13.0]);
+	}
+	// a click inside a tab goes to its nearer side
+	let v = e.view.clone().unwrap();
+	for (x, col) in [(1.0, 0), (3.0, 1), (6.4, 3), (7.6, 4)] {
+		s.click(&mut e, v.text_x + x * v.char_w, 10.0);
+		assert_eq!(e.caret, col, "{x}");
+	}
+	// Down stays in the same place on the screen: from behind the "c" (9) to behind the "e" (9), then to behind the "é"
+	e.move_to(5, false);
+	press(&mut e, "down", NONE);
+	assert_eq!(e.line_col_1based(), (2, 7));
+	press(&mut e, "down", NONE);
+	assert_eq!(e.line_col_1based(), (3, 4));
+}
+
+// Where the visible part of a long line goes comes from the widths, tabs included, and stays right through edits.
+#[gpui::test]
+fn a_long_line_is_where_its_widths_say(cx: &mut gpui::TestAppContext) {
+	let mut s = Screen::new(cx);
+	let long = "ab\t".repeat(100_000);        // 4 letters wide for every 3 chars
+	let mut e = ed(&format!("x\n{long}\n{long}"));
+	let st = style(false);
+	frame(&mut s, &mut e, &st, 800.0, true);
+	let letters = |e: &Editor, line: usize, col: usize| e.x_in_line(line, col) / e.view.as_ref().unwrap().char_w;
+	let near = |x: f32, want: f32| (x - want).abs() <= want * 0.0001;       // widths are rounded to 1/1024 pixel
+	for col in [0, 3, 1023, 1024, 3000, 299_999, 300_000] {
+		assert!(near(letters(&e, 1, col), (col / 3 * 4 + col % 3) as f32), "{col}");
+		assert_eq!(e.col_in_line(1, e.x_in_line(1, col) + 0.5), col);
+	}
+	// far to the right the caret is in the window, and the text under it is what the buffer has there
+	e.move_to(2 + 150_000, false);
+	let out = s.draw(&mut e, &st, 800.0, None, true);
+	assert!(e.scroll.x > 0.0 && f32::from(e.caret_bounds.origin.x) > 0.0 && f32::from(e.caret_bounds.right()) < 800.0);
+	assert!(out.iter().filter(|p| matches!(p, Paint::Text(_, l, _) if l.text.len() > 400)).count() == 2);
+	press(&mut e, "down", NONE);
+	assert_eq!(e.buf.line_col(e.caret), (2, 150_000));
+	// an edit moves what is behind it, a new line moves the line itself
+	e.move_to(2 + 2000 * 3, false);
+	text(&mut e, "abcd");
+	assert!(near(letters(&e, 1, 9004), 12004.0));
+	assert!(near(letters(&e, 1, 3000), 4000.0));
+	e.move_to(0, false);
+	press(&mut e, "enter", NONE);
+	assert!(near(letters(&e, 2, 9004), 12004.0));
+	press(&mut e, "z", CMD);
+	press(&mut e, "z", CMD);
+	assert!(near(letters(&e, 1, 9004), 12005.0));
+	// more chars than are measured: from there on it is an estimate, which must not run backwards
+	let mut e = ed(&"ab\t".repeat(1_500_000));
+	frame(&mut s, &mut e, &st, 800.0, true);
+	e.move_to(e.buf.len_chars(), false);
+	frame(&mut s, &mut e, &st, 800.0, true);
+	assert!(e.widths.marks.borrow()[&0].len() <= MAX_MARKS + 64);
+	assert!((letters(&e, 0, 4_400_000) / (4_400_000.0 / 3.0 * 4.0) - 1.0).abs() < 0.001);
+	assert!((e.col_in_line(0, e.x_in_line(0, 4_400_000)) as f32 / 4_400_000.0 - 1.0).abs() < 0.001);
 }
 
 // Manual: JOT_BIG=/path/to/huge.txt cargo test --release big_file -- --ignored --nocapture
@@ -425,7 +489,7 @@ fn wrap_breaks_after_blanks_or_inside_a_long_word() {
 	assert_eq!(breaks("abcdefghij", 4), vec![0, 4, 8]);
 	assert_eq!(breaks("aaa bbb ccc", 6), vec![0, 4, 8]);         // "aaa " "bbb " "ccc"
 	assert_eq!(breaks("aaa bbb ccc", 8), vec![0, 8]);
-	assert_eq!(breaks("a\tb\tc", 5), vec![0, 2, 4]);             // a tab is 4 columns wide
+	assert_eq!(breaks("a\tb\tc", 5), vec![0, 2]);                // tab stops count from the start of the row: "b" and "c" fit together
 	assert_eq!(breaks("\t\t", 3), vec![0, 1]);                    // a tab wider than the row still gets a row
 }
 
@@ -447,7 +511,7 @@ fn wrap_follows_the_width_of_each_char() {
 	{
 		let mut chars = w.chars.borrow_mut();
 		w.of(&mut chars, '界');                          // makes room in the table
-		for (c, width) in [('i', 2), ('M', 10), (' ', 3), ('\t', 12), ('界', 20)] {
+		for (c, width) in [('i', 2), ('M', 10), (' ', 3), ('界', 20)] {
 			chars[c as usize] = width;
 		}
 	}
@@ -458,7 +522,8 @@ fn wrap_follows_the_width_of_each_char() {
 	assert_eq!(breaks("iiii iiii MMM", 4), vec![0, 10]);          // the wide word does not fit behind the narrow ones
 	assert_eq!(breaks("界界界", 4), vec![0, 2]);
 	assert_eq!(breaks("界", 1), vec![0]);                          // wider than the row: still gets a row
-	assert_eq!(breaks("i\ti\tiiiiiii", 4), vec![0, 4]);           // 2 + 12 + 2 + 12 leaves 12, the word takes 14
+	assert_eq!(breaks("i\ti\tiiiiiiii", 4), vec![0]);            // the tabs end at 12 and 24, which leaves 16 for the word
+	assert_eq!(breaks("i\ti\tiiiiiiiii", 4), vec![0, 4]);
 }
 
 // the row counts, kept in step by splicing, must equal counting everything again

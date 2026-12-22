@@ -668,3 +668,73 @@ fn search_and_scroll_settings_are_read_and_shown(cx: &mut TestAppContext) {
 	view.update(cx, |v, _| v.jot.source(&dir.join("s.lua")));
 	view.read_with(cx, |v, _| assert_eq!((v.jot.inc_search, v.jot.hl_count, v.jot.scrolloff), (true, Some(2), 0), "{}", v.jot.cmd));
 }
+
+#[gpui::test]
+fn a_folder_is_browsed_with_the_keys_and_the_mouse(cx: &mut TestAppContext) {
+	let dir = dir_with("jot_folder_view_test", &[("one.txt", "1"), ("two.txt", "2")]);
+	fs::create_dir_all(dir.join("sub")).unwrap();
+	let mut j = new_jot();
+	j.work_dir = dir.to_string_lossy().replace('\\', "/");
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":e .");
+	let name = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.doc_name(v.jot.cur));
+	let list = text(&view, cx);
+	cx.simulate_input("x");
+	cx.simulate_keystrokes("delete tab ctrl-x");
+	assert_eq!((text(&view, cx), view.read_with(cx, |v, _| v.jot.any_dirty())), (list, false));     // it cannot be edited
+	cx.simulate_keystrokes("enter");
+	assert_eq!(name(cx), "sub/");
+	cx.simulate_keystrokes("backspace");
+	assert_eq!(name(cx), "jot_folder_view_test/");
+	cx.simulate_keystrokes("enter -");
+	assert_eq!(name(cx), "jot_folder_view_test/");
+	cx.simulate_keystrokes("down enter");
+	assert_eq!((name(cx).as_str(), text(&view, cx).as_str()), ("one.txt", "1"));
+	cx.simulate_keystrokes("enter backspace -");                 // in a file they are ordinary keys
+	assert_eq!(text(&view, cx), "-1");
+	run(&view, cx, ":bd!");
+
+	// a double click on a name opens it, below the list it does nothing
+	let row = view.read_with(cx, |v, _| v.jot.ed.caret_bounds);
+	let double = |cx: &mut VisualTestContext, at: Point<Pixels>| for click_count in [1, 2] {
+		cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::none(), click_count, first_mouse: false });
+		cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::none(), click_count });
+	};
+	double(cx, point(row.center().x, px(400.0)));
+	assert_eq!(name(cx), "jot_folder_view_test/");
+	double(cx, point(row.center().x, row.center().y + row.size.height));
+	assert_eq!((name(cx).as_str(), text(&view, cx).as_str()), ("two.txt", "2"));
+}
+
+#[gpui::test]
+fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
+	let mut j = new_jot();
+	crate::config::run(&j.lua.clone(), "t.lua", "jot.map('f7', function() jot.print('hi ' .. tostring(jot.ask('Name: ', 'J'))) end) jot.command('bye', function() jot.sleep(0) jot.cmd('q!') end)", &mut |what, a, b| j.host(what, a, b)).unwrap();
+	j.config_dir = dir_with("jot_ask_view", &[("some.txt", "")]);
+	let (view, cx) = open_test(cx, j);
+	cx.simulate_input("text");
+	let bar = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.bar.area().unwrap());
+	let before = bar(cx);
+	cx.simulate_keystrokes("f7");
+	cx.run_until_parked();
+	let after = bar(cx);                                   // the question stands to the left of the answer, on the same line
+	assert!(after.origin.x > before.origin.x + px(20.0) && after.right() == before.right(), "{before:?} {after:?}");
+	assert_eq!((after.origin.y, after.size.height), (before.origin.y, before.size.height));
+	cx.simulate_input("e /x");
+	cx.simulate_keystrokes("tab up down");                 // nothing to complete or recall in an answer
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("Je /x", "text"));
+	assert!(view.read_with(cx, |v, _| v.jot.question() == Some("Name: ") && v.jot.preview_re.is_none()));
+	cx.simulate_keystrokes("enter");
+	assert_eq!(cmd(&view, cx), "hi Je /x");
+	cx.simulate_keystrokes("f7 escape");
+	assert_eq!(cmd(&view, cx), "hi nil");
+	cx.simulate_keystrokes("f7");
+	cx.simulate_click(point(px(200.0), px(200.0)), Default::default());      // a click in the text gives it up
+	assert_eq!(cmd(&view, cx), "hi nil");
+	cx.simulate_input("s");
+	assert!(text(&view, cx).contains('s') && view.read_with(cx, |v, _| v.jot.question().is_none()));
+	run(&view, cx, ":bye");
+	cx.executor().advance_clock(Duration::from_millis(50));
+	cx.run_until_parked();
+	assert!(view.read_with(cx, |v, _| v.jot.close));
+}
