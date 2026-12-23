@@ -814,11 +814,12 @@ impl Mapped {
 	// and map the new file. (Windows cannot replace a mapped file, so the mapping is let go first.)
 	// The undo history survives an in-place save: deleted file text that undo needs is copied out of the old
 	// file first (detach_history), and the new Mapped starts with the old typed-text buffer and the records.
-	pub fn save(&mut self, target: &Path) -> io::Result<()> {
+	// `rewrite`: the file on disk is not the one that was opened, so it is written even without edits.
+	pub fn save(&mut self, target: &Path, rewrite: bool) -> io::Result<()> {
 		if !same_file(&self.path, target) {
 			return self.write_to(target);
 		}
-		if !self.edited {
+		if !self.edited && !rewrite {
 			return Ok(());
 		}
 		let mut name = target.file_name().unwrap_or_default().to_os_string();

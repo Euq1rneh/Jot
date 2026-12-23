@@ -1,24 +1,26 @@
 // Language servers (LSP). A server is a program (rust-analyzer, clangd, pyright, ...) that Jot talks to over its
 // stdin and stdout with JSON-RPC. It is told what the open files hold, and answers with diagnostics, definitions, ...
 //
-//   <config>/servers.jot     lsp rs rust-analyzer                    one line per server: extensions, then the command
-//                            lsp py,pyi pyright-langserver --stdio   (`ext:languageId` when the id is not the usual one)
-//                            lsp lua lua-language-server --socket={port}   a `{port}` in the command: the server listens on a socket;
-//                                                                    Jot picks a free port, starts it and connects
-//                            lsp gd tcp://127.0.0.1:6005             connects to a server that is already running
-//                            lsp gd markers=project.godot,.git tcp://...   where this server's project root is (before the command)
+//   <config>/servers.lua returns a table with one entry per server (config.rs reads it):
+//     { ext = "rs", cmd = "rust-analyzer" }
+//     { ext = { "py", "pyi" }, cmd = "pyright-langserver --stdio" }    ("ext:languageId" when the id is not the usual one)
+//     { ext = "lua", cmd = "lua-language-server --socket={port}" }     a `{port}` in the command: the server listens on a socket;
+//                                                                      Jot picks a free port, starts it and connects
+//     { ext = "gd", cmd = "tcp://127.0.0.1:6005" }                     connects to a server that is already running
+//     { ext = "gd", cmd = "tcp://...", markers = { "project.godot" } } where this server's project root is
 //
 // A server starts when the first file it handles is shown, with the nearest folder above that file that has a
 // .git, Cargo.toml, ... as its root. Only text held in a rope is followed: a memory-mapped large file never is.
 //
 // Everything is asynchronous, the UI thread never waits for a server (only at exit, at most STOP_WAIT):
-//   - a reader thread turns the server's output into Values on a channel, `poll` hands them to the UI as Events
-//   - a writer thread owns the server's stdin, so a busy server cannot block a keystroke
+//   - a reader thread parses the server's output and makes Events of the long answers (thousands of completions or
+//     diagnostics), `poll` hands them to the UI
+//   - a writer thread makes the JSON of the edits and owns the server's stdin, so a busy server cannot block a keystroke
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-// ponytail: one server per line of servers.jot with one root (the first file's); a server that died stays dead
-// until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
+// ponytail: one server per entry of servers.lua with one root (the first file's); a server that died stays dead
+// until :lsp restart; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
 use std::collections::{HashMap, HashSet};
@@ -35,13 +37,15 @@ use ropey::Rope;
 use serde_json::{json, Value};
 
 use crate::buffer::{Buffer, Change};
+use crate::wake::Wake;
 
-pub const SERVERS_FILE: &str = "servers.jot";
-pub const LOG_FILE: &str = "lsp.log";   // set lsplog: next to servers.jot
+pub const SERVERS_FILE: &str = "servers.lua";
+pub const LOG_FILE: &str = "lsp.log";   // set lsplog: next to servers.lua
 pub const LSP_DIR: &str = "lsp";       // in Jot's folder: the servers can live here (see path_dirs)
 const LISTEN_WAIT: Duration = Duration::from_secs(15);   // how long a server that listens on a socket gets to start listening
 const STOP_WAIT: Duration = Duration::from_millis(400);   // how long a server gets to exit by itself before it is killed
 const MAX_ITEMS: usize = 100_000;                        // of one completion answer: Godot sends thousands (every class and function), the typed word narrows them (Completion in editor.rs)
+const MAX_DIAGNOSTICS: usize = 5000;                     // more than this many of a file are not kept: a server with 50000 of them is not helped by more
 const MAX_FRAME: usize = 256 << 20;                       // a message bigger than this is not a server
 const ROOT_MARKERS: &[&str] = &[".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pom.xml", "CMakeLists.txt", "compile_commands.json", "project.godot"];
 
@@ -65,11 +69,28 @@ pub struct RawDiag {
 
 // one entry of a completion answer
 pub struct CompItem {
-	pub label: String,
+	pub label: String,       // what the list shows
 	pub insert: String,      // what replaces the word typed so far
-	pub filter: String,
-	pub kind: u8,            // the server's CompletionItemKind
-	pub snippet: bool,       // insert is in snippet syntax ($1, ${2:name}, $0)
+	pub filter: String,      // what the typed letters are compared with
+	pub lower: String,       // ... in lowercase
+	pub snippet: bool,       // insert is a snippet: $1, ${2:name}, $0 (see parse_snippet in editor.rs)
+	pub kind: char,          // f function, v variable, p field or property, c constant, t type, m module, k keyword...
+}
+
+// the letter the list shows before an entry, for a CompletionItemKind
+fn comp_kind(kind: u64) -> char {
+	match kind {
+		2 | 3 | 4 => 'f',      // method, function, constructor
+		5 | 10 => 'p',         // field, property
+		6 => 'v',
+		7 | 8 | 22 | 25 => 't',   // class, interface, struct, type parameter
+		9 => 'm',
+		13 | 20 => 'e',        // enum, enum member
+		14 => 'k',
+		15 => 's',
+		21 => 'c',
+		_ => '-',
+	}
 }
 
 pub struct RawEdit {
@@ -78,22 +99,56 @@ pub struct RawEdit {
 	pub text: String,
 }
 
+// one step of what a rename or a code action does to the files
+pub enum FileOp {
+	// `version`: of the text that the positions are in; 0: the file was not followed; None: the server did not say
+	Edit { path: String, version: Option<i64>, edits: Vec<RawEdit> },
+	Create { path: String, may_exist: bool },
+	Rename { from: String, to: String },          // a file or a folder
+}
+
+// What the server knew when it was asked: its index in `slots`, and the version of every file it follows. Positions in an
+// answer are only good for these versions.
+#[derive(Clone)]
+pub struct Basis {
+	slot: usize,
+	versions: HashMap<String, i64>,      // by key(path)
+}
+
+// an entry of the list that :action shows
+pub struct Action {
+	pub title: String,
+	pub kind: char,          // q quick fix, r refactoring, s for the whole file, - anything else
+	json: Value,
+}
+
 pub enum Event {
-	Diagnostics { path: String, list: Vec<RawDiag> },
+	Diagnostics { path: String, list: Vec<RawDiag> },     // in the order of the text
 	Definition(Vec<Loc>),
 	Hover { text: String, full: bool },
 	Format { path: String, version: i64, edits: Vec<RawEdit> },
 	Completion { seq: u64, items: Vec<CompItem> },
+	Actions { list: Vec<Action>, basis: Basis },
+	// Change these files, then tell the server with `edited` (`then` says what). `ops` is an error when Jot cannot do all of it.
+	Edit { title: String, ops: Result<Vec<FileOp>, String>, then: Then },
 	Message(String),      // something to show (an error from a server, or its window/showMessage)
 	Died(String),
 }
 
-#[derive(Clone, Copy)]
+// what the server is to hear once the files are changed
+pub enum Then {
+	Nothing,
+	Run { slot: usize, command: Value },      // the second half of a code action
+	Reply { slot: usize, id: Value },         // the server asked for the change itself (workspace/applyEdit)
+}
+
 pub enum Req {
 	Definition,
 	Hover { full: bool },
-	Format,
+	Format { size: usize, spaces: bool },      // how wide one level is, and what it is made of
 	Completion { seq: u64 },     // seq: the owner's number for it, so that an old answer can be told from the new one
+	Rename(String),              // the new name
+	Actions { end: (usize, usize) },      // for the text from the position to `end`
 }
 
 enum Pending {
@@ -102,6 +157,27 @@ enum Pending {
 	Hover { full: bool },
 	Format { path: String, version: i64 },
 	Completion { seq: u64 },
+	Rename { name: String, basis: Basis },
+	Actions(Basis),
+	Resolve(Basis),        // the rest of a code action that came without its edit
+	Command,
+}
+
+type Asked = Arc<Mutex<HashMap<u64, Pending>>>;      // what was asked and not answered yet, by request id
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// a problem as the server sent it (its first and last line, and the JSON): a request for code actions gives it back
+type SentDiag = (usize, usize, String);
+
+// what the reader thread hands to `poll`
+enum Said {
+	Event(Event),
+	Diagnostics { path: String, version: Option<i64>, list: Vec<RawDiag>, raw: Vec<SentDiag> },
+	Msg(Value),           // everything else, which is short
+	Ended(String),        // the server is gone, with the last thing it said on stderr
 }
 
 // ---------------------------------------------------------------- the wire
@@ -155,18 +231,36 @@ pub enum Out {
 	Body(String),
 	Open { uri: String, lang: String, version: i64, text: Rope },
 	Whole { uri: String, version: i64, text: Rope },          // didChange with the whole text
+	Edits { uri: String, version: i64, changes: Vec<Change> },     // didChange with what was typed
+	LooseRust { path: String, detached: Arc<Mutex<Vec<String>>> },  // about to be opened: does it belong to a Cargo project?
 	Save { uri: String, text: Rope },                         // didSave with the text
 }
 
 impl Out {
-	pub fn body(self) -> String {
+	// None: there is nothing to send after all
+	pub fn body(self) -> Option<String> {
 		let note = |method: &str, params: Value| json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
-		match self {
+		Some(match self {
 			Out::Body(b) => b,
+			Out::Edits { uri, version, changes } => {
+				let content: Vec<Value> = changes.iter().map(change_json).collect();
+				note("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": content}))
+			}
+			Out::LooseRust { path, detached } => {
+				if !rust_alone(&path) {
+					return None;
+				}
+				// rust-analyzer only analyses such a file when it is named in its detachedFiles setting
+				let mut all = locked(&detached);
+				if !all.contains(&path) {
+					all.push(path);
+				}
+				note("workspace/didChangeConfiguration", json!({"settings": {"rust-analyzer": {"detachedFiles": *all}}}))
+			}
 			Out::Open { uri, lang, version, text } => note("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang, "version": version, "text": text.to_string()}})),
 			Out::Whole { uri, version, text } => note("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text.to_string()}]})),
 			Out::Save { uri, text } => note("textDocument/didSave", json!({"textDocument": {"uri": uri}, "text": text.to_string()})),
-		}
+		})
 	}
 }
 
@@ -283,26 +377,26 @@ fn windows_line(cmd: &str) -> String {
 struct Server {
 	child: Option<Child>,
 	tx: Option<Sender<Out>>,           // for the writer thread
-	rx: Receiver<Value>,               // what the reader thread got
+	rx: Receiver<Said>,                // what the reader thread got
 	next_id: u64,
 	ready: bool,                       // initialize was answered
 	sync: u8,                          // textDocumentSync: 0 none, 1 whole text, 2 incremental
 	save: bool,                        // wants didSave
 	save_text: bool,                   // ... with the text in it
 	root: String,                      // uri
-	pending: HashMap<u64, Pending>,
+	caps: Value,                       // what the server can do (its answer to initialize)
+	pending: Asked,
 	name: String,                      // first word of the command, for messages
 	stopped: bool,
-	tail: Arc<Tail>,
 	log: Arc<Log>,                     // the last messages in both directions, for :lsp log
-	detached: Vec<String>,             // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
+	detached: Arc<Mutex<Vec<String>>>, // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
 }
 
 impl Server {
 	// `extra`: folders searched for the command before the system's PATH
 	// Three ways to reach a server: its stdin and stdout (the usual one); a socket it listens on, when the command has a
 	// `{port}` in it (Jot starts it, then connects); `tcp://host:port` as the command (Jot only connects).
-	fn spawn(cmd: &str, root: &Path, extra: &[PathBuf], ctx: Option<egui::Context>) -> io::Result<Self> {
+	fn spawn(cmd: &str, root: &Path, extra: &[PathBuf], ctx: Option<Wake>) -> io::Result<Self> {
 		let cmd = cmd.trim();
 		let tail = Arc::new(Tail::default());
 		if let Some(addr) = cmd.strip_prefix("tcp://") {
@@ -358,20 +452,20 @@ impl Server {
 		Self::start_threads(Some(child), tail, stdout, stdin, None, ctx, name)
 	}
 
-	fn wire(child: Option<Child>, tail: Arc<Tail>, sock: TcpStream, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+	fn wire(child: Option<Child>, tail: Arc<Tail>, sock: TcpStream, ctx: Option<Wake>, name: String) -> io::Result<Self> {
 		let (r, end) = (sock.try_clone()?, sock.try_clone()?);
 		Self::start_threads(child, tail, r, sock, Some(end), ctx, name)
 	}
 
 	// `end`: a socket is closed when the writer is done, so the reader (and the server) see the end of it
 	fn start_threads(child: Option<Child>, tail: Arc<Tail>, r: impl Read + Send + 'static, mut w: impl Write + Send + 'static,
-		end: Option<TcpStream>, ctx: Option<egui::Context>, name: String) -> io::Result<Self> {
+		end: Option<TcpStream>, ctx: Option<Wake>, name: String) -> io::Result<Self> {
 		let log = Arc::new(Log::default());
 		let (tx, wrx) = mpsc::channel::<Out>();
 		let wlog = log.clone();
 		std::thread::spawn(move || {
 			for out in wrx {
-				let body = out.body();
+				let Some(body) = out.body() else { continue };
 				wlog.add("->", &Log::brief(&body));
 				if w.write_all(frame(&body).as_bytes()).and_then(|_| w.flush()).is_err() {
 					break;
@@ -383,31 +477,33 @@ impl Server {
 		});
 		let (rtx, rx) = mpsc::channel();
 		let rlog = log.clone();
+		let pending = Asked::default();
+		let asked = pending.clone();
 		std::thread::spawn(move || {
 			let wake = || {
 				if let Some(c) = &ctx {
-					c.request_repaint();
+					c.now();
 				}
 			};
 			read_frames(BufReader::new(r), |v| {
 				rlog.add_value("<-", &v);
-				let ok = rtx.send(v).is_ok();
+				let ok = rtx.send(digest(v, &asked)).is_ok();
 				wake();
 				ok
 			});
-			drop(rtx);
+			let _ = rtx.send(Said::Ended(tail.last_words()));
 			wake();                      // so the UI notices that the server is gone
 		});
 		let mut s = Self::new(child, tx, rx, name);
-		s.tail = tail;
+		s.pending = pending;
 		s.log = log;
 		Ok(s)
 	}
 
-	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Value>, name: String) -> Self {
+	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Said>, name: String) -> Self {
 		Self {
 			child, tx: Some(tx), rx, next_id: 1, ready: false, sync: 2, save: false, save_text: false,
-			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(), log: Arc::default(), detached: Vec::new(),
+			root: String::new(), caps: Value::Null, pending: Asked::default(), name, stopped: false, log: Arc::default(), detached: Arc::default(),
 		}
 	}
 
@@ -430,7 +526,7 @@ impl Server {
 	fn request(&mut self, method: &str, params: Value, p: Pending) {
 		let id = self.next_id;
 		self.next_id += 1;
-		self.pending.insert(id, p);
+		locked(&self.pending).insert(id, p);
 		self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
 	}
 
@@ -448,7 +544,8 @@ impl Server {
 			"workspaceFolders": [{"uri": self.root, "name": folder}],
 			"capabilities": {
 				"general": {"positionEncodings": ["utf-16"]},
-				"workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false},
+				"workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": true,
+					"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename"], "failureHandling": "abort"}},
 				"window": {"showMessage": {}},
 				"textDocument": {
 					"synchronization": {"didSave": true},
@@ -457,15 +554,17 @@ impl Server {
 					"definition": {"linkSupport": true},
 					"formatting": {},
 					"completion": {"completionItem": {"snippetSupport": true}},
+					"rename": {},
+					"codeAction": {
+						"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"]}},
+						"isPreferredSupport": true,
+						"dataSupport": true,
+						"resolveSupport": {"properties": ["edit"]},
+					},
 				},
 			},
 		});
 		self.request("initialize", params, Pending::Init);
-	}
-
-	// the last thing it said on stderr, for the message
-	fn last_words(&self) -> String {
-		self.tail.last_words()
 	}
 
 	fn exit_note(&mut self) -> String {
@@ -504,7 +603,7 @@ impl Drop for Server {
 	}
 }
 
-// ---------------------------------------------------------------- the servers of servers.jot
+// ---------------------------------------------------------------- the servers of servers.lua
 
 struct Cfg {
 	exts: Vec<(String, String)>,       // (extension or whole file name, language id), lowercase
@@ -539,31 +638,49 @@ fn default_lang(ext: &str) -> String {
 	}.to_owned()
 }
 
-// `lsp rs,rsx rust-analyzer`, `lsp gd markers=project.godot,.git tcp://127.0.0.1:6005`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`; `#` starts a comment
-fn parse_servers(text: &str) -> Vec<Cfg> {
-	text.lines().filter_map(|l| {
-		let l = l.split('#').next().unwrap_or("").trim();
-		let (key, rest) = l.split_once(char::is_whitespace)?;
-		if key != "lsp" {
-			return None;
-		}
-		let (exts, mut cmd) = rest.trim().split_once(char::is_whitespace)?;
-		let mut markers = Vec::new();
-		while let Some(m) = cmd.trim_start().strip_prefix("markers=") {
-			let (list, after) = m.split_once(char::is_whitespace).unwrap_or((m, ""));
-			markers.extend(list.split(',').filter(|m| !m.is_empty()).map(str::to_owned));
-			cmd = after;
-		}
-		let exts: Vec<(String, String)> = exts.split(',').filter(|e| !e.is_empty()).map(|e| {
+// a server as the configuration names it: exts are "rs" or "ts:typescript" (with the language id)
+#[derive(Debug)]
+pub struct ServerDef {
+	pub exts: Vec<String>,
+	pub cmd: String,
+	pub markers: Vec<String>,
+}
+
+impl From<ServerDef> for Cfg {
+	fn from(s: ServerDef) -> Self {
+		let exts = s.exts.iter().map(|e| {
 			let e = e.trim_start_matches('.').to_lowercase();
 			match e.split_once(':') {
 				Some((x, lang)) => (x.to_owned(), lang.to_owned()),
 				None => (e.clone(), default_lang(&e)),
 			}
 		}).collect();
-		let cmd = cmd.trim();
-		(!exts.is_empty() && !cmd.is_empty()).then(|| Cfg { exts, cmd: cmd.to_owned(), markers })
-	}).collect()
+		Cfg { exts, cmd: s.cmd, markers: s.markers }
+	}
+}
+
+// A line of the old servers.jot (config/migrate.rs, and the tests): `lsp rs,rsx rust-analyzer`,
+// `lsp gd markers=project.godot,.git tcp://127.0.0.1:6005`, `lsp ts:typescript,tsx:typescriptreact typescript-language-server --stdio`
+pub fn parse_server(line: &str) -> Option<ServerDef> {
+	let (key, rest) = line.trim().split_once(char::is_whitespace)?;
+	if key != "lsp" {
+		return None;
+	}
+	let (exts, mut cmd) = rest.trim().split_once(char::is_whitespace)?;
+	let mut markers = Vec::new();
+	while let Some(m) = cmd.trim_start().strip_prefix("markers=") {
+		let (list, after) = m.split_once(char::is_whitespace).unwrap_or((m, ""));
+		markers.extend(list.split(',').filter(|m| !m.is_empty()).map(str::to_owned));
+		cmd = after;
+	}
+	let exts: Vec<String> = exts.split(',').filter(|e| !e.is_empty()).map(str::to_owned).collect();
+	let cmd = cmd.trim();
+	(!exts.is_empty() && !cmd.is_empty()).then(|| ServerDef { exts, cmd: cmd.to_owned(), markers })
+}
+
+#[cfg(test)]
+fn parse_servers(text: &str) -> Vec<Cfg> {
+	text.lines().filter_map(|l| parse_server(l.split('#').next()?)).map(Cfg::from).collect()
 }
 
 enum Slot {
@@ -578,6 +695,7 @@ struct Doc {
 	uri: String,
 	version: i64,
 	open: bool,         // the server has been told about it (didOpen) and the Buffer records its edits
+	problems: Vec<SentDiag>,
 }
 
 #[derive(Default)]
@@ -586,7 +704,7 @@ pub struct Lsp {
 	slots: Vec<Slot>,                  // one per cfg
 	docs: HashMap<String, Doc>,        // by key(path)
 	queued: Vec<Event>,                // for the next poll
-	ctx: Option<egui::Context>,        // so the reader threads can wake the window
+	ctx: Option<Wake>,        // so the reader threads can wake the window
 	dir: PathBuf,                      // <config>/lsp
 	log_file: Option<PathBuf>,         // set lsplog: where the messages to and from the servers are written
 }
@@ -676,17 +794,17 @@ fn change_json(c: &Change) -> Value {
 }
 
 impl Lsp {
-	pub fn set_ctx(&mut self, ctx: &egui::Context) {
+	pub fn set_ctx(&mut self, ctx: &Wake) {
 		if self.ctx.is_none() {
 			self.ctx = Some(ctx.clone());
 		}
 	}
 
-	// (Re)read servers.jot; running servers are stopped. Returns how many servers it names.
-	pub fn load(&mut self, config_dir: &Path) -> usize {
+	// Use these servers from now on; running ones are stopped. Returns how many there are.
+	pub fn load(&mut self, config_dir: &Path, servers: Vec<ServerDef>) -> usize {
 		self.stop_all();
 		self.dir = config_dir.join(LSP_DIR);
-		self.cfgs = parse_servers(&std::fs::read_to_string(config_dir.join(SERVERS_FILE)).unwrap_or_default());
+		self.cfgs = servers.into_iter().map(Cfg::from).collect();
 		self.slots = self.cfgs.iter().map(|_| Slot::Off).collect();
 		self.cfgs.len()
 	}
@@ -717,20 +835,20 @@ impl Lsp {
 	// Everything slow (looking for the root, starting the program) happens on another thread: the answer is picked up by
 	// `poll`, and the window keeps working meanwhile. The files wait untracked until the server is ready.
 	fn start(&mut self, slot: usize, path: &str) {
-		let (cmd, dir, path, ctx) = (in_lsp_dir(&self.cfgs[slot].cmd, &self.dir), self.dir.clone(), path.to_owned(), self.ctx.clone());
+		let (cmd, dir, path, ctx) = (self.cfgs[slot].cmd.clone(), self.dir.clone(), path.to_owned(), self.ctx.clone());
 		let markers = self.cfgs[slot].markers.clone();
 		let log_file = self.log_file.clone();
 		let (tx, rx) = mpsc::channel();
 		std::thread::spawn(move || {
 			let root = root_of(&path, &markers);
-			let made = Server::spawn(&cmd, &root, &path_dirs(&dir), ctx.clone()).map(|mut s| {
+			let made = Server::spawn(&in_lsp_dir(&cmd, &dir), &root, &path_dirs(&dir), ctx.clone()).map(|mut s| {
 				s.log.set_file(log_file.map(|p| (p, s.name.clone())));      // before the first message
 				s.init(&root);
 				s
 			});
 			let _ = tx.send(made.map_err(|e| e.to_string()));
 			if let Some(c) = ctx {
-				c.request_repaint();
+				c.now();
 			}
 		});
 		self.slots[slot] = Slot::Starting(rx);
@@ -778,16 +896,14 @@ impl Lsp {
 			if !s.ready || uri.is_empty() {
 				continue;
 			}
-			let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false });
+			let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false, problems: Vec::new() });
 			d.slot = slot;
 			if d.open && !buf.tracking() {     // the buffer was replaced under this name (:e)
 				s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
 				d.open = false;
 			}
-			if !d.open && lang == "rust" && rust_alone(path) && !s.detached.contains(path) {
-				// rust-analyzer only analyses such a file when it is named in its detachedFiles setting
-				s.detached.push(path.clone());
-				s.notify("workspace/didChangeConfiguration", json!({"settings": {"rust-analyzer": {"detachedFiles": s.detached}}}));
+			if !d.open && lang == "rust" && !locked(&s.detached).contains(path) {
+				s.send_out(Out::LooseRust { path: path.clone(), detached: s.detached.clone() });
 			}
 			if !d.open {
 				d.version += 1;
@@ -804,8 +920,7 @@ impl Lsp {
 			if s.sync == 1 {                   // a server that wants the whole text
 				s.send_out(Out::Whole { uri: d.uri.clone(), version: d.version, text: buf.rope().cloned().unwrap_or_default() });
 			} else {
-				let content: Vec<Value> = changes.iter().map(change_json).collect();
-				s.notify("textDocument/didChange", json!({"textDocument": {"uri": d.uri, "version": d.version}, "contentChanges": content}));
+				s.send_out(Out::Edits { uri: d.uri.clone(), version: d.version, changes });
 			}
 		}
 		let gone: Vec<String> = self.docs.keys().filter(|k| !seen.contains(*k)).cloned().collect();
@@ -838,7 +953,7 @@ impl Lsp {
 		let k = key(path);
 		let Some(d) = self.docs.get(&k).filter(|d| d.open) else {
 			return Err(match self.cfg_for(path) {
-				None => "no language server for this file (see servers.jot)".to_owned(),
+				None => "no language server for this file (see servers.lua)".to_owned(),
 				Some(_) => "this file is not followed by its language server yet (:lsp shows why)".to_owned(),
 			});
 		};
@@ -846,6 +961,14 @@ impl Lsp {
 		if !s.ready {
 			return Err("the language server is still starting".to_owned());
 		}
+		if let Some((can, what)) = match req {
+			Req::Rename(_) => Some(("renameProvider", "rename")),
+			Req::Actions { .. } => Some(("codeActionProvider", "suggest code actions")),
+			_ => None,
+		} && matches!(s.caps[can], Value::Null | Value::Bool(false)) {
+			return Err(format!("{} cannot {what}", s.name));
+		}
+		let basis = || Basis { slot: d.slot, versions: self.docs.iter().filter(|(_, o)| o.open && o.slot == d.slot).map(|(k, o)| (k.clone(), o.version)).collect() };
 		let td = json!({"uri": d.uri});
 		let at = json!({"textDocument": td, "position": {"line": pos.0, "character": pos.1}});
 		match req {
@@ -856,17 +979,54 @@ impl Lsp {
 			}
 			Req::Definition => s.request("textDocument/definition", at, Pending::Definition),
 			Req::Hover { full } => s.request("textDocument/hover", at, Pending::Hover { full }),
-			Req::Format => {
-				let p = json!({"textDocument": td, "options": {"tabSize": 4, "insertSpaces": true}});
+			Req::Format { size, spaces } => {
+				let p = json!({"textDocument": td, "options": {"tabSize": size, "insertSpaces": spaces}});
 				s.request("textDocument/formatting", p, Pending::Format { path: path.to_owned(), version: d.version });
+			}
+			Req::Rename(name) => {
+				let mut p = at;
+				p["newName"] = json!(name);
+				s.request("textDocument/rename", p, Pending::Rename { name, basis: basis() });
+			}
+			Req::Actions { end } => {
+				let near: Vec<Value> = d.problems.iter().filter(|(from, to, _)| *from <= end.0 && *to >= pos.0).filter_map(|p| serde_json::from_str(&p.2).ok()).collect();
+				let p = json!({"textDocument": td, "range": {"start": at["position"], "end": {"line": end.0, "character": end.1}}, "context": {"diagnostics": near, "triggerKind": 1}});
+				s.request("textDocument/codeAction", p, Pending::Actions(basis()));
 			}
 		}
 		Ok(())
 	}
 
+	// Do what a code action says. One that came without its edit is completed by the server first.
+	pub fn act(&mut self, action: Action, basis: Basis) {
+		let Some(Slot::Running(s)) = self.slots.get_mut(basis.slot) else { return };
+		let a = action.json;
+		if a["edit"].is_null() && !a["command"].is_string() && s.caps["codeActionProvider"]["resolveProvider"] == true {
+			return s.request("codeAction/resolve", a, Pending::Resolve(basis));
+		}
+		self.queued.push(action_event(&a, &basis));
+	}
+
+	// The files of an Event::Edit are changed (call `sync` first, so that the server has the edits), or `failed` says why not.
+	pub fn edited(&mut self, then: Then, failed: Option<&str>) {
+		match then {
+			Then::Nothing => {}
+			Then::Run { slot, command } => {
+				if let (None, Some(Slot::Running(s))) = (failed, self.slots.get_mut(slot)) {
+					s.request("workspace/executeCommand", json!({"command": command["command"], "arguments": command["arguments"].as_array().cloned().unwrap_or_default()}), Pending::Command);
+				}
+			}
+			Then::Reply { slot, id } => {
+				if let Some(Slot::Running(s)) = self.slots.get(slot) {
+					s.reply(id, failed.map_or_else(|| json!({"applied": true}), |why| json!({"applied": false, "failureReason": why})));
+				}
+			}
+		}
+	}
+
 	// one line about the server of a file, for :lsp
 	pub fn status(&self, path: &str) -> String {
-		let Some((slot, _)) = self.cfg_for(path) else { return "no language server for this file (servers.jot)".to_owned() };
+		let Some((slot, _)) = self.cfg_for(path) else { return "no language server for this file (servers.lua)".to_owned() };
 		let name = self.cfgs[slot].name();
 		match &self.slots[slot] {
 			Slot::Off => format!("{name}: not started yet"),
@@ -919,16 +1079,30 @@ impl Lsp {
 				}
 			}
 			if let Slot::Running(s) = slot {
+				let mut gone = None;
 				loop {
 					match s.rx.try_recv() {
-						Ok(m) => handle(s, &*docs, m, &mut out),
+						Ok(Said::Event(e)) => out.push(e),
+						// diagnostics for a text that has been edited since are old news: the server is about to send new ones
+						Ok(Said::Diagnostics { path, version: Some(v), .. }) if docs.get(&key(&path)).is_none_or(|d| d.version != v) => {}
+						Ok(Said::Diagnostics { path, list, raw, .. }) => {
+							if let Some(d) = docs.get_mut(&key(&path)) {
+								d.problems = raw;
+							}
+							out.push(Event::Diagnostics { path, list });
+						}
+						Ok(Said::Msg(m)) => handle(s, i, m, &mut out),
 						Err(TryRecvError::Empty) => break,
+						Ok(Said::Ended(words)) => gone = Some(words),
 						Err(TryRecvError::Disconnected) => {
-							let note = format!("{}{}", s.exit_note(), s.last_words());
-							died = Some(format!("{} stopped{note}", s.name));
+							gone.get_or_insert_default();
 							break;
 						}
 					}
+				}
+				if let Some(words) = gone {
+					let note = s.exit_note();
+					died = Some(format!("{} stopped{note}{words}", s.name));
 				}
 			}
 			if let Some(why) = died {
@@ -996,102 +1170,197 @@ fn completions(v: &Value) -> Vec<CompItem> {
 		let insert = text(&i["textEdit"]["newText"]).or_else(|| text(&i["insertText"])).unwrap_or_else(|| label.clone());
 		let filter = text(&i["filterText"]).unwrap_or_else(|| label.clone());
 		let sort = text(&i["sortText"]).unwrap_or_else(|| label.clone());
-		Some((sort, CompItem { label, insert, filter, kind: i["kind"].as_u64().unwrap_or(0) as u8, snippet: i["insertTextFormat"].as_u64() == Some(2) }))
+		let lower = filter.to_lowercase();
+		Some((sort, CompItem { label, insert, filter, lower, kind: comp_kind(i["kind"].as_u64().unwrap_or(0)), snippet: i["insertTextFormat"].as_u64() == Some(2) }))
 	}).collect();
 	items.sort_by(|a, b| a.0.cmp(&b.0));
 	items.into_iter().take(MAX_ITEMS).map(|(_, i)| i).collect()
 }
 
-fn handle(s: &mut Server, docs: &HashMap<String, Doc>, msg: Value, out: &mut Vec<Event>) {
+fn text_edit(e: &Value) -> Option<RawEdit> {
+	Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
+}
+
+// A WorkspaceEdit, as steps in the order they are to be done. An error if there is anything in it that Jot does not
+// understand: half of a rename is worse than none.
+fn file_ops(v: &Value, basis: Option<&Basis>) -> Result<Vec<FileOp>, String> {
+	let bad = || "the server sent a change that Jot does not understand".to_owned();
+	let path = |uri: &Value| uri.as_str().and_then(path_of).ok_or_else(bad);
+	let edit = |uri: &Value, version: &Value, edits: &Value| {
+		let path = path(uri)?;
+		let version = version.as_i64().or_else(|| basis.map(|b| b.versions.get(&key(&path)).copied().unwrap_or(0)));
+		let edits = edits.as_array().ok_or_else(bad)?.iter().map(|e| text_edit(e).ok_or_else(bad)).collect::<Result<_, _>>()?;
+		Ok(FileOp::Edit { path, version, edits })
+	};
+	if let Some(steps) = v["documentChanges"].as_array() {
+		return steps.iter().map(|c| match c["kind"].as_str() {
+			None => edit(&c["textDocument"]["uri"], &c["textDocument"]["version"], &c["edits"]),
+			Some("create") => Ok(FileOp::Create { path: path(&c["uri"])?, may_exist: c["options"]["ignoreIfExists"] == true }),
+			Some("rename") => Ok(FileOp::Rename { from: path(&c["oldUri"])?, to: path(&c["newUri"])? }),
+			Some(other) => Err(format!("the server wants to {other} a file, which Jot does not do")),
+		}).collect();
+	}
+	v["changes"].as_object().into_iter().flatten().map(|(uri, edits)| edit(&json!(uri), &Value::Null, edits)).collect()
+}
+
+// a code action: a change to files, then a command for the server (either may be missing); or only a command (its name is a text)
+fn action_event(a: &Value, basis: &Basis) -> Event {
+	let command = if a["command"].is_string() { a } else { &a["command"] };
+	let then = if command.is_object() { Then::Run { slot: basis.slot, command: command.clone() } } else { Then::Nothing };
+	Event::Edit { title: one_line(a["title"].as_str().unwrap_or("")), ops: file_ops(&a["edit"], Some(basis)), then }
+}
+
+// Runs on the reader thread: what can be long is made into what the UI needs here, and the JSON is freed here too.
+fn digest(msg: Value, asked: &Asked) -> Said {
+	if msg["method"] == "textDocument/publishDiagnostics" {
+		let p = &msg["params"];
+		let Some(path) = p["uri"].as_str().and_then(path_of) else { return Said::Msg(Value::Null) };
+		let mut raw = Vec::new();
+		let mut list: Vec<RawDiag> = p["diagnostics"].as_array().into_iter().flatten().filter_map(|d| {
+			let (line, col0) = pos(&d["range"]["start"])?;
+			let (end_line, col1) = pos(&d["range"]["end"])?;
+			if raw.len() < MAX_DIAGNOSTICS {
+				raw.push((line, end_line, d.to_string()));
+			}
+			Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
+		}).collect();
+		list.sort_by_key(|d| (d.line, d.col0));
+		list.truncate(MAX_DIAGNOSTICS);
+		return Said::Diagnostics { path, version: p["version"].as_i64(), list, raw };
+	}
+	if msg.get("method").is_some() || msg.get("error").is_some() {
+		return Said::Msg(msg);
+	}
+	let asked = {
+		let mut asked = locked(asked);
+		let id = msg["id"].as_u64().filter(|id| !matches!(asked.get(id), Some(Pending::Init)));
+		id.and_then(|id| asked.remove(&id))
+	};
+	let r = &msg["result"];
+	Said::Event(match asked {
+		None | Some(Pending::Init) => return Said::Msg(msg),
+		Some(Pending::Definition) => {
+			let locs = locations(r);
+			if locs.is_empty() { Event::Message("no definition found".to_owned()) } else { Event::Definition(locs) }
+		}
+		Some(Pending::Hover { full }) => {
+			let text = hover_text(&r["contents"]);
+			if text.trim().is_empty() { Event::Message("no hover information".to_owned()) } else { Event::Hover { text, full } }
+		}
+		Some(Pending::Completion { seq }) => Event::Completion { seq, items: completions(r) },
+		Some(Pending::Format { path, version }) => {
+			let edits = r.as_array().into_iter().flatten().filter_map(text_edit).collect();
+			Event::Format { path, version, edits }
+		}
+		Some(Pending::Rename { name, basis }) => {
+			let ops = file_ops(r, Some(&basis));
+			if ops.as_ref().is_ok_and(Vec::is_empty) { Event::Message("nothing to rename here".to_owned()) } else { Event::Edit { title: format!("renamed to {name}"), ops, then: Then::Nothing } }
+		}
+		Some(Pending::Actions(basis)) => {
+			let list: Vec<Action> = r.as_array().into_iter().flatten().filter(|a| a["disabled"].is_null()).filter_map(|a| {
+				let kind = match a["kind"].as_str().unwrap_or("").split('.').next() {
+					Some("quickfix") => 'q',
+					Some("refactor") => 'r',
+					Some("source") => 's',
+					_ => '-',
+				};
+				Some(Action { title: one_line(a["title"].as_str()?), kind, json: a.clone() })
+			}).collect();
+			if list.is_empty() { Event::Message("no code actions here".to_owned()) } else { Event::Actions { list, basis } }
+		}
+		Some(Pending::Resolve(basis)) => action_event(r, &basis),
+		Some(Pending::Command) => return Said::Msg(Value::Null),      // what it did came as workspace/applyEdit
+	})
+}
+
+fn handle(s: &mut Server, slot: usize, msg: Value, out: &mut Vec<Event>) {
 	let method = msg.get("method").and_then(Value::as_str);
 	match (method, msg.get("id")) {
 		// the server asks Jot something: it must be answered, or it waits for ever
+		(Some("workspace/applyEdit"), Some(id)) => {
+			let p = &msg["params"];
+			out.push(Event::Edit { title: one_line(p["label"].as_str().unwrap_or("")), ops: file_ops(&p["edit"], None), then: Then::Reply { slot, id: id.clone() } });
+		}
 		(Some(m), Some(id)) => {
 			let result = match m {
 				"workspace/configuration" => Value::Array(msg["params"]["items"].as_array().map_or(vec![], |items| items.iter().map(|i| {
-					if i["section"] == "rust-analyzer" && !s.detached.is_empty() { json!({"detachedFiles": s.detached}) } else { Value::Null }
+					let detached = locked(&s.detached);
+					if i["section"] == "rust-analyzer" && !detached.is_empty() { json!({"detachedFiles": *detached}) } else { Value::Null }
 				}).collect())),
 				"workspace/workspaceFolders" => json!([{"uri": s.root, "name": "root"}]),
-				"workspace/applyEdit" => json!({"applied": false, "failureReason": "Jot does not apply edits a server sends"}),
 				_ => Value::Null,      // client/registerCapability, window/workDoneProgress/create, ...
 			};
 			s.reply(id.clone(), result);
 		}
 		(Some(m), None) => match m {
-			"textDocument/publishDiagnostics" => {
-				let p = &msg["params"];
-				let Some(path) = p["uri"].as_str().and_then(path_of) else { return };
-				// diagnostics for a text that has been edited since are old news: the server is about to send new ones
-				if let Some(v) = p["version"].as_i64() {
-					if docs.get(&key(&path)).is_none_or(|d| d.version != v) {
-						return;
-					}
-				}
-				let list = p["diagnostics"].as_array().map(|a| a.iter().filter_map(|d| {
-					let (line, col0) = pos(&d["range"]["start"])?;
-					let (end_line, col1) = pos(&d["range"]["end"])?;
-					Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
-				}).collect()).unwrap_or_default();
-				out.push(Event::Diagnostics { path, list });
-			}
 			"window/showMessage" if msg["params"]["type"].as_u64().is_some_and(|t| t <= 2) => {
 				out.push(Event::Message(format!("{}: {}", s.name, one_line(msg["params"]["message"].as_str().unwrap_or("")))));
 			}
 			_ => {}
 		},
 		(None, Some(id)) => {
-			let Some(p) = id.as_u64().and_then(|i| s.pending.remove(&i)) else { return };
+			let Some(p) = id.as_u64().and_then(|i| locked(&s.pending).remove(&i)) else { return };
 			if let Some(e) = msg.get("error") {
 				if matches!(e["code"].as_i64(), Some(-32801 | -32800)) {
+					if matches!(p, Pending::Rename { .. } | Pending::Actions(_) | Pending::Resolve(_)) {
+						out.push(Event::Message("the text changed while the server worked on it, try again".to_owned()));
+					}
 					return;      // the text changed under the request (or it was cancelled): typing does that all the time
 				}
 				out.push(Event::Message(format!("E: {}: {}", s.name, one_line(e["message"].as_str().unwrap_or("error")))));
 				return;
 			}
-			let r = &msg["result"];
-			match p {
-				Pending::Init => {
-					let ts = &r["capabilities"]["textDocumentSync"];
-					s.sync = ts.as_u64().or_else(|| ts["change"].as_u64()).unwrap_or(1) as u8;
-					s.save = !ts["save"].is_null() && ts["save"] != Value::Bool(false);
-					s.save_text = ts["save"]["includeText"].as_bool().unwrap_or(false);
-					s.ready = true;
-					s.notify("initialized", json!({}));
-				}
-				Pending::Definition => {
-					let locs = locations(r);
-					out.push(if locs.is_empty() { Event::Message("no definition found".to_owned()) } else { Event::Definition(locs) });
-				}
-				Pending::Hover { full } => {
-					let text = hover_text(&r["contents"]);
-					out.push(if text.trim().is_empty() { Event::Message("no hover information".to_owned()) } else { Event::Hover { text, full } });
-				}
-				Pending::Completion { seq } => out.push(Event::Completion { seq, items: completions(r) }),
-				Pending::Format { path, version } => {
-					let edits: Vec<RawEdit> = r.as_array().map(|a| a.iter().filter_map(|e| {
-						Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
-					}).collect()).unwrap_or_default();
-					out.push(Event::Format { path, version, edits });
-				}
+			if matches!(p, Pending::Init) {
+				s.caps = msg["result"]["capabilities"].clone();
+				let ts = &s.caps["textDocumentSync"];
+				s.sync = ts.as_u64().or_else(|| ts["change"].as_u64()).unwrap_or(1) as u8;
+				s.save = !ts["save"].is_null() && ts["save"] != Value::Bool(false);
+				s.save_text = ts["save"]["includeText"].as_bool().unwrap_or(false);
+				s.ready = true;
+				s.notify("initialized", json!({}));
 			}
 		}
 		(None, None) => {}
 	}
 }
 
-// for the tests of main.rs: a server that is a pair of channels (what Jot sent, what the server says)
+// for the tests: a server that is a pair of channels (what Jot sent, what the server says)
 #[cfg(test)]
-impl Lsp {
-	pub fn attach_fake(&mut self, servers: &str) -> (Receiver<Out>, Sender<Value>) {
-		self.cfgs = parse_servers(servers);
-		self.slots = self.cfgs.iter().map(|_| Slot::Off).collect();
-		let (tx, wrx) = mpsc::channel();
+pub struct Fake {
+	tx: Sender<Said>,
+	asked: Asked,
+}
+
+#[cfg(test)]
+impl Fake {
+	// as the reader thread does it
+	pub fn send(&self, v: Value) -> Result<(), ()> {
+		self.tx.send(digest(v, &self.asked)).map_err(|_| ())
+	}
+}
+
+#[cfg(test)]
+impl Server {
+	fn fake() -> (Self, Receiver<Out>, Fake) {
+		let (tx, out) = mpsc::channel();
 		let (rtx, rx) = mpsc::channel();
 		let mut s = Server::new(None, tx, rx, "fake".to_owned());
+		s.caps = json!({"renameProvider": true, "codeActionProvider": {"resolveProvider": true}});
+		let asked = s.pending.clone();
+		(s, out, Fake { tx: rtx, asked })
+	}
+}
+
+#[cfg(test)]
+impl Lsp {
+	pub fn attach_fake(&mut self, servers: &str) -> (Receiver<Out>, Fake) {
+		self.cfgs = parse_servers(servers);
+		self.slots = self.cfgs.iter().map(|_| Slot::Off).collect();
+		let (mut s, out, input) = Server::fake();
 		s.ready = true;
 		s.root = "file:///tmp".to_owned();
 		self.slots[0] = Slot::Running(s);
-		(wrx, rtx)
+		(out, input)
 	}
 }
 
