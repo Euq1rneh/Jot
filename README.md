@@ -50,6 +50,10 @@ Same trick: press `Esc` for command mode, then:
 :help
 ```
 
+## Extras
+
+There are some extras in this [suspicious link](https://github.com/Euq1rneh/jot-extras)
+
 ## Notes
 
 - Language servers and shell commands run programs on your machine. Only use ones you trust.
