@@ -727,6 +727,8 @@ impl JotView {
 				Event::Paste(text) => t.paste(&text),
 				_ => {}                         // terminal_key has seen the keys
 			}
+		} else if let Event::Text(key) = &ev && self.jot.in_folder() {
+			self.jot.folder_key(key);
 		} else {
 			self.jot.ed.handle_event(&ev, &mut copied);
 		}

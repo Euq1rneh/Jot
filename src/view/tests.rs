@@ -742,6 +742,50 @@ fn a_folder_is_browsed_with_the_keys_and_the_mouse(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn files_are_created_renamed_and_deleted_in_a_folder(cx: &mut TestAppContext) {
+	let dir = dir_with("jot_folder_keys_test", &[("one.txt", "1"), ("two.txt", "2")]);
+	let mut j = new_jot();
+	j.work_dir = dir.to_string_lossy().replace('\\', "/");
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":e .");
+	let entry = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.ed.buf.line_text(v.jot.ed.buf.line_col(v.jot.ed.caret).0).into_owned());
+	let press = |cx: &mut VisualTestContext, key: &str, answer: &str, end: &str| {
+		cx.simulate_input(key);
+		assert!(view.read_with(cx, |v, _| v.jot.question().is_some()), "{key}");
+		cx.simulate_input(answer);
+		cx.simulate_keystrokes(end);
+		cx.run_until_parked();
+	};
+	press(cx, "%", "new.txt", "enter");
+	assert_eq!((text(&view, cx).as_str(), entry(cx).as_str(), cmd(&view, cx).as_str()), ("../\nnew.txt\none.txt\ntwo.txt\n", "new.txt", "created new.txt"));
+	press(cx, "d", "sub", "enter");
+	assert_eq!((text(&view, cx).as_str(), entry(cx).as_str()), ("../\nsub/\nnew.txt\none.txt\ntwo.txt\n", "sub/"));
+	press(cx, "R", "2", "enter");                          // the old name is there to edit
+	assert_eq!((entry(cx).as_str(), dir.join("sub2").is_dir()), ("sub2/", true));
+	press(cx, "%", "sub2/deep/x.txt", "enter");
+	assert_eq!((entry(cx).as_str(), dir.join("sub2/deep/x.txt").is_file()), ("sub2/", true));
+	press(cx, "%", "one.txt", "enter");
+	assert!(cmd(&view, cx).starts_with("E: ") && cmd(&view, cx).ends_with("exists already"), "{}", cmd(&view, cx));
+	assert_eq!((entry(cx).as_str(), fs::read_to_string(dir.join("one.txt")).unwrap().as_str()), ("sub2/", "1"));
+
+	// only y deletes
+	for (answer, end) in [("", "enter"), ("n", "enter"), ("yellow", "enter"), ("y", "escape")] {
+		press(cx, "D", answer, end);
+		assert!(dir.join("sub2/deep/x.txt").exists(), "{answer} {end}");
+	}
+	press(cx, "D", "y", "enter");
+	assert_eq!((dir.join("sub2").exists(), entry(cx).as_str()), (false, "new.txt"));
+	view.update(cx, |v, _| v.jot.ed.goto_line(4));         // the last one: the caret goes to the one before it
+	press(cx, "D", "y", "enter");
+	assert_eq!((text(&view, cx).as_str(), entry(cx).as_str()), ("../\nnew.txt\none.txt\n", "one.txt"));
+	// the folder above is not an entry of this one
+	view.update(cx, |v, _| v.jot.ed.goto_line(1));
+	cx.simulate_input("RD");
+	assert!(view.read_with(cx, |v, _| v.jot.question().is_none()));
+	assert_eq!(text(&view, cx), "../\nnew.txt\none.txt\n");
+}
+
+#[gpui::test]
 fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
 	let mut j = new_jot();
 	crate::config::run(&j.lua.clone(), "t.lua", "jot.map('f7', function() jot.print('hi ' .. tostring(jot.ask('Name: ', 'J'))) end) jot.command('bye', function() jot.sleep(0) jot.cmd('q!') end)", &mut |what, a, b| j.host(what, a, b)).unwrap();

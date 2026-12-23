@@ -96,7 +96,7 @@ fn save_and_open_roundtrip() {
 	let mut b = Buffer::open(&p).unwrap();
 	assert_eq!((b.len_lines(), b.newline(), b.read_only()), (3, "\r\n", false));
 	b.save(&p).unwrap();
-	assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\r\ntwo\r\n");
+	assert_eq!(std::fs::read_to_string(&p).unwrap(), "\u{feff}one\r\ntwo\r\n");
 	std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
 	assert_eq!(Buffer::open(&p).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
 }

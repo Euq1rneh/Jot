@@ -83,7 +83,11 @@ impl Jot {
 		if entry.ends_with('/') {
 			self.open_folder(&path, None);
 		} else if Path::new(&path).exists() {
+			let list = self.cur;
 			self.open_file(Path::new(&path), false);
+			if !self.in_folder() {
+				self.remove_doc(list);
+			}
 		} else {
 			self.error_log(Error::NoSuchFile(path));      // deleted since it was listed: not a new file
 		}

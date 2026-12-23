@@ -13,6 +13,7 @@ use memchr::{memchr, memchr_iter, memrchr};
 use regex::Regex;
 
 use super::walk::walk;
+use crate::encoding::decode;
 
 const MOST: usize = 10_000;              // lines: nobody reads more, and "e" is in every one
 const LONG: usize = 1000;                // bytes of a line that are shown
@@ -92,11 +93,10 @@ fn read(path: &Path) -> Option<String> {
 		return None;
 	}
 	let bytes = fs::read(path).ok()?;
-	if memchr(0, &bytes[..bytes.len().min(8000)]).is_some() {
+	let text = decode(bytes)?.0;
+	if memchr(0, &text.as_bytes()[..text.len().min(8000)]).is_some() {
 		return None;                     // as Git tells a binary file
 	}
-	let text = String::from_utf8(bytes).ok()?;
-	let text = text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text);
 	// so that "$" is the end of a line there too
 	Some(if text.contains('\r') { text.replace("\r\n", "\n") } else { text })
 }
@@ -148,7 +148,7 @@ mod tests {
 		let write = |name: &str, text: &[u8]| fs::write(dir.join(name), text).unwrap();
 		write("a", "\u{feff}one two one\r\n\r\n\t\u{10d}aj one\ttwo\r\n".as_bytes());
 		write("b", b"one\n\0");
-		write("c", b"one \xff");
+		write("c", b"one \xff");                 // cp1252
 		write("d", "one\n".repeat(MOST + 5).as_bytes());
 		write("e", format!("{}one", "x".repeat(2000)).as_bytes());
 		let all = files(&dir, false, false, &AtomicBool::new(false));
@@ -161,7 +161,7 @@ mod tests {
 			(hits, last.unwrap())
 		};
 		let hit = |text: &str, line, col, at: &[(usize, usize)]| Hit { text: text.to_owned(), name: 1, line, col, at: at.to_vec() };
-		assert_eq!(search("one", &all[..3]), (vec![hit("a:1: one two one", 1, 1, &[(6, 8), (14, 16)]), hit("a:3: \u{10d}aj one two", 3, 7, &[(11, 13)])], (3, true)));
+		assert_eq!(search("one", &all[..3]), (vec![hit("a:1: one two one", 1, 1, &[(6, 8), (14, 16)]), hit("a:3: \u{10d}aj one two", 3, 7, &[(11, 13)]), hit("c:1: one \u{ff}", 1, 1, &[(6, 8)])], (3, true)));
 		assert_eq!(search("(?m)two$", &all[..1]).0, [hit("a:3: \u{10d}aj one two", 3, 11, &[(15, 17)])]);
 		assert_eq!(search("(?m)^", &all[..1]).0.iter().map(|h| h.line).collect::<Vec<_>>(), [1, 2, 3]);
 		assert_eq!(search("two\\s+", &all[..1]).0[0].at, [(10, 13)]);

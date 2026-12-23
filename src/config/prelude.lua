@@ -287,6 +287,26 @@ function jot.write(path, text)
 	call("write", path, text)
 end
 
+local function is_path(path) return type(path) == "string" and path:find("%S") end
+
+-- a new empty file, or a folder when there is a "/" at the end. The folders above it are made too. Fails if it is there already.
+function jot.create(path)
+	if not is_path(path) then error('usage: jot.create("file.txt"), or jot.create("folder/")', 2) end
+	call("create", path)
+end
+
+-- a file or a folder; an open buffer goes along. Fails if there is something with the new name.
+function jot.rename(from, to)
+	if not is_path(from) or not is_path(to) then error('usage: jot.rename("old.txt", "new.txt")', 2) end
+	call("rename", from, to)
+end
+
+-- a file, or a folder with everything in it. Does not ask, and cannot be undone.
+function jot.delete(path)
+	if not is_path(path) then error('usage: jot.delete("file.txt")', 2) end
+	call("delete", path)
+end
+
 -- the names in a folder, those of folders with a "/" at the end, or nil and why not
 function jot.list(path)
 	if path ~= nil and type(path) ~= "string" then error('usage: jot.list("folder")', 2) end
@@ -623,6 +643,33 @@ function jot.sleep(seconds)
 	wait("jot.sleep", "sleep", tostring(seconds))
 end
 
+-- The keys of a folder's list (files.rs), netrw's: % new file, d new folder, R rename, D delete. `name` is the entry at the
+-- caret, a folder ends in "/".
+local function folder_key(key, dir, name)
+	local folder, bare = name:sub(-1) == "/", name:gsub("/$", "")
+	local at, err, said = "", nil, nil              -- the entry to go to, what went wrong, what was done
+	if key == "D" then
+		local answer = jot.ask("Delete " .. (folder and "the folder " .. bare .. " and everything in it" or name) .. "? (y/n) ")
+		answer = answer and answer:lower():match("^%s*(%a+)%s*$")
+		if answer ~= "y" and answer ~= "yes" then return end
+		err, said = host("delete", dir .. name), "deleted " .. name
+	elseif key == "R" then
+		local new = jot.ask("Rename " .. bare .. " to: ", bare)
+		if not is_path(new) or new == bare then return end
+		err, said = host("rename", dir .. name, dir .. new), bare .. " is now " .. new
+		at = folder and not new:find("/$") and new .. "/" or new
+	else
+		local new = jot.ask(key == "d" and "New folder: " or "New file: ")
+		if not is_path(new) then return end
+		if key == "d" and not new:find("[/\\]$") then new = new .. "/" end
+		err, said, at = host("create", dir .. new), "created " .. new, new
+	end
+	-- of "a/b.txt" the list shows "a/"; after an error it can have changed too
+	host("relist", dir, err and name or at:match("^[^/]*/?"))
+	if err then error(err, 0) end
+	jot.print(said)
+end
+
 -- These read any file, and take compiled Lua, which can crash Jot. jot.source is the way to run another file.
 _G.dofile, _G.loadfile, _G.load = nil, nil, nil
 
@@ -747,6 +794,10 @@ end
 function dispatch.key(n)
 	local k = keys[n]
 	if k then return go({ co = create(k.fn), owner = k.owner, chain = chain() }) end
+end
+
+function dispatch.folder(...)
+	return go({ co = create(folder_key), owner = "", chain = chain() }, ...)
 end
 
 function dispatch.event(n, id, path, from)

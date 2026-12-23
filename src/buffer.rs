@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use regex::Regex;
 use ropey::{Rope, RopeSlice};
 
+use crate::encoding::{self, Format};
 use crate::mapped::Mapped;
 
 const MAX_UNDO: usize = 20_000;
@@ -40,6 +41,7 @@ struct Edit {
 	caret_before: usize,
 	caret_after: usize,
 	kind: EditKind,
+	crlf: Option<bool>,       // set_crlf made it: what `crlf` is on the other side of it
 	chained: bool,            // undone and redone together with the edit before it (one step of several cursors)
 }
 
@@ -81,6 +83,12 @@ fn can_replace(_: &fs::Metadata, _: &Path) -> bool {
 	true
 }
 
+// the whole file, on the disk when this returns
+fn write_to(mut file: &File, bytes: &[u8]) -> io::Result<()> {
+	file.write_all(bytes)?;
+	file.sync_all()
+}
+
 pub struct Buffer {
 	pub disk: Option<Stamp>,  // the buffer's file when it was last read or saved (None: it was not there)
 	rope: Rope,
@@ -90,6 +98,7 @@ pub struct Buffer {
 	pub replayed: Vec<Replayed>,   // what the last undo or redo did, in order (a large file: nothing)
 	group_open: bool,         // the next edit may merge into the last undo step
 	crlf: bool,               // the file uses "\r\n", so Enter inserts "\r\n"
+	pub format: Format,       // how the file is encoded; the text here is not. (A large file is always taken for UTF-8)
 	step: u8,                 // 0: edits stand alone; 1: inside begin_step, no edit yet; 2: inside it, edits are chained
 	track: bool,              // record every edit in `changes` (a language server follows this text); never on a large file
 	changes: Vec<Change>,
@@ -120,7 +129,7 @@ impl Default for Buffer {
 
 impl Buffer {
 	pub fn new() -> Self {
-		Self { disk: None, rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), replayed: Vec::new(), group_open: false, crlf: false, step: 0, track: false, changes: Vec::new() }
+		Self { disk: None, rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), replayed: Vec::new(), group_open: false, crlf: false, format: Format::default(), step: 0, track: false, changes: Vec::new() }
 	}
 
 	pub fn from_text(text: &str) -> Self {
@@ -130,7 +139,7 @@ impl Buffer {
 		b
 	}
 
-	// Errors: NotFound for a missing file, InvalidData for text that is not valid UTF-8 (rope only).
+	// Errors: NotFound for a missing file, InvalidData for what is not a text (rope only).
 	pub fn open(path: &Path) -> io::Result<Self> {
 		let disk = stamp(path);   // before reading: a change made meanwhile is noticed later
 		if std::fs::metadata(path)?.len() >= LARGE_FILE {
@@ -138,14 +147,12 @@ impl Buffer {
 			b.disk = disk;
 			return Ok(b);
 		}
-		let mut rope = Rope::from_reader(BufReader::new(File::open(path)?))?;
-		if rope.len_chars() > 0 && rope.char(0) == '\u{feff}' {
-			rope.remove(0..1);   // the invisible BOM Notepad adds
-		}
-		let mut b = Self::new();
+		let Some((text, format)) = encoding::decode(fs::read(path)?) else {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "this is not a text, or its encoding is not one of utf-8, utf-16le, utf-16be and cp1252"));
+		};
+		let mut b = Self::from_text(&text);
 		b.disk = disk;
-		b.rope = rope;
-		b.crlf = b.detect_crlf();
+		b.format = format;
 		Ok(b)
 	}
 
@@ -172,8 +179,9 @@ impl Buffer {
 		if let Some(m) = &mut self.mapped {
 			return m.save(path, stale);
 		}
+		let bytes = self.format.encode(&self.rope)?;             // before any file is touched
 		let Ok(path) = fs::canonicalize(path) else {
-			return self.write_to(&File::create(path)?);          // a new file: there is nothing to lose
+			return write_to(&File::create(path)?, &bytes);          // a new file: there is nothing to lose
 		};
 		// through a link the file it points to is replaced, not the link
 		let old = File::options().write(true).open(&path)?.metadata()?;      // a file that may not be written stays as it is
@@ -183,10 +191,10 @@ impl Buffer {
 		let file = match File::create(&tmp) {
 			Ok(f) => f,
 			// the folder takes no new files: the only way is to write the file itself
-			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return self.write_to(&File::create(&path)?),
+			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return write_to(&File::create(&path)?, &bytes),
 			Err(e) => return Err(e),
 		};
-		if let Err(e) = self.write_to(&file) {
+		if let Err(e) = write_to(&file, &bytes) {
 			let _ = fs::remove_file(&tmp);
 			return Err(e);
 		}
@@ -194,7 +202,7 @@ impl Buffer {
 			return Ok(());
 		}
 		// it cannot be replaced (on Windows: another program has it open), so write the file itself; the temp file is the safety copy
-		match File::create(&path).and_then(|f| self.write_to(&f)) {
+		match File::create(&path).and_then(|f| write_to(&f, &bytes)) {
 			Ok(()) => {
 				let _ = fs::remove_file(&tmp);
 				Ok(())
@@ -212,10 +220,11 @@ impl Buffer {
 		if self.mapped.is_some() {
 			return self.save(path);
 		}
+		let bytes = self.format.encode(&self.rope)?;             // before any file is touched
 		let Ok(file) = File::options().write(true).open(path) else {
 			return self.save(path);              // a new file, or one that may not be written
 		};
-		let (old, new) = (file.metadata()?.len(), self.rope.len_bytes() as u64);
+		let (old, new) = (file.metadata()?.len(), bytes.len() as u64);
 		if self.write_copy(copy, head).is_err() {
 			drop(file);
 			return self.save(path);              // no safety copy: the way that does not need one
@@ -226,7 +235,7 @@ impl Buffer {
 			let _ = fs::remove_file(copy);
 			return Err(e);
 		}
-		match self.write_to(&file) {
+		match write_to(&file, &bytes) {
 			Ok(()) => {
 				let _ = fs::remove_file(copy);
 				Ok(())
@@ -235,7 +244,8 @@ impl Buffer {
 		}
 	}
 
-	// under another name until it is complete, so that :recover never finds half a text
+	// under another name until it is complete, so that :recover never finds half a text. Always UTF-8: `head` says what the
+	// file is.
 	fn write_copy(&self, copy: &Path, head: &str) -> io::Result<()> {
 		if let Some(dir) = copy.parent() {
 			fs::create_dir_all(dir)?;
@@ -243,20 +253,12 @@ impl Buffer {
 		let part = copy.with_extension("part");
 		let written = File::create(&part).and_then(|mut f| {
 			f.write_all(head.as_bytes())?;
-			self.write_to(&f)
+			write_to(&f, &Format::default().encode(&self.rope)?)
 		}).and_then(|()| fs::rename(&part, copy));
 		if written.is_err() {
 			let _ = fs::remove_file(&part);
 		}
 		written
-	}
-
-	// the whole text, on the disk when this returns
-	fn write_to(&self, file: &File) -> io::Result<()> {
-		let mut w = BufWriter::new(file);
-		self.rope.write_to(&mut w)?;
-		w.flush()?;
-		w.get_ref().sync_all()
 	}
 
 	fn detect_crlf(&self) -> bool {
@@ -396,6 +398,28 @@ impl Buffer {
 
 	pub fn newline(&self) -> &'static str {
 		if self.crlf { "\r\n" } else { "\n" }
+	}
+
+	// The text with the other line endings, and Enter makes them from now on. None: they all are like that already (then only
+	// Enter changes). The caller puts it in place with one edit, and calls crlf_changed after it.
+	pub fn with_crlf(&mut self, crlf: bool) -> Option<String> {
+		let was = std::mem::replace(&mut self.crlf, crlf);
+		let old = self.slice_string(0, self.len_chars());
+		let new = old.replace("\r\n", "\n");
+		let new = if crlf { new.replace('\n', "\r\n") } else { new };
+		if new == old {
+			return None;
+		}
+		self.crlf = was;
+		Some(new)
+	}
+
+	// the last edit gave every line this ending: undoing it takes this back too
+	pub fn crlf_changed(&mut self, crlf: bool) {
+		let was = std::mem::replace(&mut self.crlf, crlf);
+		if let Some(e) = self.undo.last_mut() {
+			e.crlf = Some(was);
+		}
 	}
 
 	// the line with the most chars (one pass over the text; None for a large file, it is not worth a scan)
@@ -641,7 +665,7 @@ impl Buffer {
 		self.redo.clear();
 
 		if !(alone && self.group_open && self.try_merge(at, &removed, insert, caret_after, kind)) {
-			self.undo.push(Edit { at, removed, inserted: insert.to_owned(), caret_before, caret_after, kind, chained });
+			self.undo.push(Edit { at, removed, inserted: insert.to_owned(), caret_before, caret_after, kind, crlf: None, chained });
 			if self.undo.len() > MAX_UNDO {
 				self.undo.drain(..MAX_UNDO / 10);
 			}
@@ -709,7 +733,10 @@ impl Buffer {
 		self.replayed.clear();
 		let mut caret;
 		loop {
-			let e = self.undo.pop()?;
+			let mut e = self.undo.pop()?;
+			if let Some(other) = &mut e.crlf {
+				std::mem::swap(other, &mut self.crlf);
+			}
 			let ins = e.inserted.chars().count();
 			self.replayed.push(Replayed { before: self.rope.clone(), a: e.at, b: e.at + ins, added: e.removed.len() });
 			self.record(e.at, ins, &e.removed);
@@ -737,6 +764,9 @@ impl Buffer {
 		self.replayed.clear();
 		let mut e = self.redo.pop()?;
 		let caret = loop {
+			if let Some(other) = &mut e.crlf {
+				std::mem::swap(other, &mut self.crlf);
+			}
 			let rem = e.removed.chars().count();
 			self.replayed.push(Replayed { before: self.rope.clone(), a: e.at, b: e.at + rem, added: e.inserted.len() });
 			self.record(e.at, rem, &e.inserted);
@@ -802,12 +832,12 @@ impl Buffer {
 	// A frozen copy of the text for another thread, without the undo history. It shares the memory of the text, so it is
 	// made in a moment whatever the size.
 	pub fn snapshot(&self) -> Buffer {
-		Self { disk: self.disk, rope: self.rope.clone(), mapped: self.mapped.as_ref().map(Mapped::snapshot), crlf: self.crlf, ..Self::new() }
+		Self { disk: self.disk, rope: self.rope.clone(), mapped: self.mapped.as_ref().map(Mapped::snapshot), crlf: self.crlf, format: self.format, ..Self::new() }
 	}
 
-	// nothing was edited since the snapshot was made (an edit and its undo count as edits); never true for a large file
+	// nothing was edited since the snapshot was made (an edit and its undo count as edits), and it is saved the same way; never true for a large file
 	pub fn same_text(&self, snapshot: &Buffer) -> bool {
-		self.mapped.is_none() && self.rope.is_instance(&snapshot.rope)
+		self.mapped.is_none() && self.format == snapshot.format && self.rope.is_instance(&snapshot.rope)
 	}
 
 	// `find` that gives up (returning None) as soon as `stop` is set

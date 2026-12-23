@@ -39,6 +39,7 @@ Index
 		10.2 [Folders](*folders*)
 		10.3 [When another program changes a file](*changed-files*)
 		10.4 [How Jot saves](*saving*)
+		10.5 [Encodings and line endings](*encoding*)
 	11. [Auto-pairs](*autopairs*)
 	12. [Matching brackets](*brackets*)
 	13. [Multiple cursors](*cursors*)
@@ -246,6 +247,7 @@ A value goes behind a space or a =, and :set ts=4 sw=2 et sets several at once (
 	                  keeps the cursor in the middle. The wheel can still scroll away from the cursor
 	incsearch         search while you type; hlcount <n> highlights only n matches ([section 2](*find*))
 	caret block       or "line": the shape of the cursor
+	fileencoding, fileformat, bomb   how the file you are in is saved ([section 10.5](*encoding*))
 	showtabs          a tab bar for the open buffers
 	splash            the start screen (on by default); its text is splash.txt in Jot's folder, 
 	                  every paragraph (up to a blank line) is centered,
@@ -350,10 +352,17 @@ When Jot starts, its window opens where it was when you closed it, with the same
 The status bar shows which folder it is, and its tab says [Explorer].
 	Enter        open the file or folder the cursor is on (so does a double click on its name)
 	Backspace    go to the folder above, like Enter on ../ (- does the same)
+	%            make a new file, and stay in the list (Enter opens it). sub/new.txt makes the folder sub too
+	d            make a new folder
+	R            rename it. A name with a folder in it moves it there, like ../notes.txt
+	D            delete it, after you answer y. A folder goes with everything in it. This cannot be undone
 	/word        find a name, as in any text
 	:e           list the folder again, to see what changed in it
 A file opens in a buffer of its own and the list stays open, so :q in the file comes back to it. A folder opens in place of
-the list you are in. The list cannot be edited, and there is nothing in it yet to create, rename or delete files.
+the list you are in. The text of the list cannot be edited: % d R D are the keys of Vim's netrw, and ask in the command bar. Esc there gives up.
+Nothing is ever overwritten: a name that is taken gives an error. When you rename a file that is open, its buffer goes along,
+also with changes that are not saved. When you delete one, its buffer stays open, and :w there writes the file again.
+The working folder and the folders above it cannot be renamed or deleted: go to another folder first (:cd).
 
 10.3 When another program changes a file *changed-files*
 When another program changes a file that is open here, Jot does not write over it. :w, :wq, :wa and :wqa stop, say
@@ -369,6 +378,18 @@ Saving keeps the file itself and changes only its text, so its icon stays where 
 a complete copy of your text is in the swap folder of the settings folder: after a crash halfway, :recover opens it, and as
 the broken file is newer than the copy, it takes :w! to save it. A large file ([section 17](*large-files*)) is written to a
 new file that takes the place of the old one, so its icon can still move.
+
+10.5 Encodings and line endings *encoding*
+Jot opens files in UTF-8, UTF-16 and Windows-1252 (cp1252, common in older Windows files) and saves each one the way it was, with its
+line endings and its BOM, the invisible marker that some files start with. As in Neovim, options say how the file is written:
+	fileencoding      utf-8, utf-16le, utf-16be or cp1252 (short: fenc)
+	fileformat        the line endings: unix is LF, dos is CRLF (short: ff)
+	bomb              start the file with a BOM; :set nobomb leaves it out
+Set one to convert the file, and save it with :w. :set fenc=utf-8 ff=unix does both, and :set ff? tells you what it is now.
+They belong to the file you are in, so they are not for settings.lua. New files are UTF-8 with LF. When you set fileencoding, a
+UTF-16 file gets a BOM and the others get none, :set bomb and :set nobomb change that.
+A character that cp1252 does not have stops the save, and the file stays as it was. A file in yet another encoding opens
+as cp1252 with the wrong letters, but saving does not damage it. Large files ([section 17](*large-files*)) keep what they have.
 
 AUTO-PAIRS *autopairs*
 :set autopair types the closing ( [ { " ' or ` for you, steps over it when you type it yourself and
@@ -452,8 +473,8 @@ newest brings back what you had typed. The history lasts until you close Jot.
 LARGE FILES *large-files*
 Files of 64 MiB or more are not loaded: Jot maps them and reads what is on screen, so they open
 at once. They can be edited and saved, but they never wrap, have one cursor, refuse :%s and have no
-autosave or swap file. The line count appears when the background scan finishes. Files that are not
-valid UTF-8 are refused.
+autosave or swap file. The line count appears when the background scan finishes. They are always read as
+UTF-8, whatever they are: bytes that are not show as a sign like �, and are saved as they were.
 
 RUNNING COMMANDS *commands*
 
@@ -579,9 +600,15 @@ These work in a plugin and in your own files:
 	jot.watch(path, fn)              runs a function when a folder or a file changes on the disk: [section 20.6](*plugin-events*)
 	jot.read(path)                   the text of a file, or nil and the reason
 	jot.write(path, text)            writes a file, without asking when there is one already
+	jot.create(path)                 makes a new empty file, or a folder with "src/", and the folders above it
+	jot.rename(from, to)             renames or moves a file or a folder; its open buffers go along
+	jot.delete(path)                 deletes a file, or a folder with everything in it. It does not ask: do that with jot.ask
 	jot.list(path)                   a table with the names in a folder ("src/" is a folder), or nil and the reason
 	jot.window({ ... })              a window of its own: [section 20.7](*plugin-windows*)
 	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched: [section 20.11](*plugin-lists*)
+jot.create, jot.rename and jot.delete fail with an error when it cannot be done, and the first two also when there is something with that name (vim.fn.rename in Neovim overwrites it). pcall catches the error:
+	local ok, err = pcall(jot.rename, "old.txt", "new.txt")
+	if not ok then jot.print(err) end
 jot.opt and jot.color, for the settings and the colors, are in [section 9.2](*config-write*).
 
 20.4 Running programs and waiting *plugin-run*

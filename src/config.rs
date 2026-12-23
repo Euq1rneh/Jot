@@ -27,9 +27,9 @@ const HOST: &str = "jot.host";
 const DISPATCH: &str = "jot.dispatch";            // what the prelude returns: the way into plugins and other later code
 const MAX_RUN: Duration = Duration::from_secs(2);
 pub const TOO_LONG: &str = "it ran for 2 seconds without a pause, and was stopped";
-pub const FLAGS: &[&str] = &["number", "wrap", "cursorline", "cul", "matchbracket", "mb", "showtabs", "splash", "lsp", "lsplog", "autoindent", "ai", "expandtab", "et", "autopair", "ignorecase", "smartcase", "hlsearch", "incsearch", "is", "ligatures"];
+pub const FLAGS: &[&str] = &["number", "wrap", "cursorline", "cul", "matchbracket", "mb", "showtabs", "splash", "lsp", "lsplog", "autoindent", "ai", "expandtab", "et", "autopair", "ignorecase", "smartcase", "hlsearch", "incsearch", "is", "ligatures", "bomb"];
 // the options of :set that can be followed by something
-pub const TAKES_VALUE: &[&str] = &["relativenumber", "rnu", "syntax", "autosave", "swap", "pairs", "caret", "font", "home", "cfontsize", "sfontsize", "termsize", "winborder", "hlcount", "scrolloff", "so", "tabstop", "ts", "shiftwidth", "sw", "softtabstop", "sts"];
+pub const TAKES_VALUE: &[&str] = &["relativenumber", "rnu", "syntax", "autosave", "swap", "pairs", "caret", "font", "home", "cfontsize", "sfontsize", "termsize", "winborder", "hlcount", "scrolloff", "so", "tabstop", "ts", "shiftwidth", "sw", "softtabstop", "sts", "fileformat", "ff", "fileencoding", "fenc"];
 
 // what is asked for ("set", "map", ...) and its two arguments; returns an error, or None
 pub type Host<'a> = &'a mut dyn FnMut(&str, &str, &str) -> Option<String>;

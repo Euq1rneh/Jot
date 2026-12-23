@@ -604,7 +604,7 @@ fn recover_opens_the_copy_of_a_save_that_a_crash_cut_off() {
 	let mut j = new_jot();
 	j.config_dir = dir.join("cfg");
 	j.work_dir = slash_path(&dir);
-	let (copy, head) = j.save_copy(&path);
+	let (copy, head) = j.save_copy(&path, Format::default());
 	fs::write(&copy, format!("{head}the whole\ntext\n")).unwrap();
 	std::thread::sleep(Duration::from_millis(20));
 	fs::write(&path, "the wh").unwrap();                 // what the crash left
@@ -1327,4 +1327,91 @@ fn code_actions_are_listed_picked_completed_and_run() {
 	j.poll_lsp(&wake);
 	assert_eq!(j.cmd, "no code actions here");
 	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn files_keep_their_encoding_until_it_is_set() {
+	let dir = std::env::temp_dir().join("jot_encoding_test");
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	let path = dir.join("a.txt");
+	fs::write(&path, b"S\xe3o\r\n").unwrap();
+	let mut j = new_jot();
+	j.swap = Some(SWAP_DEFAULT);
+	j.config_dir = dir.join("cfg");
+	j.work_dir = slash_path(&dir);
+	let asks = |j: &mut Jot, what: &str| { j.run(&format!(":set {what}?")); j.cmd.clone() };
+	let types = |j: &mut Jot, s: &str| { j.ed.buf.edit(0, 0, s, 0, 0, buffer::EditKind::Other); j.text_changed(); };
+	j.run(":e a.txt");
+	assert!(j.cmd.ends_with("1L, 5B [cp1252]"), "{}", j.cmd);
+	assert_eq!((asks(&mut j, "fenc"), asks(&mut j, "ff"), asks(&mut j, "bomb")), ("fileencoding cp1252".to_owned(), "fileformat dos".to_owned(), "nobomb".to_owned()));
+	types(&mut j, "€");
+	j.run(":w");
+	assert!(j.cmd.ends_with("1L, 6B written"), "{}", j.cmd);
+	assert_eq!(fs::read(&path).unwrap(), b"\x80S\xe3o\r\n");
+
+	// what the encoding does not have is not lost: neither the file nor the text changes
+	types(&mut j, "日");
+	j.run(":w");
+	assert!(j.cmd.starts_with("E: ") && j.cmd.contains("fenc=utf-8") && j.dirty, "{}", j.cmd);
+	assert_eq!(fs::read(&path).unwrap(), b"\x80S\xe3o\r\n");
+	assert_eq!(fs::read_dir(&dir).unwrap().count(), 1 + dir.join("cfg").exists() as usize);
+	j.run(":set fenc=utf-16le ff=unix");
+	assert!(j.dirty && !j.cmd.starts_with("E: "), "{}", j.cmd);
+
+	// a recovery file says what the encoding is
+	j.write_swap(); j.disk.wait();
+	let mut k = new_jot();
+	k.config_dir = dir.join("cfg");
+	k.work_dir = slash_path(&dir);
+	k.run(":recover");
+	assert_eq!((asks(&mut k, "fenc"), asks(&mut k, "bomb"), k.ed.buf.slice_string(0, 99)), ("fileencoding utf-16le".to_owned(), "bomb".to_owned(), "日€São\n".to_owned()));
+
+	j.run(":w");
+	let utf16: Vec<u8> = "\u{feff}日€São\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+	assert_eq!((fs::read(&path).unwrap(), j.dirty), (utf16, false), "{}", j.cmd);
+	j.run(":e!");
+	assert_eq!((asks(&mut j, "fenc"), j.ed.buf.slice_string(0, 99)), ("fileencoding utf-16le".to_owned(), "日€São\n".to_owned()));
+	j.run(":set fenc=utf-8");
+	assert_eq!((asks(&mut j, "bomb"), j.dirty), ("nobomb".to_owned(), true));
+	j.run(":set bomb");
+	j.run(":w");
+	assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}日€São\n");
+
+	// an encoding that is set while autosave writes the file is not saved yet
+	j.run(":set autosave 5");
+	types(&mut j, "x");
+	j.autosave_now();
+	j.run(":set nobomb");
+	j.poll_save(true);
+	assert!(j.dirty);
+
+	for wrong in ["fenc=latin9", "ff=mac", "ff="] {
+		j.run(&format!(":set {wrong}"));
+		assert!(j.cmd.starts_with("E: "), "{wrong}: {}", j.cmd);
+	}
+	j.run(":help");
+	j.run(":set ff=dos");
+	assert!(j.cmd.starts_with("E: "), "{}", j.cmd);
+}
+
+#[test]
+fn fileformat_changes_every_line_ending_in_one_step() {
+	let mut j = new_jot();
+	j.ed.load(Buffer::from_text("one\ntwo\r\nthree"));
+	j.ed.show_at(j.ed.buf.idx_at(2, 3));
+	j.run(":set ff=dos");
+	let state = |j: &Jot| (j.ed.buf.slice_string(0, 99), j.file_format(), j.ed.buf.line_col(j.ed.caret));
+	let dos = ("one\r\ntwo\r\nthree".to_owned(), "dos", (2, 3));
+	assert_eq!((state(&j), j.dirty), (dos.clone(), true));
+	j.ed.buf.undo();
+	assert_eq!((state(&j).0.as_str(), j.file_format()), ("one\ntwo\r\nthree", "unix"));
+	j.ed.buf.redo();
+	assert_eq!((state(&j).0, j.file_format()), (dos.0, "dos"));
+	j.run(":set ff=unix");
+	assert_eq!(state(&j).0, "one\ntwo\nthree");
+	// without a line ending nothing changes but what Enter makes
+	let mut j = new_jot();
+	j.run(":set ff=dos fenc=cp1252");
+	assert_eq!((j.ed.buf.newline(), j.dirty, j.option("ff")), ("\r\n", false, Some("sdos".to_owned())));
 }

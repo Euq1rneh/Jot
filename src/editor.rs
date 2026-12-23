@@ -1005,6 +1005,20 @@ impl Editor {
 		self.changed = true;
 	}
 
+	// :set fileformat: every line gets this ending, as one undo step. Returns whether the text is another one now.
+	pub fn set_crlf(&mut self, crlf: bool) -> bool {
+		let Some(text) = self.buf.with_crlf(crlf) else { return false };
+		let (caret, anchor) = (self.buf.line_col(self.caret), self.buf.line_col(self.anchor));
+		self.extra.clear();
+		self.buf.begin_step();
+		self.replace_range(0, self.buf.len_chars(), &text, EditKind::Other);
+		self.buf.end_step();
+		self.buf.crlf_changed(crlf);
+		self.caret = self.buf.idx_at(caret.0, caret.1);
+		self.anchor = self.buf.idx_at(anchor.0, anchor.1);
+		true
+	}
+
 	fn delete_selection(&mut self) -> bool {
 		match self.selection() {
 			Some((a, b)) => {

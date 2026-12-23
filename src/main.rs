@@ -6,6 +6,8 @@ mod lsp;
 mod buffer;
 mod disk;
 mod editor;
+mod encoding;
+mod files;
 mod folder;
 mod mapped;
 mod panel;
@@ -30,6 +32,7 @@ use buffer::{Buffer, Stamp};
 use disk::Disk;
 use config::migrate;
 use editor::Editor;
+use encoding::{Encoding, Format};
 use panel::Panel;
 use wake::Wake;
 
@@ -112,7 +115,7 @@ const AUTOSAVE_DEFAULT: u64 = 30;                       // :set autosave without
 const AUTOSAVE_RANGE: (u64, u64) = (5, 3600);           // seconds between autosaves
 const SWAP_DEFAULT: u64 = 10;                           // :set swap without a number
 const SWAP_RANGE: (u64, u64) = (2, 300);                // seconds between swap file writes
-const SWAP_MAGIC: &str = "JOTSWAP1";                    // first line of a swap file, then the file's path, then the text
+const SWAP_MAGIC: &str = "JOTSWAP1";                    // first line of a swap file (with Format::tag), then the file's path, then the text
 const SWAP_EXT: &str = "jot-swap";
 
 const GRAMMARS_README: &str = "Language packs for syntax highlighting. One folder per language, dropped in while Jot runs:
@@ -340,7 +343,7 @@ enum Message {
 	Sourced(String),
 	Converted,
 	Written { path: String, lines: usize, bytes: usize },
-	Opened { path: String, lines: usize, bytes: usize },
+	Opened { path: String, lines: usize, bytes: usize, encoding: Encoding },
 	NewFile(String),
 	Folder { path: String, folders: usize, files: usize },
 	OpenedLarge { path: String, bytes: usize },
@@ -574,6 +577,8 @@ fn path_key(path: &Path) -> String {
 }
 
 // a buffer with the tutor or the help page of a plugin
+const LARGE_FORMAT: &str = "E: a large file keeps its encoding and its line endings";
+
 fn is_page(name: &str) -> bool {
 	name == TUTOR_NAME || name.starts_with(HELP_START)
 }
@@ -826,9 +831,10 @@ impl Jot {
 			Message::Converted => format!("your .jot files are Lua files now, edit {SETTINGS_FILE}"),
 			Message::Sourced(path) => format!("Sourced {path} successfully"),
 			Message::Written { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B written"),
-			Message::Opened { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B"),
+			Message::Opened { path, lines, bytes, encoding: Encoding::Utf8 } => format!("\"{path}\" {lines}L, {bytes}B"),
+			Message::Opened { path, lines, bytes, encoding } => format!("\"{path}\" {lines}L, {bytes}B [{}]", encoding.name()),
 			Message::NewFile(path) => format!("\"{path}\" [New File]"),
-			Message::Folder { path, folders, files } => format!("\"{path}\" {folders} folder{}, {files} file{} (Enter opens, Backspace goes up)", if folders == 1 {""} else {"s"}, if files == 1 {""} else {"s"}),
+			Message::Folder { path, folders, files } => format!("\"{path}\" {folders} folder{}, {files} file{} (Enter opens, Backspace goes up, % d R D: new file, new folder, rename, delete)", if folders == 1 {""} else {"s"}, if files == 1 {""} else {"s"}),
 			Message::LoadedLarge { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B (large file: ready)"),
 			Message::OpenedLarge { path, bytes } => format!("\"{path}\" {bytes}B (large file: lines are still being counted, editing starts when that is done)"),
 			Message::SearchCancelled => "search cancelled".to_owned(),
@@ -1162,6 +1168,9 @@ impl Jot {
 			"tabstop" | "ts" => return Some(format!("n{}", self.indent.tabstop)),
 			"shiftwidth" | "sw" => return Some(format!("n{}", self.indent.shiftwidth)),
 			"softtabstop" | "sts" => return Some(format!("n{}", self.indent.softtabstop)),
+			"fileformat" | "ff" => return Some(format!("s{}", self.file_format())),
+			"fileencoding" | "fenc" => return Some(format!("s{}", self.ed.buf.format.encoding.name())),
+			"bomb" => self.ed.buf.format.bom,
 			"autopair" => self.autopair,
 			"ignorecase" => self.ignore_case,
 			"smartcase" => self.smart_case,
@@ -1433,6 +1442,47 @@ impl Jot {
 		})
 	}
 	
+	fn file_format(&self) -> &'static str {
+		if self.ed.buf.newline() == "\r\n" { "dos" } else { "unix" }
+	}
+
+	// The options that say how the current file is written, as in Neovim: they belong to the buffer, and count at the next save.
+	fn set_file_option(&mut self, name: &str, value: &str) {
+		if self.ed.buf.large() {
+			self.cmd = LARGE_FORMAT.to_owned();
+			return;
+		}
+		if self.term().is_some() || self.ed.readonly || is_page(&self.filename) {
+			self.cmd = format!("E: {name} is for files, and this is not one");
+			return;
+		}
+		let old = self.ed.buf.format;
+		let mut new = old;
+		match (name, value) {
+			("fileformat" | "ff", "unix" | "dos") => {
+				if self.ed.set_crlf(value == "dos") {
+					self.text_changed();
+				}
+				return;
+			}
+			("fileformat" | "ff", _) => self.cmd = "E: fileformat is unix (LF) or dos (CRLF)".to_owned(),
+			("bomb", _) if old.encoding == Encoding::Cp1252 => self.cmd = "E: cp1252 has no BOM".to_owned(),
+			("bomb" | "nobomb", _) => new.bom = name == "bomb",
+			_ => match Encoding::parse(value) {
+				// without a BOM nobody can be sure that a file is UTF-16, and with one some programs do not take it for UTF-8
+				Some(e) if e != old.encoding => new = Format { encoding: e, bom: matches!(e, Encoding::Utf16Le | Encoding::Utf16Be) },
+				Some(_) => {}
+				None => self.cmd = "E: fileencoding is utf-8, utf-16le, utf-16be or cp1252".to_owned(),
+			},
+		}
+		if new != old {
+			let changed = !self.pristine();          // else there is nothing to save yet
+			self.ed.buf.format = new;
+			self.dirty |= changed;
+			self.swap_stale |= changed;
+		}
+	}
+
 	fn set(&mut self, arg : &str) {
 		let arg = arg.trim();
 		// as in Neovim, `ts=4 sw=4 et` sets several. "font My Font.ttf" and "syntax python rust" are one option
@@ -1547,6 +1597,11 @@ impl Jot {
 			"autoindent" | "ai" => self.autoindent = true,
 			"noautoindent" | "noai" => self.autoindent = false,
 			"autoindent?" | "ai?" => self.message_log(Message::AutoindentState),
+			"fileformat" | "ff" | "fileencoding" | "fenc" | "bomb" | "nobomb" => self.set_file_option(name, value.trim()),
+			"fileformat?" | "ff?" => self.cmd = format!("fileformat {}", self.file_format()),
+			"fileencoding?" | "fenc?" | "bomb?" if self.ed.buf.large() => self.cmd = LARGE_FORMAT.to_owned(),
+			"fileencoding?" | "fenc?" => self.cmd = format!("fileencoding {}", self.ed.buf.format.encoding.name()),
+			"bomb?" => self.cmd = if self.ed.buf.format.bom { "bomb" } else { "nobomb" }.to_owned(),
 			"autopair" => self.autopair = true,
 			"noautopair" => self.autopair = false,
 			"autopair?" => self.message_log(Message::AutopairState),
@@ -1871,9 +1926,9 @@ impl Jot {
 	
 		// for Buffer::save_in_place: where the safety copy of a save goes, and how it starts. It is a swap file of its own, so
 		// that a save on a thread does not delete what write_swap wrote meanwhile.
-		fn save_copy(&self, path: &Path) -> (PathBuf, String) {
+		fn save_copy(&self, path: &Path, format: Format) -> (PathBuf, String) {
 			let name = path.to_string_lossy().replace('\\', "/");
-			(self.swap_path(&name, 0).with_extension(format!("save.{SWAP_EXT}")), format!("{SWAP_MAGIC}\n{name}\n"))
+			(self.swap_path(&name, 0).with_extension(format!("save.{SWAP_EXT}")), format!("{SWAP_MAGIC}{}\n{name}\n", format.tag()))
 		}
 
 		// write the current buffer's text to its swap file
@@ -1889,7 +1944,7 @@ impl Jot {
 				if let Some(dir) = path.parent() {
 					let _ = fs::create_dir_all(dir);
 				}
-				let data = format!("{SWAP_MAGIC}\n{name}\n{}", text.slice_string(0, text.len_chars()));
+				let data = format!("{SWAP_MAGIC}{}\n{name}\n{}", text.format.tag(), text.slice_string(0, text.len_chars()));
 				let _ = fs::write(&path, data);   // best effort: a swap file is a convenience
 			});
 		}
@@ -1913,7 +1968,7 @@ impl Jot {
 			self.poll_save(true);        // one at a time
 			let (path, text, wake) = (simplify(&self.resolve(&self.filename)), self.ed.buf.snapshot(), self.wake.clone());
 			let mut copy = self.ed.buf.snapshot();
-			let (safe, head) = self.save_copy(&path);
+			let (safe, head) = self.save_copy(&path, copy.format);
 			let (tx, rx) = mpsc::channel();
 			std::thread::spawn(move || {
 				// only a file that is already on disk: `:e newname` and typing must not make the file by itself (:w does)
@@ -1979,6 +2034,8 @@ impl Jot {
 			if e.kind() == io::ErrorKind::NotFound {
 				let parent = full.parent().map(|p| p.display().to_string()).unwrap_or_default();
 				self.error_log(Error::NoSuchFile(parent));
+			} else if e.kind() == io::ErrorKind::InvalidData {
+				self.cmd = format!("E: {e}");              // a character that the encoding does not have
 			} else {
 				self.error_log(Error::FileSystemError(e.to_string()));
 			}
@@ -2013,11 +2070,11 @@ impl Jot {
 			}
 		}
 	
-		// the swap files a crash left behind: (path of the swap file, path of the file it belongs to, text)
-		fn leftover_swaps(&mut self) -> Vec<(PathBuf, String, String)> {
+		// the swap files a crash left behind: (path of the swap file, path of the file it belongs to, its text)
+		fn leftover_swaps(&mut self) -> Vec<(PathBuf, String, Buffer)> {
 			self.disk.wait();
 			let Ok(entries) = fs::read_dir(self.config_dir.join("swap")) else { return Vec::new() };
-			let mut found: Vec<(std::time::SystemTime, PathBuf, String, String)> = Vec::new();
+			let mut found: Vec<(std::time::SystemTime, PathBuf, String, Buffer)> = Vec::new();
 			for e in entries.flatten() {
 				let p = e.path();
 				if p.extension().is_none_or(|x| x != SWAP_EXT) {
@@ -2026,12 +2083,12 @@ impl Jot {
 				let Ok(bytes) = fs::read(&p) else { continue };
 				let text = String::from_utf8_lossy(&bytes).into_owned();
 				let mut parts = text.splitn(3, '\n');
-				if parts.next() != Some(SWAP_MAGIC) {
-					continue;
-				}
+				let Some(format) = parts.next().and_then(|l| l.strip_prefix(SWAP_MAGIC)).and_then(Format::from_tag) else { continue };
 				let (Some(name), Some(body)) = (parts.next(), parts.next()) else { continue };
 				let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-				found.push((when, p.clone(), name.to_owned(), body.to_owned()));
+				let mut buf = Buffer::from_text(body);
+				buf.format = format;
+				found.push((when, p.clone(), name.to_owned(), buf));
 			}
 			found.sort_by(|a, b| b.0.cmp(&a.0));      // newest first
 			found.into_iter().map(|(_, p, n, b)| (p, n, b)).collect()
@@ -2059,13 +2116,14 @@ impl Jot {
 			if swaps.is_empty() {
 				return self.message_log(Message::RecoveryDiscarded(0));
 			}
-			for (p, name, text) in &swaps {
+			let n = swaps.len();
+			for (p, name, buf) in swaps {
 				let mut ed = Editor::new();
-				ed.load(Buffer::from_text(text));
+				ed.load(buf);
 				// a file written after its recovery file was changed by another program: :w must ask first
 				//  a change from before the last recovery write is not noticed, the recovery file does not say what it was based on
-				let saved_at = buffer::stamp(p).map(|s| s.0);
-				ed.buf.disk = buffer::stamp(Path::new(name)).filter(|s| Some(s.0) <= saved_at);
+				let saved_at = buffer::stamp(&p).map(|s| s.0);
+				ed.buf.disk = buffer::stamp(Path::new(&name)).filter(|s| Some(s.0) <= saved_at);
 				let pristine = self.pristine();
 				if pristine {
 					self.ed = ed;
@@ -2076,11 +2134,10 @@ impl Jot {
 				}
 				self.event("open", self.cur);
 				self.write_swap();                       // the recovered text is under this session's protection first,
-				if self.swap_path(&self.filename, self.edit_id) != *p {
-					self.delete_swap(p.clone());         // then the old file can go
+				if self.swap_path(&self.filename, self.edit_id) != p {
+					self.delete_swap(p);         // then the old file can go
 				}
 			}
-			let n = swaps.len();
 			self.cmd = format!("{n} buffer{} recovered, not saved yet", if n == 1 { "" } else { "s" });
 		}
 	
@@ -2251,14 +2308,14 @@ impl Jot {
 			Ok(b) => (b, false),
 			Err(e) if e.kind() == io::ErrorKind::NotFound => (Buffer::new(), true),
 			Err(e) => {
-				// includes "stream did not contain valid UTF-8" for binary files
 				self.error_log(Error::FileSystemError(e.to_string()));
 				return;
 			}
 		};
 
 		let lines = buf.text_lines();
-		let bytes = buf.len_bytes();
+		let bytes = buf.disk.map_or(0, |d| d.1 as usize);      // as it is encoded
+		let encoding = buf.format.encoding;
 
 		self.cancel_search();
 		// a reload, or the empty unnamed buffer you start with, is filled; anything else gets a buffer of its own
@@ -2282,7 +2339,7 @@ impl Jot {
 		} else if new_file {
 			self.message_log(Message::NewFile(path));
 		} else {
-			self.message_log(Message::Opened { path, lines, bytes });
+			self.message_log(Message::Opened { path, lines, bytes, encoding });
 		}
 	}
 
@@ -2306,7 +2363,7 @@ impl Jot {
 
 		self.cancel_search();   // it holds the file open, and Windows cannot replace an open file
 		let before = buffer::stamp(&full);
-		let (safe, head) = self.save_copy(&full);
+		let (safe, head) = self.save_copy(&full, screen.as_ref().unwrap_or(&self.ed.buf).format);
 		let res = screen.as_mut().unwrap_or(&mut self.ed.buf).save_in_place(&full, &safe, &head);
 		let after = buffer::stamp(&full);
 		// a save that failed halfway changed the file too, and that was us, not another program
@@ -2346,7 +2403,7 @@ impl Jot {
 		self.message_log(Message::Written {
 			path,
 			lines: buf.text_lines(),
-			bytes: buf.len_bytes(),
+			bytes: after.map_or(0, |s| s.1 as usize),
 		});
 		true
 	}

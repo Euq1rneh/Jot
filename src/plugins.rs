@@ -692,6 +692,8 @@ impl Jot {
 				let path = self.resolve(a);
 				return std::fs::write(&path, b).err().map(|e| format!("cannot write {}: {e}", path.display()));
 			}
+			"create" | "rename" | "delete" => return self.change_file(what, a, b).err(),
+			"relist" => self.list_again(a, b),
 			"watch" => {
 				let (n, path) = numbered();
 				let path = self.resolve(path);
