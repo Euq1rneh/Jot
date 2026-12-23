@@ -52,6 +52,14 @@ pub struct Change {
 	pub text: String,
 }
 
+// One edit that an undo or redo made: chars a..b of `before` became `added` bytes. The highlighting follows them.
+pub struct Replayed {
+	pub before: Rope,
+	pub a: usize,
+	pub b: usize,
+	pub added: usize,
+}
+
 // What a file looks like from outside: another program that writes to it changes at least one of these.
 pub type Stamp = (SystemTime, u64);     // last change, size
 
@@ -79,6 +87,7 @@ pub struct Buffer {
 	mapped: Option<Mapped>,   // Some: the text lives in the file, and rope is empty (it keeps its own undo history)
 	undo: Vec<Edit>,
 	redo: Vec<Edit>,
+	pub replayed: Vec<Replayed>,   // what the last undo or redo did, in order (a large file: nothing)
 	group_open: bool,         // the next edit may merge into the last undo step
 	crlf: bool,               // the file uses "\r\n", so Enter inserts "\r\n"
 	step: u8,                 // 0: edits stand alone; 1: inside begin_step, no edit yet; 2: inside it, edits are chained
@@ -111,7 +120,7 @@ impl Default for Buffer {
 
 impl Buffer {
 	pub fn new() -> Self {
-		Self { disk: None, rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), group_open: false, crlf: false, step: 0, track: false, changes: Vec::new() }
+		Self { disk: None, rope: Rope::new(), mapped: None, undo: Vec::new(), redo: Vec::new(), replayed: Vec::new(), group_open: false, crlf: false, step: 0, track: false, changes: Vec::new() }
 	}
 
 	pub fn from_text(text: &str) -> Self {
@@ -164,7 +173,7 @@ impl Buffer {
 			return m.save(path, stale);
 		}
 		let Ok(path) = fs::canonicalize(path) else {
-			return self.write_to(File::create(path)?);           // a new file: there is nothing to lose
+			return self.write_to(&File::create(path)?);          // a new file: there is nothing to lose
 		};
 		// through a link the file it points to is replaced, not the link
 		let old = File::options().write(true).open(&path)?.metadata()?;      // a file that may not be written stays as it is
@@ -174,10 +183,10 @@ impl Buffer {
 		let file = match File::create(&tmp) {
 			Ok(f) => f,
 			// the folder takes no new files: the only way is to write the file itself
-			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return self.write_to(File::create(&path)?),
+			Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return self.write_to(&File::create(&path)?),
 			Err(e) => return Err(e),
 		};
-		if let Err(e) = self.write_to(file) {
+		if let Err(e) = self.write_to(&file) {
 			let _ = fs::remove_file(&tmp);
 			return Err(e);
 		}
@@ -185,7 +194,7 @@ impl Buffer {
 			return Ok(());
 		}
 		// it cannot be replaced (on Windows: another program has it open), so write the file itself; the temp file is the safety copy
-		match File::create(&path).and_then(|f| self.write_to(f)) {
+		match File::create(&path).and_then(|f| self.write_to(&f)) {
 			Ok(()) => {
 				let _ = fs::remove_file(&tmp);
 				Ok(())
@@ -194,8 +203,56 @@ impl Buffer {
 		}
 	}
 
+	// Like save, but a file that is already there stays the same file and only its text changes. A file that takes the place
+	// of the old one is a new icon to the Windows desktop, which puts it in the first free spot.
+	// A crash halfway would leave a broken file, so the text first goes to `copy`: a complete recovery file (`head` is how
+	// one starts), which :recover opens. It is deleted once the file is written.
+	// ponytail: a large file still goes through save, in place it would have to be written twice.
+	pub fn save_in_place(&mut self, path: &Path, copy: &Path, head: &str) -> io::Result<()> {
+		if self.mapped.is_some() {
+			return self.save(path);
+		}
+		let Ok(file) = File::options().write(true).open(path) else {
+			return self.save(path);              // a new file, or one that may not be written
+		};
+		let (old, new) = (file.metadata()?.len(), self.rope.len_bytes() as u64);
+		if self.write_copy(copy, head).is_err() {
+			drop(file);
+			return self.save(path);              // no safety copy: the way that does not need one
+		}
+		// the size first: on a full disk this fails while the old text is still whole
+		if let Err(e) = file.set_len(new) {
+			let _ = file.set_len(old);
+			let _ = fs::remove_file(copy);
+			return Err(e);
+		}
+		match self.write_to(&file) {
+			Ok(()) => {
+				let _ = fs::remove_file(copy);
+				Ok(())
+			}
+			Err(e) => Err(io::Error::new(e.kind(), format!("{e} (your text is in {})", copy.display()))),
+		}
+	}
+
+	// under another name until it is complete, so that :recover never finds half a text
+	fn write_copy(&self, copy: &Path, head: &str) -> io::Result<()> {
+		if let Some(dir) = copy.parent() {
+			fs::create_dir_all(dir)?;
+		}
+		let part = copy.with_extension("part");
+		let written = File::create(&part).and_then(|mut f| {
+			f.write_all(head.as_bytes())?;
+			self.write_to(&f)
+		}).and_then(|()| fs::rename(&part, copy));
+		if written.is_err() {
+			let _ = fs::remove_file(&part);
+		}
+		written
+	}
+
 	// the whole text, on the disk when this returns
-	fn write_to(&self, file: File) -> io::Result<()> {
+	fn write_to(&self, file: &File) -> io::Result<()> {
 		let mut w = BufWriter::new(file);
 		self.rope.write_to(&mut w)?;
 		w.flush()?;
@@ -649,10 +706,12 @@ impl Buffer {
 		if let Some(m) = &mut self.mapped {
 			return m.undo();
 		}
+		self.replayed.clear();
 		let mut caret;
 		loop {
 			let e = self.undo.pop()?;
 			let ins = e.inserted.chars().count();
+			self.replayed.push(Replayed { before: self.rope.clone(), a: e.at, b: e.at + ins, added: e.removed.len() });
 			self.record(e.at, ins, &e.removed);
 			if ins > 0 {
 				self.rope.remove(e.at..e.at + ins);
@@ -675,9 +734,11 @@ impl Buffer {
 		if let Some(m) = &mut self.mapped {
 			return m.redo();
 		}
+		self.replayed.clear();
 		let mut e = self.redo.pop()?;
 		let caret = loop {
 			let rem = e.removed.chars().count();
+			self.replayed.push(Replayed { before: self.rope.clone(), a: e.at, b: e.at + rem, added: e.inserted.len() });
 			self.record(e.at, rem, &e.inserted);
 			if rem > 0 {
 				self.rope.remove(e.at..e.at + rem);
@@ -738,14 +799,15 @@ impl Buffer {
 		self.find_until(re, caret, forward, &AtomicBool::new(false))
 	}
 
-	// A frozen copy of a large file's document that can be searched on another thread. None for a rope
-	// (a normal file is searched on the spot, it is small).
-	pub fn snapshot(&self) -> Option<Buffer> {
-		let m = self.mapped.as_ref()?.snapshot();
-		let mut b = Self::new();
-		b.crlf = self.crlf;
-		b.mapped = Some(m);
-		Some(b)
+	// A frozen copy of the text for another thread, without the undo history. It shares the memory of the text, so it is
+	// made in a moment whatever the size.
+	pub fn snapshot(&self) -> Buffer {
+		Self { disk: self.disk, rope: self.rope.clone(), mapped: self.mapped.as_ref().map(Mapped::snapshot), crlf: self.crlf, ..Self::new() }
+	}
+
+	// nothing was edited since the snapshot was made (an edit and its undo count as edits); never true for a large file
+	pub fn same_text(&self, snapshot: &Buffer) -> bool {
+		self.mapped.is_none() && self.rope.is_instance(&snapshot.rope)
 	}
 
 	// `find` that gives up (returning None) as soon as `stop` is set

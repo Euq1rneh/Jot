@@ -29,7 +29,7 @@ const MAX_RUN: Duration = Duration::from_secs(2);
 pub const TOO_LONG: &str = "it ran for 2 seconds without a pause, and was stopped";
 pub const FLAGS: &[&str] = &["number", "wrap", "cursorline", "cul", "matchbracket", "mb", "showtabs", "splash", "lsp", "lsplog", "autoindent", "autopair", "ignorecase", "smartcase", "hlsearch", "incsearch", "is", "ligatures"];
 // the options of :set that can be followed by something
-pub const TAKES_VALUE: &[&str] = &["relativenumber", "rnu", "syntax", "autosave", "swap", "pairs", "caret", "font", "home", "cfontsize", "sfontsize", "termsize", "hlcount", "scrolloff", "so"];
+pub const TAKES_VALUE: &[&str] = &["relativenumber", "rnu", "syntax", "autosave", "swap", "pairs", "caret", "font", "home", "cfontsize", "sfontsize", "termsize", "winborder", "hlcount", "scrolloff", "so"];
 
 // what is asked for ("set", "map", ...) and its two arguments; returns an error, or None
 pub type Host<'a> = &'a mut dyn FnMut(&str, &str, &str) -> Option<String>;

@@ -14,9 +14,12 @@
 // gpui draws a frame only after cx.notify(). Another thread asks for one through Wake.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 use std::net::TcpListener;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -24,7 +27,7 @@ use gpui::{
 	App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler,
 	FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, Modifiers, MouseButton, MouseDownEvent,
 	MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, ScrollEvent, Style, Task, TitlebarOptions, UTF16Selection,
-	Window, WindowBounds, WindowOptions, div, px, relative, size,
+	Window, WindowOptions, div, px, relative, size,
 };
 
 use crate::buffer::Buffer;
@@ -32,11 +35,19 @@ use crate::editor::{self, Editor, EditorStyle, Event, Paint};
 use crate::wake::Wake;
 use crate::{Error, Jot, LANGUAGES_DIR_NAME, Message, Mode, TUTOR_NAME, WHEEL_GAIN, instance, key_label};
 
+mod placement;
 mod terminal;
+mod window;
+use placement::Placement;
 use terminal::{Held, TerminalArea};
 
 pub const DEFAULT_FONT: &str = "Hack";      // comes with Jot, so it looks the same everywhere
 const HACK: &[u8] = include_bytes!("../assets/Hack-Regular.ttf");
+
+enum Typed {
+	Key(String, Modifiers),
+	Text(String),
+}
 
 pub struct JotView {
 	pub jot: Jot,
@@ -47,16 +58,27 @@ pub struct JotView {
 	tabs: ScrollHandle,
 	held: Option<Held>,                      // the mouse button that is down in a terminal
 	resizing: Option<f32>,                   // the edge of the panel is being dragged: where its bottom is
+	typed: VecDeque<Typed>,                  // what was typed while a plugin made Jot stand still
 	in_chord: bool,                          // the last key that went down was a step of a chord
+	placement: Rc<RefCell<Option<Placement>>>,   // where the window is, for the next start
 	wheel_rest: f32,                         // the part of a line the wheel has moved over a terminal
 }
 
 // Open the window and run until it is closed. `server` receives the files of Jots that are started later.
 pub fn open(mut jot: Jot, server: Option<(TcpListener, String)>) {
 	gpui_platform::application().run(move |cx: &mut App| {
-		cx.on_window_closed(|cx, _| cx.quit()).detach();
+		let (placement, config) = (Rc::<RefCell<Option<Placement>>>::default(), jot.config_dir.clone());
+		let (window_bounds, display_id) = placement::load(&config, cx);
+		let last = placement.clone();
+		cx.on_window_closed(move |cx, _| {
+			if let Some(p) = &*last.borrow() {
+				p.save(&config);
+			}
+			cx.quit();
+		}).detach();
 		let options = WindowOptions {
-			window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(800.0), px(600.0)), cx))),
+			window_bounds: Some(window_bounds),
+			display_id,
 			titlebar: Some(TitlebarOptions { title: Some("JoR".into()), ..Default::default() }),
 			app_id: Some("jot".to_owned()),
 			icon: icon(),
@@ -71,7 +93,9 @@ pub fn open(mut jot: Jot, server: Option<(TcpListener, String)>) {
 					instance::serve(listener, token, tx, move || wake.now());
 					jot.inbox = Some(rx);
 				}
-				JotView::new(jot, wake, asked, window, cx)
+				let mut view = JotView::new(jot, wake, asked, window, cx);
+				view.placement = placement;
+				view
 			})
 		});
 		cx.spawn(async move |_| {
@@ -104,15 +128,19 @@ fn family_of(font: &[u8]) -> Option<String> {
 }
 
 impl Jot {
+	fn grammar_for(&mut self, file: &str) -> Option<std::sync::Arc<crate::syntax::Grammar>> {
+		let allowed = self.syntax_on && !file.ends_with('/') && (self.syntax_only.is_empty()
+			|| self.registry.name_for(file).is_some_and(|n| self.syntax_only.contains(&n.to_lowercase())));
+		if allowed { self.registry.for_path(file, &self.wake) } else { None }
+	}
+
 	// everything the editor needs to know from the settings, before it is laid out
 	fn prepare_editor(&mut self) {
-		self.registry.refresh(&self.config_dir.join(LANGUAGES_DIR_NAME), false);   // packs dropped in while running show up
-		let allowed = self.syntax_on && !self.in_folder() && (self.syntax_only.is_empty()
-			|| self.registry.name_for(&self.filename).is_some_and(|n| self.syntax_only.contains(&n.to_lowercase())));
-		let grammar = if allowed { self.registry.for_path(&self.filename) } else { None };
+		self.registry.refresh(&self.config_dir.join(LANGUAGES_DIR_NAME), &self.wake);   // packs dropped in while running show up
+		let grammar = self.grammar_for(&self.filename.clone());
 		self.ed.set_grammar(grammar);
 		self.ed.syntax_palette = self.syntax_on.then_some(self.theme.syntax);
-		if let Some(e) = self.registry.errors.pop() {
+		if self.mode == Mode::Edit && let Some(e) = self.registry.errors.pop() {      // not over a command that is being typed
 			self.cmd = format!("E: syntax: {e}");
 		}
 		self.ed.conceal = self.filename == TUTOR_NAME;      // the tutor's links and anchors are drawn without their markup
@@ -237,8 +265,9 @@ impl Jot {
 		if self.question().is_some() {
 			return;               // it is an answer, not a command
 		}
-		self.build_hits();
-		self.show_hits = false;   // the user typed, so hide the menu until the next Tab
+		self.hits.clear();        // looked up again at the next Tab
+		self.hit_i = None;
+		self.show_hits = false;
 		// typing /pattern or ?pattern: compile it for the live highlight (errors are only shown on Enter)
 		self.preview_re = self.cmd.strip_prefix(['/', '?'])
 			.filter(|p| !p.is_empty())
@@ -284,16 +313,21 @@ impl JotView {
 			this.update(cx, |this, cx| {
 				let j = &mut this.jot;
 				j.take_requests();
-				let stay = j.any_dirty() && !j.close;
-				if stay {
+				j.poll_save(true);
+				if j.any_dirty() && !j.close {
 					j.message_log(Message::UnsavedProgress);
-					cx.notify();
+				} else {
+					j.close = true;
+					if j.may_close() {
+						return true;
+					}
 				}
-				!stay
+				cx.notify();                // when a plugin has something to do first, a later frame closes it (begin_frame)
+				false
 			}).unwrap_or(true)
 		});
 		jot.wake = wake.clone();
-		Self { jot, bar: Editor::new(), focus, wake, alarm: None, tabs: ScrollHandle::new(), held: None, resizing: None, in_chord: false, wheel_rest: 0.0 }
+		Self { jot, bar: Editor::new(), focus, wake, alarm: None, tabs: ScrollHandle::new(), held: None, resizing: None, typed: VecDeque::new(), in_chord: false, placement: Rc::default(), wheel_rest: 0.0 }
 	}
 
 	// one alarm at a time, the earliest: every frame may ask again
@@ -319,27 +353,37 @@ impl JotView {
 	// ---------------------------------------------------------------- frames
 
 	fn begin_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		Placement::update(&mut self.placement.borrow_mut(), window, cx);
 		let j = &mut self.jot;
 		j.take_requests();              // before the tutor's flags are cleared: edits to it never count
 		if j.filename == TUTOR_NAME {
 			j.dirty = false;            // edits to the tutor are never worth a warning, a swap file or an autosave
 			j.swap_stale = false;
 		}
-		if j.open_incoming() {
+		let frozen = j.frozen();             // then nothing but terminals goes on
+		if !frozen && j.open_incoming() {
 			window.activate_window();   //  Windows may only flash the taskbar button instead
 		}
 		j.load_font(cx);
-		j.poll_search(&self.wake);
-		j.tick_saves(&self.wake);
+		if !frozen {
+			j.poll_search();
+			j.tick_saves(&self.wake);
+		}
 		j.ed.readonly = j.output_index() == Some(j.cur) || j.in_folder() || j.full.is_some();   // saved under a name, it is an ordinary file
-		j.poll_shell(&self.wake);
+		if !frozen {
+			j.poll_shell(&self.wake);
+		}
 		if let Some(text) = j.poll_terminals() {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
 		}
-		j.poll_lsp(&self.wake);
+		if !frozen {
+			j.poll_lsp(&self.wake);
+		}
 		j.poll_plugins();
-		if j.close {
-			window.remove_window();     // the code of a plugin ran :q
+		self.type_ahead(cx);
+		let j = &mut self.jot;
+		if j.close && j.may_close() {
+			window.remove_window();
 		}
 
 		// the line count of a large file is done: replace the "still counting" message (unless something else is shown by now)
@@ -360,7 +404,9 @@ impl JotView {
 	// The command bar shows jot.cmd, whoever wrote it. The caret goes to its end while a command is typed; a message is
 	// shown from its start. While Jot waits for the next step of a chord it says so instead, and jot.cmd stays as it is.
 	fn sync_bar(&mut self) {
-		let shown = if self.jot.pending.is_empty() {
+		let shown = if let Some(label) = self.jot.frozen_label() {
+			label
+		} else if self.jot.pending.is_empty() {
 			self.jot.cmd.replace(['\n', '\r'], " ")
 		} else {
 			format!("{} was pressed. Waiting for next chord...", key_label(&self.jot.pending))
@@ -496,7 +542,37 @@ impl JotView {
 
 	// ---------------------------------------------------------------- input
 
+	// A plugin makes Jot stand still: Ctrl+C ends that, other keys come afterwards.
+	fn frozen_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+		let (key, m) = (&ev.keystroke.key, Modifiers { function: false, ..ev.keystroke.modifiers });
+		if key == "c" && m.control && !m.alt {
+			self.typed.clear();
+			self.in_chord = true;               // held down, it does not go on to copy something
+			self.jot.interrupt();
+			self.after_input(window, cx);
+		} else if ev.prefer_character_input || !m.control && !m.alt && !m.platform && (key.chars().count() == 1 || key == "space") {
+			return;                             // a character, it comes back through replace_text_in_range
+		} else {
+			self.typed.push_back(Typed::Key(key.clone(), m));
+		}
+		cx.stop_propagation();
+	}
+
+	fn type_ahead(&mut self, cx: &mut Context<Self>) {
+		while !self.jot.frozen() && !self.jot.close && let Some(typed) = self.typed.pop_front() {
+			match typed {
+				Typed::Key(key, m) => { self.key(&key, m, cx); }
+				Typed::Text(text) => self.send(Event::Text(text), cx),
+			}
+			self.jot.take_requests();
+			self.wake.now();                    // a command may have left something to do
+		}
+	}
+
 	fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+		if self.jot.frozen() {
+			return self.frozen_key(ev, window, cx);
+		}
 		let waiting = !self.jot.pending.is_empty();
 		if ev.is_held && self.in_chord {
 			return cx.stop_propagation();       // a step that is held down is neither the next one nor text
@@ -522,6 +598,9 @@ impl JotView {
 	}
 
 	fn key(&mut self, key: &str, m: Modifiers, cx: &mut Context<Self>) -> bool {
+		if let Some(id) = self.jot.window_keyboard() {
+			return self.window_key(id, key, m, cx);
+		}
 		// these go first: they work everywhere, on any key, also while a program runs
 		if self.jot.chord_key(key, m) {
 			return true;
@@ -614,6 +693,9 @@ impl JotView {
 
 	// to the text, or to the command bar while a command is typed
 	fn send(&mut self, ev: Event, cx: &mut Context<Self>) {
+		if let Some(id) = self.jot.window_keyboard() {
+			return self.window_input(id, ev, cx);
+		}
 		let mut copied = None;
 		if self.jot.mode == Mode::Command {
 			self.sync_bar();
@@ -645,14 +727,25 @@ impl JotView {
 
 	fn after_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.jot.take_requests();
-		if self.jot.close {
+		if self.jot.close && self.jot.may_close() {
 			window.remove_window();
 		}
 		cx.notify();
 	}
 
 	fn active(&mut self) -> &mut Editor {
-		if self.jot.mode == Mode::Command { &mut self.bar } else { &mut self.jot.ed }
+		if self.jot.mode == Mode::Command {
+			return &mut self.bar;
+		}
+		if let Some(i) = self.jot.window_keyboard().and_then(|id| self.jot.plugins.windows.list.iter().position(|w| w.id == id)) {
+			return &mut self.jot.plugins.windows.list[i].ed;
+		}
+		&mut self.jot.ed
+	}
+
+	// the keyboard is for the text: not for the command bar, a terminal or a window of a plugin
+	fn typing_in_text(&self) -> bool {
+		self.jot.mode == Mode::Edit && self.jot.term().is_none() && self.jot.window_keyboard().is_none()
 	}
 }
 
@@ -671,9 +764,10 @@ impl Render for JotView {
 		let bottom = f32::from(window.viewport_size().height) - below;
 		self.measure_panel(width, bottom, status_h, (text_w, text_h));
 		let panel = self.jot.panel.is_visible().then(|| self.render_panel(bottom, status_h, text_h, cx));
+		let windows = self.render_windows(width, bottom, (text_w, text_h), cx);
 		let (j, view) = (&self.jot, cx.entity());
 		let t = &j.theme;
-		div().size_full().flex().flex_col().bg(t.border).font(font).text_color(t.font).whitespace_nowrap()
+		div().relative().size_full().flex().flex_col().bg(t.border).font(font).text_color(t.font).whitespace_nowrap()
 			.track_focus(&self.focus).on_key_down(cx.listener(Self::on_key))
 			.capture_any_mouse_down(cx.listener(|this, _, _, cx| if !this.jot.pending.is_empty() {
 				this.jot.pending.clear();            // a click gives up the chord
@@ -699,6 +793,8 @@ impl Render for JotView {
 					.children(j.question().map(|q| div().flex_none().max_w(relative(0.6)).overflow_hidden().h_full().px(px(4.0)).bg(t.cbackground)
 						.text_size(px(j.cmd_font_px)).line_height(px(cmd_h + 4.0)).child(q.to_owned())))
 					.child(div().flex_1().min_w_0().h_full().child(TextArea { view, bar: true }))))
+			.children(windows)
+			.children(j.frozen().then(|| div().absolute().inset_0().occlude()))      // no mouse either
 	}
 }
 
@@ -714,7 +810,8 @@ impl EntityInputHandler for JotView {
 	}
 
 	fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-		let ed = if self.jot.mode == Mode::Command { &self.bar } else { &self.jot.ed };
+		let window = self.jot.window_keyboard().and_then(|id| self.jot.plugins.windows.list.iter().find(|w| w.id == id));
+		let ed = if self.jot.mode == Mode::Command { &self.bar } else { window.map_or(&self.jot.ed, |w| &w.ed) };
 		(!ed.composing.is_empty()).then(|| 0..ed.composing.encode_utf16().count())
 	}
 
@@ -725,6 +822,9 @@ impl EntityInputHandler for JotView {
 
 	fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
 		self.active().composing.clear();
+		if self.jot.frozen() {
+			return self.typed.push_back(Typed::Text(text.to_owned()));
+		}
 		self.jot.pending.clear();           // text without a key press (an input method, the emoji panel) gives up a chord
 		let caret = (self.jot.ed.caret, self.jot.ed.anchor);
 		self.send(Event::Text(text.to_owned()), cx);
@@ -791,15 +891,16 @@ impl Element for TextArea {
 			}
 			let cell = editor::cell_size(&editor::font_of(&this.jot.font_family, false), this.jot.font_px, window);
 			this.jot.panel.full_size = terminal::cells(bounds, cell);       // for one that is going to be opened here
+			let focused = this.typing_in_text();
 			let re = this.jot.highlight_regex().cloned();   // cloning a Regex is cheap
-			this.jot.ed.show(bounds, &style, re.as_ref(), this.jot.mode == Mode::Edit && this.jot.term().is_none(), now, &this.wake, window)
+			this.jot.ed.show(bounds, &style, re.as_ref(), focused, now, &this.wake, window)
 		});
 		(window.insert_hitbox(bounds, HitboxBehavior::Normal), paint)
 	}
 
 	fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), (hitbox, list): &mut Self::PrepaintState, window: &mut Window, cx: &mut App) {
 		let this = self.view.read(cx);
-		let (bar, focus, active) = (self.bar, this.focus.clone(), if self.bar { this.jot.mode == Mode::Command } else { this.jot.mode == Mode::Edit && this.jot.term().is_none() });
+		let (bar, focus, active) = (self.bar, this.focus.clone(), if self.bar { this.jot.mode == Mode::Command } else { this.typing_in_text() });
 		if active {
 			window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
 		}

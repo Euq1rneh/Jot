@@ -4,6 +4,7 @@ use gpui::{TestAppContext, VisualTestContext, point};
 
 // Jot in a window without a screen
 fn open_test(cx: &mut TestAppContext, jot: Jot) -> (Entity<JotView>, &mut VisualTestContext) {
+	cx.executor().allow_parking();            // threads wake the window
 	let (view, cx) = cx.add_window_view(|window, cx| {
 		let (wake, asked) = Wake::new();
 		JotView::new(jot, wake, asked, window, cx)
@@ -500,7 +501,14 @@ fn open_words(cx: &mut TestAppContext) -> (Entity<JotView>, &mut VisualTestConte
 	open_test(cx, j)
 }
 
+// (once a search that is running has ended)
 fn line(view: &Entity<JotView>, cx: &mut VisualTestContext) -> i32 {
+	for _ in 0..500 {
+		if view.read_with(cx, |v, _| v.jot.search_job.is_none()) { break; }
+		std::thread::sleep(Duration::from_millis(1));
+		view.update(cx, |_, cx| cx.notify());
+		cx.run_until_parked();
+	}
 	view.read_with(cx, |v, _| v.jot.ed.line_col_1based().0)
 }
 
@@ -737,4 +745,457 @@ fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
 	cx.executor().advance_clock(Duration::from_millis(50));
 	cx.run_until_parked();
 	assert!(view.read_with(cx, |v, _| v.jot.close));
+}
+
+// Jot with one plugin
+fn jot_with_plugin(name: &str, code: &str, files: &[(&str, &str)]) -> Jot {
+	let mut all = vec![("settings.lua", "jot.plugin('p')"), ("plugins/p/init.lua", code)];
+	all.extend(files);
+	let dir = std::env::temp_dir().join(name);
+	let _ = fs::remove_dir_all(&dir);
+	for (f, t) in all {
+		fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+		fs::write(dir.join(f), t).unwrap();
+	}
+	let mut j = new_jot();
+	j.work_dir = dir.to_string_lossy().replace('\\', "/");
+	j.config_dir = dir;
+	j.load_config();
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	j
+}
+
+fn windows(view: &Entity<JotView>, cx: &mut VisualTestContext) -> Vec<(u64, String, Option<usize>)> {
+	view.read_with(cx, |v, _| v.jot.plugins.windows.list.iter().map(|w| (w.id, w.text(), w.selected)).collect())
+}
+
+// where a line of a window is
+fn in_window(view: &Entity<JotView>, cx: &mut VisualTestContext, id: u64, row: f32) -> Point<Pixels> {
+	view.read_with(cx, |v, _| {
+		let a = v.jot.plugins.windows.list.iter().find(|w| w.id == id).unwrap().ed.area().unwrap();
+		let h = v.jot.plugins.windows.list.iter().find(|w| w.id == id).unwrap().ed.caret_bounds.size.height;
+		point(a.left() + px(12.0), a.top() + h * (row + 0.5))
+	})
+}
+
+#[gpui::test]
+fn a_plugin_draws_a_menu_that_has_the_keyboard_and_the_mouse(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_menu", "
+		jot.command('menu', function()
+			local w = jot.window({ cols = 20, rows = 3, title = 'Menu' })
+			local said, at = {}, 1
+			while true do
+				w:set({ 'one', 'two', 'three', 'čtyři', 'five' })
+				w:select(at)
+				w:color(4, 1, 2, '#ff0000')
+				w:color(4, 2, 99, 'keyword')
+				w:color(99, 1, nil, 'link')
+				local ev = jot.wait(w)
+				assert(ev.outside or ev.size or ev.window == w)
+				for _, k in ipairs({ 'key', 'click', 'hover', 'wheel', 'size', 'outside' }) do
+					if ev[k] then said[#said + 1] = k .. ' ' .. tostring(ev[k]) .. (ev.line and ':' .. ev.line or '') end
+				end
+				if ev.key == 'down' then at = at + 1 end
+				if ev.key == 'x' then jot.sleep(0.2) end
+				if ev.key == 'enter' then break end
+			end
+			jot.print(table.concat(said, ', '))
+		end)
+		jot.command('early', function() jot.window({}) end)
+		jot.command('fails', function() local w = jot.window({}) w:color(1, 1, 1, 'nocolor') end)
+		jot.command('late', function() local w = jot.window({ cols = 500, rows = 500, x = -4 }) jot.print(w.cols, w.rows, jot.size().cols) w:close() w:close() w:set('') end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	cx.simulate_input("text");
+	run(&view, cx, ":menu");
+	let id = windows(&view, cx)[0].0;
+	cx.simulate_keystrokes("down down down j shift-tab ctrl-k");
+	assert_eq!(windows(&view, cx)[0].2, Some(3));
+	assert!(view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].ed.scroll.y) > 0.0);        // three rows: it had to scroll
+	cx.simulate_input("J ");
+	let p = in_window(&view, cx, id, 0.0);
+	cx.simulate_mouse_move(p, None, Modifiers::none());
+	cx.simulate_mouse_move(point(p.x + px(3.0), p.y), None, Modifiers::none());                 // the same line: nothing new
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_event(ScrollEvent { position: p, delta: gpui::ScrollDelta::Lines(point(0.0, 1.0)), ..Default::default() });
+	cx.simulate_click(point(px(5.0), px(300.0)), Modifiers::none());
+	cx.simulate_resize(size(px(700.0), px(500.0)));
+	cx.simulate_keystrokes("x");
+	cx.simulate_input("ab");                                             // while it sleeps: kept
+	cx.simulate_keystrokes("enter");
+	cx.executor().advance_clock(Duration::from_millis(300));
+	std::thread::sleep(Duration::from_millis(250));
+	view.update(cx, |_, cx| cx.notify());
+	cx.run_until_parked();
+	assert_eq!(cmd(&view, cx), "key down, key down, key down, key j, key shift+tab, key ctrl+k, key J, key space, hover true:2, click 1:2, wheel -1, outside true, size true, key x, key a, key b, key enter");
+	assert!(windows(&view, cx).is_empty());
+	assert_eq!(text(&view, cx), "text");
+	cx.simulate_input("!");                                              // the keyboard is back
+	assert_eq!(text(&view, cx), "text!");
+
+	// Shift+Esc, also while the plugin does something else; an error; a call that ends
+	run(&view, cx, ":menu");
+	cx.simulate_keystrokes("x shift-escape");
+	assert!(windows(&view, cx).is_empty() && view.read_with(cx, |v, _| v.jot.window_keyboard().is_none()));
+	cx.simulate_input("?");
+	assert_eq!(text(&view, cx), "text!?");
+	run(&view, cx, ":early");
+	assert!(windows(&view, cx).is_empty());
+	run(&view, cx, ":fails");
+	assert_eq!((cmd(&view, cx).as_str(), windows(&view, cx).len()), ("E: p/init.lua:23: 'nocolor' is not a color: a name of jot.color, or \"#282a36\"", 0));
+	run(&view, cx, ":late");
+	assert_eq!(cmd(&view, cx), "E: p/init.lua:24: this window is closed");
+}
+
+#[gpui::test]
+fn a_window_has_margins_padding_and_places_for_its_content(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_box", "
+		local function show(w) jot.wait(w) end
+		jot.command('box', function()
+			local w = jot.window({ x = 5, y = 2, cols = 20, rows = 5, gap = 1, margin = 2, padding = { 1, 3 } })
+			w:set({ 'one', 'two' })
+			w:put(3, 'right', 'Čabc', 'keyword')
+			w:put(3, 2, 'x')
+			w:put(1, 'center', 'mid')
+			w:put(2, 2, { 'WO', 'y' })
+			w:select(2)
+			local ev = jot.wait(w)
+			w:move({ padding = 0 })
+			local at = ev.line
+			ev = jot.wait(w)
+			jot.print(at, ev.line, w:text():gsub('\\n', '|'))
+		end)
+		jot.command('big', function()
+			local w = jot.window({ cols = 999, rows = 999, margin = 3 })
+			local v = jot.window({ cols = 999, rows = 999, margin = 5000, padding = { left = 2 } })
+			local s = jot.size()
+			jot.print(s.cols - w.cols, s.rows - w.rows, s.cols - v.cols, s.rows - v.rows)
+		end)
+		jot.command('colors', function()
+			local w = jot.window({})
+			w:set('abcdef')
+			w:color(1, 1, 6, 'keyword')
+			w:put(1, 3, 'Č', 'link')
+			jot.wait(w)
+		end)
+		jot.command('bad', function() jot.window({}):put(1, 'left', 'x') end)
+		jot.command('bad2', function() jot.window({ margin = 'x' }) end)
+		jot.command('bad3', function() jot.window({}):put(1, 1, 'x', 'nocolor') end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":box");
+	let (id, text, selected) = windows(&view, cx)[0].clone();
+	assert_eq!((text.as_str(), selected), ("one     mid\ntWO\n yx             Čabc".replace("yx", "y ").as_str(), Some(2)));
+	let place = |view: &Entity<JotView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		let p = v.jot.plugins.place(&v.jot.plugins.windows.list[0]);
+		(p.x, p.y, p.cols, p.rows, p.padding)
+	});
+	assert_eq!(place(&view, cx), (10, 5, 20, 5, [1, 3, 1, 3]));          // 5 + 2 + 3, 2 + 2 + 1
+	let p = in_window(&view, cx, id, 2.0);
+	cx.simulate_click(p, Modifiers::none());
+	assert_eq!(place(&view, cx), (7, 4, 20, 5, [0; 4]));
+	let p = in_window(&view, cx, id, 1.0);                               // a gap is no line
+	cx.simulate_click(p, Modifiers::none());
+	assert!(cmd(&view, cx).starts_with("2 nil one     mid|tWO| y "), "{}", cmd(&view, cx));
+	run(&view, cx, ":big");
+	assert_eq!(cmd(&view, cx), "8 8 4 2");
+	run(&view, cx, ":colors");
+	view.read_with(cx, |v, _| {
+		let c: Vec<_> = v.jot.plugins.windows.list[0].ed.colors.iter().map(|c| (c.0, c.1, c.2)).collect();
+		assert_eq!(c, [(0, 0, 2), (0, 4, 7), (0, 2, 4)]);
+	});
+	cx.simulate_keystrokes("shift-escape");
+	for (c, want) in [("bad", "usage: w:put"), ("bad2", "usage: jot.window"), ("bad3", "'nocolor' is not a color")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+}
+
+#[gpui::test]
+fn a_window_has_a_border_and_colors_of_its_own(cx: &mut TestAppContext) {
+	use crate::plugins::windows::Border;
+	let j = jot_with_plugin("jot_window_look", "
+		jot.color.windowborder = '#0000ff'
+		jot.command('plain', function() jot.wait(jot.window({ x = 0, y = 0, cols = 999 })) end)
+		jot.command('own', function()
+			local w = jot.window({ x = 0, y = 0, cols = 999, border = 'none', title = 'T', title_pos = 'center', colors = { background = '#111111', border = '#ff0000', selected = 'link' } })
+			jot.wait(w)
+			w:move({ border = 'double', colors = { border = 'default', font = '#00ff00' } })
+			jot.wait(w)
+		end)
+		jot.command('bad1', function() jot.window({ border = 'wavy' }) end)
+		jot.command('bad2', function() jot.window({ colors = { text = '#ff0000' } }) end)
+		jot.command('bad3', function() jot.window({ colors = { font = 'nocolor' } }) end)
+		jot.command('bad4', function() jot.window({ title_pos = 'top' }) end)
+		jot.command('left', function() pcall(jot.window, { border = 'wavy' }) jot.wait(jot.window({})) end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	let hex = |s: &str| crate::parse_hex(s).unwrap();
+	// the border, its room at the left, and the colors
+	let look = |view: &Entity<JotView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		let (p, w) = (&v.jot.plugins, &v.jot.plugins.windows.list[0]);
+		(p.border(w), p.place(w).x, v.jot.theme.window_colors(&w.colors))
+	});
+	run(&view, cx, ":plain");
+	let t = view.read_with(cx, |v, _| (v.jot.theme.background, v.jot.theme.font, v.jot.theme.selection));
+	let (border, x, c) = look(&view, cx);
+	assert_eq!((border, x, c[0], c[1], c[2], c[4]), (Border::Rounded, 1, t.0, t.1, hex("#0000ff"), t.2));
+	cx.simulate_keystrokes("x");
+	run(&view, cx, ":set winborder single");
+	run(&view, cx, ":plain");
+	assert_eq!(look(&view, cx).0, Border::Single);
+	cx.simulate_keystrokes("x");
+
+	run(&view, cx, ":own");
+	let (border, x, c) = look(&view, cx);
+	assert_eq!((border, x, c[0], c[2], c[4]), (Border::None, 0, hex("#111111"), hex("#ff0000"), hex("#0088ff")));
+	let all = view.read_with(cx, |v, _| (v.jot.plugins.place(&v.jot.plugins.windows.list[0]).cols, v.jot.plugins.size().0));
+	assert_eq!(all.0, all.1);
+	cx.simulate_keystrokes("x");
+	let (border, x, c) = look(&view, cx);
+	assert_eq!((border, x, c[0], c[1], c[2]), (Border::Double, 1, hex("#111111"), hex("#00ff00"), hex("#0000ff")));
+	cx.simulate_keystrokes("x");
+	for (c, want) in [("bad1", "'wavy' is not a border"), ("bad2", "no color 'text'"), ("bad3", "'nocolor' is not a color"), ("bad4", "title_pos can be")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+	run(&view, cx, ":left");
+	assert_eq!(windows(&view, cx).len(), 1);                             // the wrong one is not left behind
+	cx.simulate_keystrokes("x");
+	run(&view, cx, ":set winborder x");
+	assert!(cmd(&view, cx).starts_with("E:"));
+	run(&view, cx, ":color windowborder default");
+	assert!(view.read_with(cx, |v, _| v.jot.theme.window == [None; 5]));
+}
+
+#[gpui::test]
+fn a_window_can_be_in_another_one(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_parent", "
+		jot.command('panes', function()
+			local outer = jot.window({ x = 10, y = 5, cols = 30, rows = 9 })
+			local left = jot.window({ parent = outer, x = 1, y = 1, cols = 8, rows = 99, margin = 1 })
+			local right = jot.window({ parent = outer, cols = 10, rows = 3 })
+			local deep = jot.window({ parent = right, x = 99, y = 99, cols = 2, rows = 1 })
+			jot.wait(outer)
+			outer:move({ x = 12 })
+			jot.wait(outer)
+			right:close()
+			jot.wait(outer)
+			outer:close()
+			jot.print(pcall(jot.window, { parent = outer }))
+		end)
+		jot.command('bad', function() jot.window({ parent = 3 }) end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	let places = |view: &Entity<JotView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		let p = &v.jot.plugins;
+		p.windows.list.iter().map(|w| p.place(w)).map(|p| (p.x, p.y, p.cols, p.rows)).collect::<Vec<_>>()
+	});
+	run(&view, cx, ":panes");
+	assert_eq!(places(&view, cx), [(10, 5, 30, 9), (12, 7, 8, 5), (20, 8, 10, 3), (27, 9, 2, 1)]);
+	cx.simulate_keystrokes("x");
+	assert_eq!(places(&view, cx), [(12, 5, 30, 9), (14, 7, 8, 5), (22, 8, 10, 3), (29, 9, 2, 1)]);
+	cx.simulate_keystrokes("x");
+	assert_eq!(places(&view, cx).len(), 2);
+	cx.simulate_keystrokes("x");
+	assert!(places(&view, cx).is_empty() && cmd(&view, cx).ends_with("the parent window is closed"), "{}", cmd(&view, cx));
+	run(&view, cx, ":bad");
+	assert!(cmd(&view, cx).contains("usage: jot.window"), "{}", cmd(&view, cx));
+}
+
+#[gpui::test]
+fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
+	let Ok(finder) = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/finder/init.lua")) else { return };
+	let mut j = jot_with_plugin("jot_find", "
+		jot.command('from', function()
+			local item = require('finder').pick('Fruit', jot.lines({ 'apple', 'banana', 'cherry' }), 'an')
+			jot.print(item and item.n .. item.text)
+		end)
+		jot.command('gone', function() local l = jot.lines('a') kept = l end)
+		jot.command('use', function() kept:count() end)
+		jot.command('nowhere', function() jot.files({ cwd = 'nope' }) end)",
+		&[("plugins/finder/init.lua", &finder), ("src/main.rs", "fn main() {}\n"), ("src/deep/other.rs", "// other\n"), (".hidden/main.rs", ""), ("out/main.rs", ""), (".ignore", "out\n")]);
+	j.wake = Wake::default();                        // the tests do not allow it from other threads
+	let (view, cx) = open_test(cx, j);
+	// frames, until it is so
+	let until = |view: &Entity<JotView>, cx: &mut VisualTestContext, what: &dyn Fn(&JotView) -> bool| {
+		for _ in 0..500 {
+			view.update(cx, |_, cx| cx.notify());
+			cx.run_until_parked();
+			if view.read_with(cx, |v, _| what(v)) {
+				return;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		panic!("it did not happen: {:?} {}", windows(view, cx), cmd(view, cx));
+	};
+	// the windows: background, results, prompt, input, preview
+	let count = |v: &JotView| v.jot.plugins.windows.list.get(2).map(|w| w.text().trim_start_matches(['>', ' ']).to_owned()).unwrap_or_default();
+	cx.simulate_resize(size(px(1400.0), px(800.0)));
+	run(&view, cx, ":find");
+	until(&view, cx, &|v| count(v) == "11 / 11");
+	cx.simulate_input("main");
+	until(&view, cx, &|v| count(v) == "1 / 11");
+	let all = windows(&view, cx);
+	let rows = all[1].1.lines().count();                                 // the best one is in the last row, at the prompt
+	assert_eq!((all[1].1.trim_start_matches('\n'), all[1].2), ("> src/main.rs", Some(rows - 1)));
+	until(&view, cx, &|v| v.jot.plugins.windows.list[4].text() == "fn main() {}\n");
+	cx.simulate_keystrokes("backspace backspace backspace backspace o t h enter");       // Enter before the results are there
+	until(&view, cx, &|v| v.jot.plugins.windows.list.is_empty());
+	assert_eq!(text(&view, cx), "// other\n");
+	assert!(view.read_with(cx, |v, _| v.jot.plugins.windows.lists.is_empty()));
+
+	run(&view, cx, ":from");
+	until(&view, cx, &|v| count(v) == "1 / 3");
+	cx.simulate_keystrokes("enter");
+	assert_eq!(cmd(&view, cx), "2banana");
+	run(&view, cx, ":gone");
+	run(&view, cx, ":use");
+	assert_eq!(cmd(&view, cx), "E: p/init.lua:7: this list is gone, the call that made it has ended");
+	run(&view, cx, ":nowhere");
+	assert!(cmd(&view, cx).starts_with("E: p/init.lua:8: there is no folder "), "{}", cmd(&view, cx));
+}
+
+#[gpui::test]
+fn grep_goes_to_a_line_of_the_project(cx: &mut TestAppContext) {
+	let read = |name: &str| fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).ok();
+	let (Some(finder), Some(grep)) = (read("plugins/finder/init.lua"), read("plugins/grep/init.lua")) else { return };
+	let long = format!("{}\n\tlet {} = word();\n", "\n".repeat(98), "x".repeat(300));
+	let mut j = jot_with_plugin("jot_grep_view", "
+		jot.command('first', function()
+			local list, w = jot.grep({ cwd = 'src' }), jot.window({ rows = 1 })
+			list:query('WORD')
+			repeat jot.wait(w, list) until list:done()
+			local i = list:items(1, 1)[1]
+			jot.print(i.text .. '|' .. i.path:sub(-9) .. '|' .. i.line .. '|' .. i.col .. '|' .. i.matches[1][1] .. '-' .. i.matches[1][2] .. '|' .. table.concat({ list:count() }, '/'))
+		end)
+		jot.command('usage', function() jot.grep(1) end)",
+		&[("plugins/finder/init.lua", &finder), ("plugins/grep/init.lua", &grep), ("src/a.rs", "one\n  a word( here\n"), ("src/b.rs", &long), ("out/c.rs", "word"), (".ignore", "out\n")]);
+	j.wake = Wake::default();
+	j.run(":set ignorecase");
+	let (view, cx) = open_test(cx, j);
+	let until = |view: &Entity<JotView>, cx: &mut VisualTestContext, what: &dyn Fn(&JotView) -> bool| {
+		for _ in 0..500 {
+			view.update(cx, |_, cx| cx.notify());
+			cx.run_until_parked();
+			if view.read_with(cx, |v, _| what(v)) {
+				return;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		panic!("it did not happen: {:?} {}", windows(view, cx), cmd(view, cx));
+	};
+	cx.simulate_resize(size(px(1400.0), px(800.0)));
+	run(&view, cx, ":first");
+	until(&view, cx, &|v| v.jot.plugins.windows.list.is_empty());
+	assert_eq!(cmd(&view, cx), "a.rs:2: a word( here|/src/a.rs|2|5|11-14|2/2");
+	run(&view, cx, ":usage");
+	assert!(cmd(&view, cx).starts_with("E: p/init.lua:9: usage: jot.grep()"), "{}", cmd(&view, cx));
+
+	run(&view, cx, ":grep word\\(");
+	until(&view, cx, &|v| v.jot.plugins.windows.list.get(1).is_some_and(|w| w.text().contains("> src/a.rs:2: a word( here")));
+	let all = windows(&view, cx);
+	assert!(all[1].1.contains("  src/b.rs:100: let xxx") && all[1].1.contains('…'), "{}", all[1].1);
+	cx.simulate_keystrokes("up");
+	until(&view, cx, &|v| v.jot.plugins.windows.list[4].selected == Some(99) && v.jot.plugins.windows.list[4].text().starts_with("\n\n"));
+	cx.simulate_keystrokes("enter");
+	until(&view, cx, &|v| v.jot.plugins.windows.list.is_empty());
+	assert_eq!(view.read_with(cx, |v, _| v.jot.filename.ends_with("b.rs")), true);
+	assert_eq!(view.read_with(cx, |v, _| v.jot.ed.line_col_1based()), (100, 309));
+}
+
+// the example of the tutor
+#[gpui::test]
+fn the_menu_of_the_tutor_works(cx: &mut TestAppContext) {
+	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let start = tutor.find("\tjot.command(\"fruit\"").unwrap();
+	let end = start + tutor[start..].find("\n\tend)\n").unwrap() + 6;
+	let j = jot_with_plugin("jot_window_tutor", &tutor[start..end], &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":fruit");
+	cx.simulate_keystrokes("down down down up enter");
+	assert_eq!(text(&view, cx), "banana");
+	run(&view, cx, ":fruit");
+	let id = windows(&view, cx)[0].0;
+	let p = in_window(&view, cx, id, 2.0);
+	cx.simulate_click(p, Modifiers::none());
+	assert_eq!((text(&view, cx).as_str(), windows(&view, cx).len()), ("bananacherry", 0));
+}
+
+#[gpui::test]
+fn the_pick_plugin_finds_a_file(cx: &mut TestAppContext) {
+	let Ok(pick) = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pick/init.lua")) else { return };
+	let j = jot_with_plugin("jot_window_pick", &pick, &[("d/one.txt", "1\n2\n"), ("d/other.txt", "hello\n"), ("d/sub/deep.txt", "deep\n"), ("d/bin", "x")]);
+	fs::write(j.config_dir.join("d/bin"), [0xffu8, 0xfe, 0]).unwrap();
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":pick d");
+	let w = windows(&view, cx);
+	assert_eq!((w[1].1.as_str(), w[1].2), ("bin\none.txt\nother.txt\nsub/", Some(0)), "{}", cmd(&view, cx));
+	assert!(w[2].1.starts_with("cannot show "), "{}", w[2].1);
+	cx.simulate_input("otx");
+	cx.simulate_keystrokes("backspace");
+	cx.simulate_input("h");
+	assert_eq!(view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].text()), "oth");
+	assert_eq!(windows(&view, cx)[1..].iter().map(|w| w.1.as_str()).collect::<Vec<_>>(), ["other.txt", "hello\n"]);
+	cx.simulate_keystrokes("secondary-a");
+	cx.write_to_clipboard(ClipboardItem::new_string("deep\n".to_owned()));
+	cx.simulate_keystrokes("secondary-v");
+	assert_eq!(windows(&view, cx)[1].1, "");
+	cx.simulate_keystrokes("secondary-a backspace up down down down enter");
+	assert_eq!(windows(&view, cx)[1].1, "deep.txt");
+	cx.simulate_keystrokes("alt-up");
+	assert!(windows(&view, cx)[1].1.starts_with("bin\n"));
+	let id = windows(&view, cx)[1].0;
+	let p = in_window(&view, cx, id, 1.0);
+	cx.simulate_click(p, Modifiers::none());
+	assert!(windows(&view, cx).is_empty());
+	assert_eq!(text(&view, cx), "1\n2\n");
+}
+
+#[gpui::test]
+#[cfg(unix)]
+fn ctrl_c_ends_a_wait_and_other_keys_come_after_it(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_frozen_test", "
+		jot.command('short', function() jot.run({ 'sleep', '0.2' }, { wait = true }) jot.buf():insert('[done]') end)
+		jot.command('long', function() jot.run({ 'sleep', '60' }, { wait = true }) end)
+		jot.on('quit', function() jot.write('quit.txt', 'x') jot.run({ 'sleep', '0.2' }, { wait = true }) jot.write('quit.txt', 'end') end)", &[]);
+	let log = j.config_dir.join("quit.txt");
+	let (view, cx) = open_test(cx, j);
+	view.update(cx, |v, _| v.jot.wake = Wake::default());                  // gpui's tests allow no other threads
+	let thawed = |cx: &mut VisualTestContext| for _ in 0..200 {
+		if !view.read_with(cx, |v, _| v.jot.frozen()) {
+			return cx.run_until_parked();
+		}
+		std::thread::sleep(Duration::from_millis(5));
+		view.update(cx, |_, cx| cx.notify());
+		cx.run_until_parked();
+	};
+	run(&view, cx, ":short");
+	cx.simulate_input("ab");
+	cx.simulate_keystrokes("left");
+	cx.simulate_input("c");
+	cx.simulate_click(point(px(300.0), px(200.0)), Modifiers::none());
+	assert_eq!(text(&view, cx), "");
+	thawed(cx);
+	assert_eq!(text(&view, cx), "[done]acb");
+	cx.simulate_keystrokes("secondary-a");
+	cx.write_to_clipboard(ClipboardItem::new_string("mine".to_owned()));
+	run(&view, cx, ":long");
+	cx.simulate_input("lost");
+	cx.simulate_keystrokes("ctrl-c");
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("E: p: interrupted", "[done]acb"));
+	assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("mine"));
+	cx.simulate_keystrokes("ctrl-c");                                      // it copies again
+	assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("[done]acb"));
+	// the close button: refused, no event; then the code that asked for time gets it
+	assert!(!cx.simulate_close() && !log.exists());
+	view.update(cx, |v, _| v.jot.dirty = false);
+	assert!(!cx.simulate_close());
+	assert_eq!(fs::read_to_string(&log).unwrap(), "x");
+	for _ in 0..200 {
+		std::thread::sleep(Duration::from_millis(5));
+		if fs::read_to_string(&log).unwrap() == "end" || cx.windows().is_empty() {
+			break;
+		}
+		let _ = view.update(cx, |_, cx| cx.notify());
+		cx.run_until_parked();
+	}
+	assert_eq!(fs::read_to_string(&log).unwrap(), "end");
+	assert!(cx.windows().is_empty());
 }

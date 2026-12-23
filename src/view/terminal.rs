@@ -70,7 +70,7 @@ fn button(b: MouseButton) -> Option<u8> {
 impl JotView {
 	// the terminal that has the keyboard
 	pub fn typing_in(&self) -> Option<&Terminal> {
-		self.jot.term().filter(|_| self.jot.mode == Mode::Edit)
+		self.jot.term().filter(|_| self.jot.mode == Mode::Edit && self.jot.window_keyboard().is_none())
 	}
 
 	// Ctrl+Shift+arrows: from the text down to the terminals, from one to the next, and back up

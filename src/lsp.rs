@@ -13,8 +13,9 @@
 // .git, Cargo.toml, ... as its root. Only text held in a rope is followed: a memory-mapped large file never is.
 //
 // Everything is asynchronous, the UI thread never waits for a server (only at exit, at most STOP_WAIT):
-//   - a reader thread turns the server's output into Values on a channel, `poll` hands them to the UI as Events
-//   - a writer thread owns the server's stdin, so a busy server cannot block a keystroke
+//   - a reader thread parses the server's output and makes Events of the long answers (thousands of completions or
+//     diagnostics), `poll` hands them to the UI
+//   - a writer thread makes the JSON of the edits and owns the server's stdin, so a busy server cannot block a keystroke
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
@@ -44,6 +45,7 @@ pub const LSP_DIR: &str = "lsp";       // in Jot's folder: the servers can live 
 const LISTEN_WAIT: Duration = Duration::from_secs(15);   // how long a server that listens on a socket gets to start listening
 const STOP_WAIT: Duration = Duration::from_millis(400);   // how long a server gets to exit by itself before it is killed
 const MAX_ITEMS: usize = 100_000;                        // of one completion answer: Godot sends thousands (every class and function), the typed word narrows them (Completion in editor.rs)
+const MAX_DIAGNOSTICS: usize = 5000;                     // more than this many of a file are not kept: a server with 50000 of them is not helped by more
 const MAX_FRAME: usize = 256 << 20;                       // a message bigger than this is not a server
 const ROOT_MARKERS: &[&str] = &[".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pom.xml", "CMakeLists.txt", "compile_commands.json", "project.godot"];
 
@@ -67,11 +69,28 @@ pub struct RawDiag {
 
 // one entry of a completion answer
 pub struct CompItem {
-	pub label: String,
+	pub label: String,       // what the list shows
 	pub insert: String,      // what replaces the word typed so far
-	pub filter: String,
-	pub kind: u8,            // the server's CompletionItemKind
-	pub snippet: bool,       // insert is in snippet syntax ($1, ${2:name}, $0)
+	pub filter: String,      // what the typed letters are compared with
+	pub lower: String,       // ... in lowercase
+	pub snippet: bool,       // insert is a snippet: $1, ${2:name}, $0 (see parse_snippet in editor.rs)
+	pub kind: char,          // f function, v variable, p field or property, c constant, t type, m module, k keyword...
+}
+
+// the letter the list shows before an entry, for a CompletionItemKind
+fn comp_kind(kind: u64) -> char {
+	match kind {
+		2 | 3 | 4 => 'f',      // method, function, constructor
+		5 | 10 => 'p',         // field, property
+		6 => 'v',
+		7 | 8 | 22 | 25 => 't',   // class, interface, struct, type parameter
+		9 => 'm',
+		13 | 20 => 'e',        // enum, enum member
+		14 => 'k',
+		15 => 's',
+		21 => 'c',
+		_ => '-',
+	}
 }
 
 pub struct RawEdit {
@@ -81,7 +100,7 @@ pub struct RawEdit {
 }
 
 pub enum Event {
-	Diagnostics { path: String, list: Vec<RawDiag> },
+	Diagnostics { path: String, list: Vec<RawDiag> },     // in the order of the text
 	Definition(Vec<Loc>),
 	Hover { text: String, full: bool },
 	Format { path: String, version: i64, edits: Vec<RawEdit> },
@@ -104,6 +123,20 @@ enum Pending {
 	Hover { full: bool },
 	Format { path: String, version: i64 },
 	Completion { seq: u64 },
+}
+
+type Asked = Arc<Mutex<HashMap<u64, Pending>>>;      // what was asked and not answered yet, by request id
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// what the reader thread hands to `poll`
+enum Said {
+	Event(Event),
+	Diagnostics { path: String, version: Option<i64>, list: Vec<RawDiag> },
+	Msg(Value),           // everything else, which is short
+	Ended(String),        // the server is gone, with the last thing it said on stderr
 }
 
 // ---------------------------------------------------------------- the wire
@@ -157,18 +190,36 @@ pub enum Out {
 	Body(String),
 	Open { uri: String, lang: String, version: i64, text: Rope },
 	Whole { uri: String, version: i64, text: Rope },          // didChange with the whole text
+	Edits { uri: String, version: i64, changes: Vec<Change> },     // didChange with what was typed
+	LooseRust { path: String, detached: Arc<Mutex<Vec<String>>> },  // about to be opened: does it belong to a Cargo project?
 	Save { uri: String, text: Rope },                         // didSave with the text
 }
 
 impl Out {
-	pub fn body(self) -> String {
+	// None: there is nothing to send after all
+	pub fn body(self) -> Option<String> {
 		let note = |method: &str, params: Value| json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
-		match self {
+		Some(match self {
 			Out::Body(b) => b,
+			Out::Edits { uri, version, changes } => {
+				let content: Vec<Value> = changes.iter().map(change_json).collect();
+				note("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": content}))
+			}
+			Out::LooseRust { path, detached } => {
+				if !rust_alone(&path) {
+					return None;
+				}
+				// rust-analyzer only analyses such a file when it is named in its detachedFiles setting
+				let mut all = locked(&detached);
+				if !all.contains(&path) {
+					all.push(path);
+				}
+				note("workspace/didChangeConfiguration", json!({"settings": {"rust-analyzer": {"detachedFiles": *all}}}))
+			}
 			Out::Open { uri, lang, version, text } => note("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang, "version": version, "text": text.to_string()}})),
 			Out::Whole { uri, version, text } => note("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text.to_string()}]})),
 			Out::Save { uri, text } => note("textDocument/didSave", json!({"textDocument": {"uri": uri}, "text": text.to_string()})),
-		}
+		})
 	}
 }
 
@@ -285,19 +336,18 @@ fn windows_line(cmd: &str) -> String {
 struct Server {
 	child: Option<Child>,
 	tx: Option<Sender<Out>>,           // for the writer thread
-	rx: Receiver<Value>,               // what the reader thread got
+	rx: Receiver<Said>,                // what the reader thread got
 	next_id: u64,
 	ready: bool,                       // initialize was answered
 	sync: u8,                          // textDocumentSync: 0 none, 1 whole text, 2 incremental
 	save: bool,                        // wants didSave
 	save_text: bool,                   // ... with the text in it
 	root: String,                      // uri
-	pending: HashMap<u64, Pending>,
+	pending: Asked,
 	name: String,                      // first word of the command, for messages
 	stopped: bool,
-	tail: Arc<Tail>,
 	log: Arc<Log>,                     // the last messages in both directions, for :lsp log
-	detached: Vec<String>,             // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
+	detached: Arc<Mutex<Vec<String>>>, // rust files that belong to no Cargo project: rust-analyzer is told to take them on their own
 }
 
 impl Server {
@@ -373,7 +423,7 @@ impl Server {
 		let wlog = log.clone();
 		std::thread::spawn(move || {
 			for out in wrx {
-				let body = out.body();
+				let Some(body) = out.body() else { continue };
 				wlog.add("->", &Log::brief(&body));
 				if w.write_all(frame(&body).as_bytes()).and_then(|_| w.flush()).is_err() {
 					break;
@@ -385,6 +435,8 @@ impl Server {
 		});
 		let (rtx, rx) = mpsc::channel();
 		let rlog = log.clone();
+		let pending = Asked::default();
+		let asked = pending.clone();
 		std::thread::spawn(move || {
 			let wake = || {
 				if let Some(c) = &ctx {
@@ -393,23 +445,23 @@ impl Server {
 			};
 			read_frames(BufReader::new(r), |v| {
 				rlog.add_value("<-", &v);
-				let ok = rtx.send(v).is_ok();
+				let ok = rtx.send(digest(v, &asked)).is_ok();
 				wake();
 				ok
 			});
-			drop(rtx);
+			let _ = rtx.send(Said::Ended(tail.last_words()));
 			wake();                      // so the UI notices that the server is gone
 		});
 		let mut s = Self::new(child, tx, rx, name);
-		s.tail = tail;
+		s.pending = pending;
 		s.log = log;
 		Ok(s)
 	}
 
-	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Value>, name: String) -> Self {
+	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Said>, name: String) -> Self {
 		Self {
 			child, tx: Some(tx), rx, next_id: 1, ready: false, sync: 2, save: false, save_text: false,
-			root: String::new(), pending: HashMap::new(), name, stopped: false, tail: Arc::default(), log: Arc::default(), detached: Vec::new(),
+			root: String::new(), pending: Asked::default(), name, stopped: false, log: Arc::default(), detached: Arc::default(),
 		}
 	}
 
@@ -432,7 +484,7 @@ impl Server {
 	fn request(&mut self, method: &str, params: Value, p: Pending) {
 		let id = self.next_id;
 		self.next_id += 1;
-		self.pending.insert(id, p);
+		locked(&self.pending).insert(id, p);
 		self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
 	}
 
@@ -463,11 +515,6 @@ impl Server {
 			},
 		});
 		self.request("initialize", params, Pending::Init);
-	}
-
-	// the last thing it said on stderr, for the message
-	fn last_words(&self) -> String {
-		self.tail.last_words()
 	}
 
 	fn exit_note(&mut self) -> String {
@@ -737,13 +784,13 @@ impl Lsp {
 	// Everything slow (looking for the root, starting the program) happens on another thread: the answer is picked up by
 	// `poll`, and the window keeps working meanwhile. The files wait untracked until the server is ready.
 	fn start(&mut self, slot: usize, path: &str) {
-		let (cmd, dir, path, ctx) = (in_lsp_dir(&self.cfgs[slot].cmd, &self.dir), self.dir.clone(), path.to_owned(), self.ctx.clone());
+		let (cmd, dir, path, ctx) = (self.cfgs[slot].cmd.clone(), self.dir.clone(), path.to_owned(), self.ctx.clone());
 		let markers = self.cfgs[slot].markers.clone();
 		let log_file = self.log_file.clone();
 		let (tx, rx) = mpsc::channel();
 		std::thread::spawn(move || {
 			let root = root_of(&path, &markers);
-			let made = Server::spawn(&cmd, &root, &path_dirs(&dir), ctx.clone()).map(|mut s| {
+			let made = Server::spawn(&in_lsp_dir(&cmd, &dir), &root, &path_dirs(&dir), ctx.clone()).map(|mut s| {
 				s.log.set_file(log_file.map(|p| (p, s.name.clone())));      // before the first message
 				s.init(&root);
 				s
@@ -804,10 +851,8 @@ impl Lsp {
 				s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
 				d.open = false;
 			}
-			if !d.open && lang == "rust" && rust_alone(path) && !s.detached.contains(path) {
-				// rust-analyzer only analyses such a file when it is named in its detachedFiles setting
-				s.detached.push(path.clone());
-				s.notify("workspace/didChangeConfiguration", json!({"settings": {"rust-analyzer": {"detachedFiles": s.detached}}}));
+			if !d.open && lang == "rust" && !locked(&s.detached).contains(path) {
+				s.send_out(Out::LooseRust { path: path.clone(), detached: s.detached.clone() });
 			}
 			if !d.open {
 				d.version += 1;
@@ -824,8 +869,7 @@ impl Lsp {
 			if s.sync == 1 {                   // a server that wants the whole text
 				s.send_out(Out::Whole { uri: d.uri.clone(), version: d.version, text: buf.rope().cloned().unwrap_or_default() });
 			} else {
-				let content: Vec<Value> = changes.iter().map(change_json).collect();
-				s.notify("textDocument/didChange", json!({"textDocument": {"uri": d.uri, "version": d.version}, "contentChanges": content}));
+				s.send_out(Out::Edits { uri: d.uri.clone(), version: d.version, changes });
 			}
 		}
 		let gone: Vec<String> = self.docs.keys().filter(|k| !seen.contains(*k)).cloned().collect();
@@ -939,16 +983,25 @@ impl Lsp {
 				}
 			}
 			if let Slot::Running(s) = slot {
+				let mut gone = None;
 				loop {
 					match s.rx.try_recv() {
-						Ok(m) => handle(s, &*docs, m, &mut out),
+						Ok(Said::Event(e)) => out.push(e),
+						// diagnostics for a text that has been edited since are old news: the server is about to send new ones
+						Ok(Said::Diagnostics { path, version: Some(v), .. }) if docs.get(&key(&path)).is_none_or(|d| d.version != v) => {}
+						Ok(Said::Diagnostics { path, list, .. }) => out.push(Event::Diagnostics { path, list }),
+						Ok(Said::Msg(m)) => handle(s, m, &mut out),
 						Err(TryRecvError::Empty) => break,
+						Ok(Said::Ended(words)) => gone = Some(words),
 						Err(TryRecvError::Disconnected) => {
-							let note = format!("{}{}", s.exit_note(), s.last_words());
-							died = Some(format!("{} stopped{note}", s.name));
+							gone.get_or_insert_default();
 							break;
 						}
 					}
+				}
+				if let Some(words) = gone {
+					let note = s.exit_note();
+					died = Some(format!("{} stopped{note}{words}", s.name));
 				}
 			}
 			if let Some(why) = died {
@@ -1016,20 +1069,65 @@ fn completions(v: &Value) -> Vec<CompItem> {
 		let insert = text(&i["textEdit"]["newText"]).or_else(|| text(&i["insertText"])).unwrap_or_else(|| label.clone());
 		let filter = text(&i["filterText"]).unwrap_or_else(|| label.clone());
 		let sort = text(&i["sortText"]).unwrap_or_else(|| label.clone());
-		Some((sort, CompItem { label, insert, filter, kind: i["kind"].as_u64().unwrap_or(0) as u8, snippet: i["insertTextFormat"].as_u64() == Some(2) }))
+		let lower = filter.to_lowercase();
+		Some((sort, CompItem { label, insert, filter, lower, kind: comp_kind(i["kind"].as_u64().unwrap_or(0)), snippet: i["insertTextFormat"].as_u64() == Some(2) }))
 	}).collect();
 	items.sort_by(|a, b| a.0.cmp(&b.0));
 	items.into_iter().take(MAX_ITEMS).map(|(_, i)| i).collect()
 }
 
-fn handle(s: &mut Server, docs: &HashMap<String, Doc>, msg: Value, out: &mut Vec<Event>) {
+// Runs on the reader thread: what can be long is made into what the UI needs here, and the JSON is freed here too.
+fn digest(msg: Value, asked: &Asked) -> Said {
+	if msg["method"] == "textDocument/publishDiagnostics" {
+		let p = &msg["params"];
+		let Some(path) = p["uri"].as_str().and_then(path_of) else { return Said::Msg(Value::Null) };
+		let mut list: Vec<RawDiag> = p["diagnostics"].as_array().into_iter().flatten().filter_map(|d| {
+			let (line, col0) = pos(&d["range"]["start"])?;
+			let (end_line, col1) = pos(&d["range"]["end"])?;
+			Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
+		}).collect();
+		list.sort_by_key(|d| (d.line, d.col0));
+		list.truncate(MAX_DIAGNOSTICS);
+		return Said::Diagnostics { path, version: p["version"].as_i64(), list };
+	}
+	if msg.get("method").is_some() || msg.get("error").is_some() {
+		return Said::Msg(msg);
+	}
+	let asked = {
+		let mut asked = locked(asked);
+		let id = msg["id"].as_u64().filter(|id| !matches!(asked.get(id), Some(Pending::Init)));
+		id.and_then(|id| asked.remove(&id))
+	};
+	let r = &msg["result"];
+	Said::Event(match asked {
+		None | Some(Pending::Init) => return Said::Msg(msg),
+		Some(Pending::Definition) => {
+			let locs = locations(r);
+			if locs.is_empty() { Event::Message("no definition found".to_owned()) } else { Event::Definition(locs) }
+		}
+		Some(Pending::Hover { full }) => {
+			let text = hover_text(&r["contents"]);
+			if text.trim().is_empty() { Event::Message("no hover information".to_owned()) } else { Event::Hover { text, full } }
+		}
+		Some(Pending::Completion { seq }) => Event::Completion { seq, items: completions(r) },
+		Some(Pending::Format { path, version }) => {
+			let edits: Vec<RawEdit> = r.as_array().map(|a| a.iter().filter_map(|e| {
+				Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
+			}).collect()).unwrap_or_default();
+			Event::Format { path, version, edits }
+		}
+	})
+}
+
+fn handle(s: &mut Server, msg: Value, out: &mut Vec<Event>) {
 	let method = msg.get("method").and_then(Value::as_str);
 	match (method, msg.get("id")) {
 		// the server asks Jot something: it must be answered, or it waits for ever
 		(Some(m), Some(id)) => {
 			let result = match m {
 				"workspace/configuration" => Value::Array(msg["params"]["items"].as_array().map_or(vec![], |items| items.iter().map(|i| {
-					if i["section"] == "rust-analyzer" && !s.detached.is_empty() { json!({"detachedFiles": s.detached}) } else { Value::Null }
+					let detached = locked(&s.detached);
+					if i["section"] == "rust-analyzer" && !detached.is_empty() { json!({"detachedFiles": *detached}) } else { Value::Null }
 				}).collect())),
 				"workspace/workspaceFolders" => json!([{"uri": s.root, "name": "root"}]),
 				"workspace/applyEdit" => json!({"applied": false, "failureReason": "Jot does not apply edits a server sends"}),
@@ -1038,29 +1136,13 @@ fn handle(s: &mut Server, docs: &HashMap<String, Doc>, msg: Value, out: &mut Vec
 			s.reply(id.clone(), result);
 		}
 		(Some(m), None) => match m {
-			"textDocument/publishDiagnostics" => {
-				let p = &msg["params"];
-				let Some(path) = p["uri"].as_str().and_then(path_of) else { return };
-				// diagnostics for a text that has been edited since are old news: the server is about to send new ones
-				if let Some(v) = p["version"].as_i64() {
-					if docs.get(&key(&path)).is_none_or(|d| d.version != v) {
-						return;
-					}
-				}
-				let list = p["diagnostics"].as_array().map(|a| a.iter().filter_map(|d| {
-					let (line, col0) = pos(&d["range"]["start"])?;
-					let (end_line, col1) = pos(&d["range"]["end"])?;
-					Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
-				}).collect()).unwrap_or_default();
-				out.push(Event::Diagnostics { path, list });
-			}
 			"window/showMessage" if msg["params"]["type"].as_u64().is_some_and(|t| t <= 2) => {
 				out.push(Event::Message(format!("{}: {}", s.name, one_line(msg["params"]["message"].as_str().unwrap_or("")))));
 			}
 			_ => {}
 		},
 		(None, Some(id)) => {
-			let Some(p) = id.as_u64().and_then(|i| s.pending.remove(&i)) else { return };
+			let Some(p) = id.as_u64().and_then(|i| locked(&s.pending).remove(&i)) else { return };
 			if let Some(e) = msg.get("error") {
 				if matches!(e["code"].as_i64(), Some(-32801 | -32800)) {
 					return;      // the text changed under the request (or it was cancelled): typing does that all the time
@@ -1068,50 +1150,55 @@ fn handle(s: &mut Server, docs: &HashMap<String, Doc>, msg: Value, out: &mut Vec
 				out.push(Event::Message(format!("E: {}: {}", s.name, one_line(e["message"].as_str().unwrap_or("error")))));
 				return;
 			}
-			let r = &msg["result"];
-			match p {
-				Pending::Init => {
-					let ts = &r["capabilities"]["textDocumentSync"];
-					s.sync = ts.as_u64().or_else(|| ts["change"].as_u64()).unwrap_or(1) as u8;
-					s.save = !ts["save"].is_null() && ts["save"] != Value::Bool(false);
-					s.save_text = ts["save"]["includeText"].as_bool().unwrap_or(false);
-					s.ready = true;
-					s.notify("initialized", json!({}));
-				}
-				Pending::Definition => {
-					let locs = locations(r);
-					out.push(if locs.is_empty() { Event::Message("no definition found".to_owned()) } else { Event::Definition(locs) });
-				}
-				Pending::Hover { full } => {
-					let text = hover_text(&r["contents"]);
-					out.push(if text.trim().is_empty() { Event::Message("no hover information".to_owned()) } else { Event::Hover { text, full } });
-				}
-				Pending::Completion { seq } => out.push(Event::Completion { seq, items: completions(r) }),
-				Pending::Format { path, version } => {
-					let edits: Vec<RawEdit> = r.as_array().map(|a| a.iter().filter_map(|e| {
-						Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
-					}).collect()).unwrap_or_default();
-					out.push(Event::Format { path, version, edits });
-				}
+			if matches!(p, Pending::Init) {
+				let ts = &msg["result"]["capabilities"]["textDocumentSync"];
+				s.sync = ts.as_u64().or_else(|| ts["change"].as_u64()).unwrap_or(1) as u8;
+				s.save = !ts["save"].is_null() && ts["save"] != Value::Bool(false);
+				s.save_text = ts["save"]["includeText"].as_bool().unwrap_or(false);
+				s.ready = true;
+				s.notify("initialized", json!({}));
 			}
 		}
 		(None, None) => {}
 	}
 }
 
-// for the tests of main.rs: a server that is a pair of channels (what Jot sent, what the server says)
+// for the tests: a server that is a pair of channels (what Jot sent, what the server says)
+#[cfg(test)]
+pub struct Fake {
+	tx: Sender<Said>,
+	asked: Asked,
+}
+
+#[cfg(test)]
+impl Fake {
+	// as the reader thread does it
+	pub fn send(&self, v: Value) -> Result<(), ()> {
+		self.tx.send(digest(v, &self.asked)).map_err(|_| ())
+	}
+}
+
+#[cfg(test)]
+impl Server {
+	fn fake() -> (Self, Receiver<Out>, Fake) {
+		let (tx, out) = mpsc::channel();
+		let (rtx, rx) = mpsc::channel();
+		let s = Server::new(None, tx, rx, "fake".to_owned());
+		let asked = s.pending.clone();
+		(s, out, Fake { tx: rtx, asked })
+	}
+}
+
 #[cfg(test)]
 impl Lsp {
-	pub fn attach_fake(&mut self, servers: &str) -> (Receiver<Out>, Sender<Value>) {
+	pub fn attach_fake(&mut self, servers: &str) -> (Receiver<Out>, Fake) {
 		self.cfgs = parse_servers(servers);
 		self.slots = self.cfgs.iter().map(|_| Slot::Off).collect();
-		let (tx, wrx) = mpsc::channel();
-		let (rtx, rx) = mpsc::channel();
-		let mut s = Server::new(None, tx, rx, "fake".to_owned());
+		let (mut s, out, input) = Server::fake();
 		s.ready = true;
 		s.root = "file:///tmp".to_owned();
 		self.slots[0] = Slot::Running(s);
-		(wrx, rtx)
+		(out, input)
 	}
 }
 

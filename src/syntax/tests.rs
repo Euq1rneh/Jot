@@ -5,6 +5,19 @@ fn rust() -> Arc<Grammar> {
 	Arc::new(Grammar::new("rust", lang, tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap())
 }
 
+// the grammar for a file, once the thread has loaded it (None: it does not load)
+fn grammar(reg: &mut Registry, path: &str) -> Option<Arc<Grammar>> {
+	let wake = Wake::default();
+	loop {
+		reg.collect();
+		let g = reg.for_path(path, &wake);
+		if g.is_some() || reg.loading.is_empty() {
+			return g;
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
+}
+
 fn kw(g: u8) -> bool { g == group_of("keyword") }
 
 // `want` made current: the parse (inline or on a thread) is waited for
@@ -27,7 +40,6 @@ fn colors_of(s: &Syntax, range: Range<usize>) -> Vec<u8> {
 // what parsing the whole text from scratch gives
 fn fresh(r: &Rope) -> Vec<u8> {
 	let mut s = Syntax::new(rust());
-	s.sync_max = usize::MAX;
 	settle(&mut s, r, 0..r.len_bytes());
 	colors_of(&s, 0..r.len_bytes())
 }
@@ -60,20 +72,45 @@ fn random_edits(r: &mut Rope, s: &mut Syntax, seed: u64, steps: usize, mut after
 	}
 }
 
-// Edits followed one by one must give what parsing the new text from scratch gives, whether the parse runs
-// on the spot or on a thread, and whether it is waited for after each edit or only at the end.
+// Edits followed one by one must give what parsing the new text from scratch gives.
 #[test]
 fn incremental_equals_fresh() {
-	for sync_max in [usize::MAX, 0] {
-		let mut r = Rope::from_str("fn a() {\n    let s = \"é\"; // x\n}\nstruct T { f: u8 }\n");
-		let mut s = Syntax::new(rust());
-		s.sync_max = sync_max;
-		settle(&mut s, &r, 0..r.len_bytes());
-		random_edits(&mut r, &mut s, 5, 150, |s, r, step| {
-			settle(s, r, 0..r.len_bytes());
-			assert_eq!(colors_of(s, 0..r.len_bytes()), fresh(r), "sync_max {sync_max} step {step}");
-		});
-	}
+	let mut r = Rope::from_str("fn a() {\n    let s = \"é\"; // x\n}\nstruct T { f: u8 }\n");
+	let mut s = Syntax::new(rust());
+	settle(&mut s, &r, 0..r.len_bytes());
+	random_edits(&mut r, &mut s, 5, 150, |s, r, step| {
+		settle(s, r, 0..r.len_bytes());
+		assert_eq!(colors_of(s, 0..r.len_bytes()), fresh(r), "step {step}");
+	});
+}
+
+// However small the text is, the UI thread only starts the work: the colors come with a later frame, and until then
+// the ones there are stay where they belong. Scrolling to the end of the colored part asks for more before it is reached.
+#[test]
+fn a_frame_never_waits_for_colors() {
+	let wake = Wake::default();
+	let mut r = Rope::from_str("fn a() {}\n");
+	let mut s = Syntax::new(rust());
+	s.update(&r, 0..r.len_bytes(), &wake);
+	assert!(s.busy() && s.hl().groups.is_empty());
+	settle(&mut s, &r, 0..r.len_bytes());
+	let p = pre(&r, 0, 0);
+	r.insert(0, "  ");
+	s.edited(&r, p, 2);
+	s.update(&r, 0..r.len_bytes(), &wake);
+	assert!(s.busy() && kw(s.hl().group_at(2)) && kw(s.hl().group_at(3)));
+
+	let r = Rope::from_str(&"fn a() {}\n".repeat(60_000));
+	let mut s = Syntax::new(rust());
+	settle(&mut s, &r, 0..1000);
+	let end = s.hl().groups.len() / 10 * 10;                               // lines of 10 bytes
+	let near = end - 1000..end - 500;                                      // still colored, but not for long
+	s.update(&r, near.clone(), &wake);
+	assert!(s.busy() && kw(s.hl().group_at(end - 1000)));
+	settle(&mut s, &r, near);
+	assert!(s.hl().base + s.hl().groups.len() > end && kw(s.hl().group_at(end + 100)));
+	settle(&mut s, &r, 500_000..500_100);                                  // and a jump
+	assert!(kw(s.hl().group_at(500_000)));
 }
 
 // Many edits made while a parse is running (not waited for) are replayed onto its result.
@@ -82,7 +119,6 @@ fn edits_made_during_a_parse_are_replayed() {
 	let wake = Wake::default();
 	let mut r = Rope::from_str(&"fn a() { let s = \"x\"; } // c\nstruct T { f: u8 }\n".repeat(4000));
 	let mut s = Syntax::new(rust());
-	s.sync_max = 0;
 	s.update(&r, 0..2000, &wake);                 // the first parse starts on a thread
 	assert!(s.busy());
 	let mut calls = 0;
@@ -100,7 +136,6 @@ fn a_parse_that_started_before_an_invalidation_is_thrown_away() {
 	let wake = Wake::default();
 	let mut r = Rope::from_str(&"fn a() { let s = 1; }\n".repeat(4000));
 	let mut s = Syntax::new(rust());
-	s.sync_max = 0;
 	s.update(&r, 0..500, &wake);
 	r = Rope::from_str("struct T { f: u8 }\n");                     // undo made the text something else
 	s.invalidate();
@@ -148,17 +183,17 @@ fn manifest_and_lookup() {
 	std::fs::write(dir.join("c-sharp").join(QUERY), "").unwrap();
 	std::fs::create_dir_all(dir.join("empty")).unwrap();                              // no manifest: not a pack
 	let mut reg = Registry::default();
-	reg.refresh(&dir, true);
+	reg.refresh_now(&dir);
 	assert_eq!(reg.describe(), "c-sharp(cs csx makefile)");
 	assert_eq!(reg.name_for("/a/b/Program.CS").as_deref(), Some("c-sharp"));
 	assert_eq!(reg.name_for("/a/Makefile").as_deref(), Some("c-sharp"));
 	assert_eq!(reg.name_for("/a/readme.txt"), None);
 	assert_eq!(reg.packs["c-sharp"].symbol, "tree_sitter_c_sharp");
-	assert!(reg.for_path("/a/x.cs").is_none());                                        // an empty file is no library: reported once
+	assert!(grammar(&mut reg, "/a/x.cs").is_none());                                        // an empty file is no library: reported once
 	assert_eq!(reg.errors.len(), 1);
-	assert!(reg.for_path("/a/y.cs").is_none() && reg.errors.len() == 1);
+	assert!(grammar(&mut reg, "/a/y.cs").is_none() && reg.errors.len() == 1);
 	std::fs::remove_dir_all(dir.join("c-sharp")).unwrap();                             // taking a pack away
-	reg.refresh(&dir, true);
+	reg.refresh_now(&dir);
 	assert_eq!(reg.describe(), "no language packs");
 }
 
@@ -172,15 +207,18 @@ fn dropped_pack_is_found_loaded_colored_and_removed() {
 	let _ = std::fs::remove_dir_all(&cfg);
 	std::fs::create_dir_all(&cfg).unwrap();
 	let mut reg = Registry::default();
-	reg.refresh(&cfg, true);
-	assert!(reg.for_path("/x/main.rs").is_none());                                      // nothing dropped in yet
+	reg.refresh_now(&cfg);
+	assert!(grammar(&mut reg, "/x/main.rs").is_none());                                      // nothing dropped in yet
 	let dest = cfg.join("rust");
 	std::fs::create_dir_all(&dest).unwrap();
 	for f in std::fs::read_dir(&src).unwrap().flatten() {
 		std::fs::copy(f.path(), dest.join(f.file_name())).unwrap();
 	}
-	reg.refresh(&cfg, true);                                                            // what the 2 second rescan does
-	let g = reg.for_path("/x/main.rs").expect("the pack loads");
+	reg.checked = None;                                                                 // what the 2 second rescan does
+	reg.refresh(&cfg, &Wake::default());
+	assert!(reg.packs.is_empty() && reg.scanning.is_some());                            // it does not make the frame wait
+	while reg.scanning.is_some() { reg.refresh(&cfg, &Wake::default()); }
+	let g = grammar(&mut reg, "/x/main.rs").expect("the pack loads");
 	assert!(reg.errors.is_empty(), "{:?}", reg.errors);
 	let r = Rope::from_str("fn main() { let s = \"a\"; }\n");
 	let mut s = Syntax::new(g);
@@ -189,21 +227,20 @@ fn dropped_pack_is_found_loaded_colored_and_removed() {
 	assert_eq!((c[0], c[3], c[20]), (group_of("keyword"), group_of("function"), group_of("string")));
 	// a worker is still parsing when everything is dropped: the library must outlive it
 	let big = Rope::from_str(&"fn a() { let s = 1; }\n".repeat(50_000));
-	let mut s2 = Syntax::new(reg.for_path("/x/main.rs").unwrap());
-	s2.sync_max = 0;
+	let mut s2 = Syntax::new(grammar(&mut reg, "/x/main.rs").unwrap());
 	s2.update(&big, 0..100, &Wake::default());
 	assert!(s2.busy());
 	drop(s2);
 	std::fs::remove_dir_all(&dest).ok();                                                // taken away again
-	reg.refresh(&cfg, true);
-	assert!(reg.for_path("/x/main.rs").is_none());
+	reg.refresh_now(&cfg);
+	assert!(grammar(&mut reg, "/x/main.rs").is_none());
 	// a broken pack is reported once and does not stop the others
 	std::fs::create_dir_all(cfg.join("broken")).unwrap();
 	std::fs::write(cfg.join("broken").join(MANIFEST), "ext brk\n").unwrap();
 	std::fs::write(cfg.join("broken").join(format!("b.{LIB_EXT}")), "not a library").unwrap();
 	std::fs::write(cfg.join("broken").join(QUERY), "").unwrap();
-	reg.refresh(&cfg, true);
-	assert!(reg.for_path("/x/a.brk").is_none() && reg.errors.len() == 1);
+	reg.refresh_now(&cfg);
+	assert!(grammar(&mut reg, "/x/a.brk").is_none() && reg.errors.len() == 1);
 	assert!(reg.errors[0].contains("cannot load"), "{}", reg.errors[0]);
 }
 
@@ -275,10 +312,10 @@ fn packs_color_their_language() {
 		("tsx", "tsx", "const a = <div className=\"x\">{1}</div>;\n"),
 	];
 	let mut reg = Registry::default();
-	reg.refresh(Path::new(&dir), true);
+	reg.refresh_now(Path::new(&dir));
 	let mut bad = Vec::new();
 	for (name, ext, code) in samples {
-		let Some(g) = reg.for_path(&format!("/x/a.{ext}")) else { bad.push(format!("{name}: {:?}", reg.errors)); continue };
+		let Some(g) = grammar(&mut reg, &format!("/x/a.{ext}")) else { bad.push(format!("{name}: {:?}", reg.errors)); continue };
 		let r = Rope::from_str(code);
 		let mut s = Syntax::new(g);
 		settle(&mut s, &r, 0..r.len_bytes());

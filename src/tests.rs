@@ -479,7 +479,7 @@ fn a_terminal_is_closed_by_wq_and_does_not_keep_jot_from_quitting() {
 		j.ed.load(Buffer::from_text(text));
 		j.ed.buf.disk = buffer::stamp(&p);           // as if it had been opened
 		j.dirty = true;
-		if auto { j.autosave = Some(30); j.autosave_now() } else { j.run(":wa") }
+		if auto { j.autosave = Some(30); j.autosave_now(); j.poll_save(true) } else { j.run(":wa") }
 		assert_eq!((fs::read_to_string(&p).unwrap().as_str(), j.dirty), (text, false));
 		assert!(j.term().is_some() && !j.cmd.starts_with("E:"), "{}", j.cmd);
 	}
@@ -551,7 +551,7 @@ fn a_crash_leaves_a_swap_file_that_recover_brings_back() {
 	a.ed.buf.edit(0, 0, "typed ", 0, 6, buffer::EditKind::Other);
 	a.dirty = true;
 	a.swap_stale = true;
-	a.write_swap();
+	a.write_swap(); a.disk.wait();
 	assert_eq!(fs::read_to_string(dir.join("doc.txt")).unwrap(), "one\n");   // the real file was not touched
 	assert_eq!(fs::read_dir(dir.join("cfg").join("swap")).unwrap().count(), 1);
 
@@ -569,16 +569,39 @@ fn a_crash_leaves_a_swap_file_that_recover_brings_back() {
 	// saving removes the swap file (this session's name for it is the same file, so nothing is left)
 	b.run(":w");
 	assert_eq!(fs::read_to_string(dir.join("doc.txt")).unwrap(), "typed one\n");
+	b.disk.wait();
 	assert_eq!(fs::read_dir(dir.join("cfg").join("swap")).unwrap().count(), 0);
 	b.check_swaps();
 	b.run(":recover!");
 	assert_eq!(b.cmd, "0 recovery files deleted");
 
 	// :recover! throws leftovers away
-	a.write_swap();
+	a.write_swap(); a.disk.wait();
 	assert_eq!(a.leftover_swaps().len(), 1);
 	a.run(":recover!");
 	assert_eq!(a.leftover_swaps().len(), 0);
+}
+
+#[test]
+fn recover_opens_the_copy_of_a_save_that_a_crash_cut_off() {
+	let dir = std::env::temp_dir().join("jot_cut_off_save");
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(dir.join("cfg").join("swap")).unwrap();
+	let path = dir.join("doc.txt");
+	let mut j = new_jot();
+	j.config_dir = dir.join("cfg");
+	j.work_dir = slash_path(&dir);
+	let (copy, head) = j.save_copy(&path);
+	fs::write(&copy, format!("{head}the whole\ntext\n")).unwrap();
+	std::thread::sleep(Duration::from_millis(20));
+	fs::write(&path, "the wh").unwrap();                 // what the crash left
+	j.check_swaps();
+	assert!(j.cmd.starts_with("1 recovery file"), "{}", j.cmd);
+	j.run(":recover");
+	assert_eq!((j.ed.buf.slice_string(0, 99), j.dirty), ("the whole\ntext\n".to_owned(), true));
+	j.run(":w!");
+	assert_eq!(fs::read_to_string(&path).unwrap(), "the whole\ntext\n");
+	assert_eq!(j.leftover_swaps().len(), 0);
 }
 
 #[test]
@@ -592,18 +615,19 @@ fn autosave_writes_a_changed_named_file() {
 	j.config_dir = dir.join("cfg");
 	j.work_dir = dir.to_string_lossy().replace('\\', "/");
 	j.run(":e f.txt");
-	j.autosave_now();                                   // off: nothing happens
+	j.autosave_now(); j.poll_save(true);                                   // off: nothing happens
 	j.run(":set autosave 5");
-	j.autosave_now();                                   // nothing changed yet
+	j.autosave_now(); j.poll_save(true);                                   // nothing changed yet
 	assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "x\n");
 	j.ed.buf.edit(0, 0, "A", 0, 1, buffer::EditKind::Other);
 	j.dirty = true;
 	j.swap_stale = true;
-	j.write_swap();
+	j.write_swap(); j.disk.wait();
 	assert_eq!(fs::read_dir(dir.join("cfg").join("swap")).unwrap().count(), 1);
-	j.autosave_now();
+	j.autosave_now(); j.poll_save(true);
 	assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "Ax\n");
 	assert!(!j.dirty && j.cmd.contains("autosaved"), "{}", j.cmd);
+	j.disk.wait();
 	assert_eq!(fs::read_dir(dir.join("cfg").join("swap")).unwrap().count(), 0);   // saved: no swap file
 	// an unnamed buffer is never autosaved (it has nowhere to go), and a failing save turns autosave off
 	let mut k = new_jot();
@@ -611,19 +635,19 @@ fn autosave_writes_a_changed_named_file() {
 	k.config_dir = dir.join("cfg");
 	k.autosave = Some(5);
 	k.dirty = true;
-	k.autosave_now();
+	k.autosave_now(); k.poll_save(true);
 	assert!(k.dirty && k.autosave == Some(5));
 	// a file that is not on disk yet is never created by autosave, whatever is typed in it
 	k.filename = slash_path(&dir.join("new.txt"));
 	k.work_dir = slash_path(&dir);
 	k.ed.buf.edit(0, 0, "text", 0, 4, buffer::EditKind::Other);
-	k.autosave_now();
+	k.autosave_now(); k.poll_save(true);
 	assert!(!dir.join("new.txt").exists() && k.dirty && k.autosave == Some(5));
 	k.write("");                                        // :w makes it, and from then on autosave keeps it up to date
 	assert!(dir.join("new.txt").exists());
 	k.ed.buf.edit(0, 0, "A", 0, 1, buffer::EditKind::Other);
 	k.dirty = true;
-	k.autosave_now();
+	k.autosave_now(); k.poll_save(true);
 	assert_eq!(fs::read_to_string(dir.join("new.txt")).unwrap(), "Atext");
 }
 
@@ -656,7 +680,7 @@ fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
 	j.autosave = Some(5);
 	for cmd in [":w", ":w f.txt", ":wq", ":wa", ":wqa", ":xa", "autosave"] {
 		j.cmd.clear();
-		if cmd == "autosave" { j.autosave_now() } else { j.run(cmd) }
+		if cmd == "autosave" { j.autosave_now(); j.poll_save(true) } else { j.run(cmd) }
 		assert!(j.cmd.starts_with("E: not saved, another program changed it") && j.cmd.ends_with("\"f.txt\""), "{cmd}: {}", j.cmd);
 		assert!(j.dirty && !j.close && j.docs.len() == 1, "{cmd}");
 		assert_eq!((read(&f).as_str(), j.ed.buf.slice_string(0, 99).as_str()), ("from outside\n", "cbax\n"), "{cmd}");
@@ -700,7 +724,7 @@ fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
 	j.swap = Some(SWAP_DEFAULT);
 	edit(&mut j, "lost ");
 	j.swap_stale = true;
-	j.write_swap();
+	j.write_swap(); j.disk.wait();
 	std::thread::sleep(Duration::from_millis(50));
 	fs::write(&f, "later").unwrap();
 	let mut k = new_jot();
@@ -776,7 +800,7 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	let mut j = new_jot();
 	let path = std::env::temp_dir().join("jot_lsp_flow").join("a.rs").to_string_lossy().replace('\\', "/");
 	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
-	let sent = || -> Vec<Value> { out.try_iter().map(|o| serde_json::from_str(&o.body()).unwrap()).filter(|m: &Value| m["method"] != "workspace/didChangeConfiguration").collect() };
+	let sent = || -> Vec<Value> { out.try_iter().filter_map(|o| Some(serde_json::from_str(&o.body()?).unwrap())).filter(|m: &Value| m["method"] != "workspace/didChangeConfiguration").collect() };
 	j.filename = path.clone();
 	j.ed.load(Buffer::from_text("fn main() {\n    let x = \u{1F600};\n}\n"));
 	j.poll_lsp(&wake);
@@ -860,7 +884,7 @@ fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	let mut j = new_jot();
 	let path = std::env::temp_dir().join("jot_lsp_comp").join("a.rs").to_string_lossy().replace('\\', "/");
 	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
-	let sent = || -> Vec<Value> { out.try_iter().map(|o| serde_json::from_str(&o.body()).unwrap()).collect() };
+	let sent = || -> Vec<Value> { out.try_iter().filter_map(|o| Some(serde_json::from_str(&o.body()?).unwrap())).collect() };
 	j.filename = path;
 	j.ed.load(Buffer::from_text("let x = fo"));
 	j.ed.jump_to(10);
@@ -893,7 +917,6 @@ fn completion_asks_the_server_and_opens_the_list_for_the_word() {
 	assert!(j.cmd.starts_with("no completions: the server sent none"), "{}", j.cmd);
 	j.run(":complete");
 	assert_eq!(j.ed.comp_request, Some(true));
-	assert_eq!(comp_kind(3), 'f');
 }
 
 #[test]
@@ -1045,4 +1068,45 @@ fn fonts_are_looked_for_in_the_configuration_folder() {
 	assert!(j.font_file == Some(dir.join(FONTS_DIR_NAME).join("x.ttf")), "{}", j.cmd);
 	j.run(":set font y.ttf");
 	assert!(j.cmd.starts_with("E: Could not find font"));
+}
+
+// Autosave runs beside the typing: what is typed meanwhile stays unsaved, and going to another buffer does not matter.
+#[test]
+fn typing_goes_on_while_autosave_writes() {
+	let dir = std::env::temp_dir().join("jot_autosave_thread_test");
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	for f in ["a.txt", "b.txt"] { fs::write(dir.join(f), "x\n").unwrap(); }
+	let mut j = new_jot();
+	j.config_dir = dir.join("cfg");
+	j.work_dir = slash_path(&dir);
+	let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+	let edit = |j: &mut Jot, t: &str| {
+		j.ed.buf.edit(0, 0, t, 0, t.len(), buffer::EditKind::Other);
+		j.dirty = true;
+	};
+	j.run(":e a.txt");
+	j.autosave = Some(5);
+	edit(&mut j, "one ");
+	j.autosave_now();
+	assert!(j.save_job.is_some() && j.dirty);
+	edit(&mut j, "two ");                              // typed before the save is over
+	j.poll_save(true);
+	assert_eq!((read("a.txt").as_str(), j.dirty), ("one x\n", true));
+	j.autosave_now();
+	j.run(":e b.txt");                                // the save ends while another buffer is current
+	j.poll_save(true);
+	assert!(read("a.txt") == "two one x\n" && !j.any_dirty(), "{}", j.cmd);
+	// the time of the file is known, so :w does not take the autosave for a change by another program
+	j.run(":b 1");
+	edit(&mut j, "three ");
+	j.autosave_now();
+	edit(&mut j, "four ");
+	j.run(":w");
+	assert!(!j.dirty && read("a.txt") == "four three two one x\n", "{}", j.cmd);
+	// and quitting waits for it
+	edit(&mut j, "five ");
+	j.autosave_now();
+	j.run(":q");
+	assert!(j.docs.len() == 1 && read("a.txt").starts_with("five "), "{}", j.cmd);
 }

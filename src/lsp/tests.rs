@@ -2,18 +2,24 @@ use super::*;
 use std::io::Cursor;
 
 // a server that is a pair of channels: what Jot sent comes out of the first, what it says goes into the second
-fn fake(l: &mut Lsp, slot: usize) -> (Receiver<Out>, Sender<Value>) {
-	let (tx, wrx) = mpsc::channel();
-	let (rtx, rx) = mpsc::channel();
-	let mut s = Server::new(None, tx, rx, "fake".to_owned());
+fn fake(l: &mut Lsp, slot: usize) -> (Receiver<Out>, Fake) {
+	let (mut s, out, input) = Server::fake();
 	s.ready = true;
 	s.root = "file:///tmp".to_owned();
 	l.slots[slot] = Slot::Running(s);
-	(wrx, rtx)
+	(out, input)
+}
+
+// the next message of a real process, as it came
+fn heard(s: &Server) -> Value {
+	match s.rx.recv_timeout(Duration::from_secs(5)) {
+		Ok(Said::Msg(v)) => v,
+		_ => panic!("no message"),
+	}
 }
 
 fn sent_all(rx: &Receiver<Out>) -> Vec<Value> {
-	rx.try_iter().map(|o| serde_json::from_str(&o.body()).unwrap()).collect()
+	rx.try_iter().filter_map(|o| Some(serde_json::from_str(&o.body()?).unwrap())).collect()
 }
 
 // what reached the server, without the settings it is given about loose rust files (sent_all has them)
@@ -166,7 +172,7 @@ fn what_a_server_says_becomes_events() {
 	assert_eq!(ev.len(), 2);
 	let Event::Diagnostics { path, list } = &ev[0] else { panic!("diagnostics first") };
 	assert_eq!(path, &P.replace('\\', "/"));
-	assert_eq!((list.len(), list[0].severity, list[0].col0, list[1].severity, list[1].end_line), (2, 2, 4, 1, 1));
+	assert_eq!((list.len(), list[0].severity, list[0].col0, list[1].severity, list[1].end_line), (2, 1, 0, 2, 0));
 	assert!(matches!(&ev[1], Event::Message(m) if m == "fake: it broke"));
 	let m = sent(&out);
 	let answers: Vec<&Value> = m.iter().filter(|m| m.get("result").is_some()).collect();
@@ -213,9 +219,7 @@ fn what_a_server_says_becomes_events() {
 #[test]
 fn initialize_decides_how_edits_are_sent() {
 	let mut l = lsp("lsp rs fakels\n");
-	let (tx, out) = mpsc::channel::<Out>();
-	let (input, rx) = mpsc::channel();
-	let mut s = Server::new(None, tx, rx, "fake".to_owned());
+	let (mut s, out, input) = Server::fake();
 	s.init(Path::new("/w"));
 	l.slots[0] = Slot::Running(s);
 	let mut a = Buffer::from_text("abc");
@@ -239,8 +243,8 @@ fn initialize_decides_how_edits_are_sent() {
 	let mut s = Server::new(None, mpsc::channel().0, mpsc::channel().1, "x".to_owned());
 	for (caps, want) in [(json!({"textDocumentSync": 1}), 1), (json!({"textDocumentSync": 0}), 0), (json!({}), 1)] {
 		let id = s.next_id;
-		s.pending.insert(id, Pending::Init);
-		handle(&mut s, &HashMap::new(), json!({"id": id, "result": {"capabilities": caps}}), &mut Vec::new());
+		locked(&s.pending).insert(id, Pending::Init);
+		handle(&mut s, json!({"id": id, "result": {"capabilities": caps}}), &mut Vec::new());
 		assert_eq!(s.sync, want);
 	}
 }
@@ -252,16 +256,16 @@ fn a_real_process_speaks_the_protocol() {
 	let mut s = Server::spawn("cat", Path::new("/"), &[], None).unwrap();
 	s.notify("x", json!({}));
 	s.send(json!({"jsonrpc": "2.0", "id": 5, "method": "workspace/configuration", "params": {"items": [{}]}}));
-	let got = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	let got = heard(&s);
 	assert_eq!(got["method"], "x");
-	let got = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	let got = heard(&s);
 	assert_eq!(got["id"], 5);
 	let t = Instant::now();
 	s.stop();
 	assert!(t.elapsed() < Duration::from_secs(2));   // cat leaves when its input ends
 	// a command that does not exist ends at once: the UI hears of it
 	let mut dead = Server::spawn("jot-no-such-server-xyz", Path::new("/"), &[], None).unwrap();
-	assert!(matches!(dead.rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));
+	assert!(matches!(dead.rx.recv_timeout(Duration::from_secs(5)), Ok(Said::Ended(_))));
 	let t = Instant::now();      // the shell may be a moment slower than the closed pipe when the machine is busy
 	while !dead.exit_note().contains("127") && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
 	assert!(dead.exit_note().contains("127"), "{}", dead.exit_note());
@@ -274,7 +278,7 @@ fn the_log_keeps_what_went_back_and_forth() {
 	s.notify("textDocument/didOpen", json!({"textDocument": {"uri": "file:///p/a.gd", "text": "x".repeat(3000)}}));
 	let list: Vec<Value> = (0..9).map(|i| json!({"label": format!("l{i}")})).collect();
 	s.send(json!({"id": 3, "result": list}));
-	for _ in 0..2 { s.rx.recv_timeout(Duration::from_secs(5)).unwrap(); }
+	for _ in 0..2 { heard(&s); }
 	let log = s.log.lines.lock().unwrap().join("\n");
 	assert!(log.contains("-> textDocument/didOpen file:///p/a.gd (") && !log.contains("xxxx"), "{log}");   // named, not dumped
 	assert!(log.contains("<- {\"id\": 3, \"result\": a list of 9 items, the first: {\"label\":\"l0\"}}"), "{log}");
@@ -289,14 +293,14 @@ fn lsplog_writes_the_messages_to_a_file_only_when_asked() {
 	let _ = std::fs::remove_file(&path);
 	let mut s = Server::spawn("cat", Path::new("/"), &[], None).unwrap();
 	s.notify("before", json!({}));
-	s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	heard(&s);
 	assert!(!path.exists(), "nothing is written unless it was asked for");
 	let mut l = Lsp::default();
 	l.set_log_file(Some(path.clone()));                          // starts the file empty
 	assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 	s.log.set_file(Some((path.clone(), "cat".to_owned())));
 	s.notify("after", json!({}));
-	s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	heard(&s);
 	s.stop();
 	let text = std::fs::read_to_string(&path).unwrap();
 	let rows: Vec<&str> = text.lines().collect();
@@ -326,7 +330,7 @@ fn a_server_in_the_lsp_folder_is_found_by_its_name() {
 	assert_eq!(dirs, vec![cfg.join(LSP_DIR), sub]);
 	let mut s = Server::spawn(&l.cfgs[0].cmd, Path::new("/"), &dirs, None).unwrap();
 	s.notify("x", json!({}));
-	assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "x");   // it ran: cat echoed what it was sent
+	assert_eq!(heard(&s)["method"], "x");   // it ran: cat echoed what it was sent
 	s.stop();
 	assert!(path_dirs(Path::new("")).is_empty());
 }
@@ -390,8 +394,8 @@ fn completion_answers_are_sorted_and_late_ones_are_told_apart() {
 	let ev = l.poll();
 	let Event::Completion { seq, items } = &ev[0] else { panic!("completion") };
 	assert_eq!(*seq, 7);
-	let got: Vec<(&str, &str, &str, u8)> = items.iter().map(|i| (i.label.as_str(), i.insert.as_str(), i.filter.as_str(), i.kind)).collect();
-	assert_eq!(got, [("foo(…)", "foo()", "foo", 3), ("zed()", "zed()", "zed()", 3), ("fob", "fobbed", "fob", 6)]);   // by sortText, which defaults to the label
+	let got: Vec<(&str, &str, &str, char)> = items.iter().map(|i| (i.label.as_str(), i.insert.as_str(), i.filter.as_str(), i.kind)).collect();
+	assert_eq!(got, [("foo(…)", "foo()", "foo", 'f'), ("zed()", "zed()", "zed()", 'f'), ("fob", "fobbed", "fob", 'v')]);   // by sortText, which defaults to the label
 	// a bare array works too, and a server that says "content modified" is not an error to show
 	l.request(Req::Completion { seq: 8 }, P, (0, 2)).unwrap();
 	l.request(Req::Completion { seq: 9 }, P, (0, 2)).unwrap();
@@ -457,7 +461,7 @@ fn a_server_that_listens_on_a_socket_is_started_and_connected() {
 	std::fs::write(&py, ECHO_PY).unwrap();
 	let mut s = Server::spawn(&format!("python3 {} {{port}}", py.display()), Path::new("/"), &[], None).unwrap();
 	s.notify("x", json!({}));
-	assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "x");   // it went there and back over the socket
+	assert_eq!(heard(&s)["method"], "x");   // it went there and back over the socket
 	let t = Instant::now();
 	s.stop();
 	assert!(t.elapsed() < Duration::from_secs(2));      // the socket is closed, the server leaves
@@ -484,7 +488,7 @@ fn tcp_connects_to_a_server_that_is_already_running() {
 	});
 	let mut s = Server::spawn(&format!("tcp://{addr}"), Path::new("/"), &[], None).unwrap();
 	s.notify("y", json!({}));
-	assert_eq!(s.rx.recv_timeout(Duration::from_secs(5)).unwrap()["method"], "y");
+	assert_eq!(heard(&s)["method"], "y");
 	s.stop();
 	echo.join().unwrap();                               // it saw the connection end
 	// nobody there: an error, not a wait
@@ -513,4 +517,21 @@ fn a_server_can_name_what_marks_its_projects_root() {
 	let g = top.join("loose/b.txt").to_string_lossy().into_owned();
 	assert_eq!(root_of(&g, &["project.godot".to_owned()]), top); // the repository above
 	assert_eq!(root_of("/nowhere/at/all/c.txt", &[]), Path::new("/nowhere/at/all"));
+}
+
+// The long answers are taken apart by the thread that reads them: `poll`, on the UI thread, only passes them on.
+#[test]
+fn long_answers_are_ready_before_the_ui_sees_them() {
+	let asked = Asked::default();
+	locked(&asked).extend([(1, Pending::Completion { seq: 5 }), (2, Pending::Init), (3, Pending::Format { path: P.to_owned(), version: 1 })]);
+	let Said::Event(Event::Completion { seq: 5, items }) = digest(json!({"id": 1, "result": [{"label": "Foo", "kind": 3}]}), &asked) else { panic!("completion") };
+	assert_eq!((items[0].lower.as_str(), items[0].kind), ("foo", 'f'));
+	let many: Vec<Value> = (0..MAX_DIAGNOSTICS as u64 + 10).rev().map(|l| json!({"range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 1}}, "message": "m"})).collect();
+	let Said::Diagnostics { version: Some(3), list, .. } = digest(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri_of(P), "version": 3, "diagnostics": many}}), &asked) else { panic!("diagnostics") };
+	assert_eq!((list.len(), list[0].line, list[1].line), (MAX_DIAGNOSTICS, 0, 1));     // the first ones of the file
+	// what changes the server's state, or names it in a message, is left to `poll`
+	assert!(matches!(digest(json!({"id": 2, "result": {}}), &asked), Said::Msg(_)));
+	assert!(matches!(digest(json!({"id": 3, "error": {"code": 1}}), &asked), Said::Msg(_)));
+	assert!(matches!(digest(json!({"id": 3, "method": "workspace/configuration"}), &asked), Said::Msg(_)));
+	assert_eq!(locked(&asked).len(), 2);
 }

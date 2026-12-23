@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gpui::{BorderStyle, Bounds, Font, FontId, LineLayout, Modifiers, PaintQuad, Pixels, Point, Rgba, ShapedLine, ShapedRun, TextRun, SharedString, UnderlineStyle, Window, WindowTextSystem, fill, outline, point, px, size};
@@ -18,6 +19,7 @@ use regex::Regex;
 use crate::buffer::{Buffer, EditKind};
 use crate::links;
 use crate::rgb;
+use crate::lsp::CompItem;
 use crate::syntax::{self, Grammar, Palette, Syntax};
 use crate::wake::Wake;
 
@@ -67,10 +69,28 @@ pub struct Place {
 	scroll: Point<f64>,
 }
 
-// the matches to paint with `search_count`, and what they were looked up for: pattern, caret, count, direction
+// what the matches for `search_count` are looked up for: pattern, caret, count, direction, Near::text
+type NearKey = (String, usize, usize, bool, u64);
+
+// The matches to paint with `search_count`. A thread looks them up, since that can mean reading megabytes for each
+// typed letter; until it is done the ones from before are painted, moved along with the text.
+#[derive(Default)]
 struct Near {
-	key: (String, usize, usize, bool),
+	key: NearKey,
 	matches: Vec<(usize, usize)>,
+	text: u64,                      // goes up when they have to be looked up again
+	job: Option<(NearKey, Receiver<Vec<(usize, usize)>>)>,
+}
+
+impl Near {
+	// a..b of the text became `new` long
+	fn edited(&mut self, a: usize, b: usize, new: usize) {
+		self.text += 1;
+		self.matches.retain(|m| m.1 <= a || m.0 >= b);
+		for m in self.matches.iter_mut().filter(|m| m.0 >= b) {
+			*m = (m.0 + new - (b - a), m.1 + new - (b - a));
+		}
+	}
 }
 
 // what the keyboard and the clipboard send. Keys have gpui's names: "a", "left", "pageup", "enter"
@@ -136,21 +156,21 @@ const COMP_MIN: usize = 2;       // letters typed in a word before the list is a
 const COMP_ROWS: usize = 10;     // rows of the list
 const COMP_WIDTH: usize = 60;    // widest row, in chars
 
-// one line of the completion list
-pub struct CompItem {
-	pub label: String,       // what the list shows
-	pub insert: String,      // what replaces the word
-	pub filter: String,      // what the typed letters are compared with
-	pub snippet: bool,       // insert is a snippet: $1, ${2:name}, $0 (see parse_snippet)
-	pub kind: char,          // f function, v variable, p field or property, c constant, t type, m module, k keyword...
-}
-
 struct Completion {
 	items: Vec<CompItem>,
-	lower: Vec<String>,      // the filters in lowercase
 	shown: Vec<usize>,       // the items that match what is typed, in order
 	sel: usize,              // which of `shown` is selected
 	start: usize,            // where the word being completed starts
+}
+
+impl Drop for Completion {
+	// Godot sends thousands of items, and freeing them takes a while: not on the UI thread
+	fn drop(&mut self) {
+		if self.items.len() > 1000 {
+			let items = std::mem::take(&mut self.items);
+			std::thread::spawn(move || drop(items));
+		}
+	}
 }
 
 // A snippet as language servers write them: $1, ${2:name}, ${3|a,b|}, $0 (the end), \$ for a dollar. Returns the text
@@ -285,7 +305,7 @@ pub struct Editor {
 	pub scroll: Point<f64>,         // where the window is scrolled to, in pixels (f64: f32 is too coarse for millions of lines)
 	scrolloff: usize,               // copied from the style each frame
 	clicked: Option<usize>,         // the caret of a click after which the window scrolled (scrolloff), for the second click
-	near: Option<Near>,             // None: look again (the text changed)
+	near: Near,
 	view: Option<View>,             // how the last frame was laid out: the mouse is looked up in it
 	drag: Option<Drag>,             // the left button is held down
 	pub caret_bounds: Bounds<Pixels>,   // where the caret was drawn (an input method puts its window there)
@@ -314,6 +334,8 @@ pub struct Editor {
 	pub relative: Option<bool>,    // gutter shows distances from the caret line; Some(true) = the caret line keeps its real number
 	pub syntax_palette: Option<Palette>, // colors for syntax highlighting; None = off
 	syntax: Option<Syntax>,        // the parse tree of the text, while a grammar is set for it
+	pub boxed: bool,               // the window of a plugin: no space around the text
+	pub colors: Vec<(usize, usize, usize, Rgba)>,   // parts of lines with a color of their own: line, bytes from..to
 	pub conceal: bool,             // hide the markup of tutor links and anchors (see links.rs)
 	pub reveal_caret_line: bool,   // ... except on the caret's line (Neovim's concealcursor: the command line shows it)
 	pub link_color: Rgba,       // color and underline of a link
@@ -512,6 +534,29 @@ pub fn cell_size(font: &Font, font_px: f32, window: &Window) -> (f32, f32) {
 	let ts = window.text_system();
 	let line = ts.shape_line("M".into(), px(font_px), &[syntax::run(font, 1, rgb(0, 0, 0))], None);
 	(f32::from(line.width()).max(1.0), (f32::from(line.ascent) + f32::from(line.descent).abs()).round().max(1.0))
+}
+
+// bytes from..to in another color. A cut inside of a character would be a crash, so it goes to the next one.
+fn recolor(runs: Vec<TextRun>, text: &str, from: usize, to: usize, color: Rgba) -> Vec<TextRun> {
+	let whole = |mut i: usize| {
+		while !text.is_char_boundary(i) {
+			i += 1;
+		}
+		i
+	};
+	let (from, to) = (whole(from.min(text.len())), whole(to.min(text.len())));
+	let (mut out, mut at) = (Vec::with_capacity(runs.len() + 2), 0);
+	for run in runs {
+		let end = at + run.len;
+		let (a, b) = (from.clamp(at, end), to.clamp(at, end).max(from.clamp(at, end)));
+		for (len, inside) in [(a - at, false), (b - a, true), (end - b, false)] {
+			if len > 0 {
+				out.push(TextRun { len, color: if inside { color.into() } else { run.color }, ..run.clone() });
+			}
+		}
+		at = end;
+	}
+	out
 }
 
 impl View {
@@ -732,7 +777,7 @@ impl Editor {
 			reveal: None,
 			scrolloff: 0,
 			clicked: None,
-			near: None,
+			near: Near::default(),
 			view: None,
 			drag: None,
 			caret_bounds: Bounds::default(),
@@ -763,6 +808,8 @@ impl Editor {
 			relative_range: None,
 			syntax_palette: None,
 			syntax: None,
+			boxed: false,
+			colors: Vec::new(),
 			conceal: false,
 			reveal_caret_line: false,
 			link_color: rgb(0, 136, 255),
@@ -797,8 +844,14 @@ impl Editor {
 		self.extra.clear();
 		self.want_x = None;
 		self.buf.break_group();
-		self.near = None;           // the same pattern may be searched with other settings (ignorecase)
+		self.near.text += 1;        // the same pattern may be searched with other settings (ignorecase)
 		self.reveal = Some(Reveal::Center);
+	}
+
+	// Move the caret there, and scroll no further than needed.
+	pub fn show_at(&mut self, idx: usize) {
+		self.jump_to(idx);
+		self.reveal = Some(Reveal::Minimal);
 	}
 
 	#[cfg(test)]
@@ -826,22 +879,24 @@ impl Editor {
 		}
 	}
 
-	// the text changed in a way that was not tracked line by line
+	// the text changed in a way that was not followed
 	fn text_replaced(&mut self) {
-		self.near = None;
-		self.wrap.valid = false;
-		self.widths.marks.get_mut().clear();
-		self.invalidate_syntax();
-	}
-
-	fn invalidate_syntax(&mut self) {
+		self.rows_replaced();
 		if let Some(s) = &mut self.syntax {
 			s.invalidate();
 		}
 	}
 
-	// Colors for the rows `first..last`, for layout_vrow. Parsing and the query run on a thread for a big text; this
-	// only starts or collects that, and the colors it has may be a parse behind.
+	// ... or only the highlighting followed it
+	fn rows_replaced(&mut self) {
+		self.near.text += 1;
+		self.near.matches.clear();
+		self.wrap.valid = false;
+		self.widths.marks.get_mut().clear();
+	}
+
+	// Colors for the rows `first..last`, for layout_vrow. Parsing and coloring run on a thread; this only starts or
+	// collects that, and the colors it has may be a parse behind.
 	fn update_highlight(&mut self, first: usize, last: usize, wake: &Wake) {
 		if self.syntax_palette.is_none() || first >= last {
 			return;
@@ -894,7 +949,7 @@ impl Editor {
 		self.anchor = after;
 		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
-		self.near = None;
+		self.near.edited(a, b, after - a);
 		self.changed = true;
 	}
 
@@ -1180,10 +1235,14 @@ impl Editor {
 		self.paste(text);
 	}
 
-	fn paste(&mut self, text: &str) {
-		// every line ending in the pasted text becomes the one this file uses
+	// every line ending in the text becomes the one this file uses
+	pub fn fit_newlines(&self, text: &str) -> String {
 		let text = text.replace("\r\n", "\n").replace('\r', "\n");
-		let text = if self.buf.newline() == "\r\n" { text.replace('\n', "\r\n") } else { text };
+		if self.buf.newline() == "\r\n" { text.replace('\n', "\r\n") } else { text }
+	}
+
+	fn paste(&mut self, text: &str) {
+		let text = self.fit_newlines(text);
 		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
 		self.replace_range(a, b, &text, EditKind::Other);
 	}
@@ -1248,7 +1307,7 @@ impl Editor {
 
 	// Open the list for the word that starts at `start`; false when nothing in it matches what is typed.
 	pub fn open_completion(&mut self, items: Vec<CompItem>, start: usize) -> bool {
-		self.comp = Some(Completion { lower: items.iter().map(|i| i.filter.to_lowercase()).collect(), items, shown: Vec::new(), sel: 0, start });
+		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start });
 		self.comp_refresh();
 		self.comp.is_some()
 	}
@@ -1267,7 +1326,7 @@ impl Editor {
 		};
 		let low = prefix.to_lowercase();
 		if let Some(c) = &mut self.comp {
-			c.shown = (0..c.items.len()).filter(|&i| c.lower[i].starts_with(&low) && c.items[i].filter != prefix).take(MAX_SHOWN).collect();   // an exact match has nothing left to add
+			c.shown = (0..c.items.len()).filter(|&i| c.items[i].lower.starts_with(&low) && c.items[i].filter != prefix).take(MAX_SHOWN).collect();   // an exact match has nothing left to add
 			c.sel = 0;
 			if c.shown.is_empty() {
 				self.comp = None;
@@ -1622,7 +1681,7 @@ impl Editor {
 		self.add_cursor(at);
 	}
 
-	fn undo(&mut self) {
+	pub fn undo(&mut self) {
 		if self.readonly {
 			return;
 		}
@@ -1647,7 +1706,14 @@ impl Editor {
 		self.want_x = None;
 		self.reveal = Some(Reveal::Minimal);
 		self.changed = true;
-		self.text_replaced();
+		let steps = std::mem::take(&mut self.buf.replayed);
+		if let (Some(s), Some(r)) = (&mut self.syntax, self.buf.rope()) {
+			for (i, e) in steps.iter().enumerate() {
+				let after = steps.get(i + 1).map_or(r, |next| &next.before);
+				s.edited(after, syntax::pre(&e.before, e.a, e.b), e.added);
+			}
+		}
+		self.rows_replaced();
 	}
 
 	// ---------------------------------------------------------------- moving
@@ -1948,7 +2014,7 @@ impl Editor {
 		let (hide, styled) = self.link_marks(line, len, first_col, last_col);
 		let marked = !hide.is_empty() || !styled.is_empty();
 		let colored = if marked { None } else { self.syntax_job(line, first_col, len, &text, v) };
-		let (drawn, runs) = match colored {
+		let (drawn, mut runs) = match colored {
 			Some(job) => job,
 			None if marked => link_job(&text, &hide, &styled, v, self.link_color),
 			None => {
@@ -1956,6 +2022,11 @@ impl Editor {
 				(text.clone(), vec![run])
 			}
 		};
+		if first_col == 0 && !marked {
+			for &(_, from, to, color) in self.colors.iter().filter(|c| c.0 == line) {
+				runs = recolor(runs, &drawn, from, to, color);
+			}
+		}
 		let x = if self.wrap_on || first_col == 0 { 0.0 } else { self.x_in_line(line, first_col) };
 		let mut shaped = v.shape(ts, drawn.replace('\t', " "), &runs);
 		if drawn.contains('\t') {
@@ -2104,7 +2175,7 @@ impl Editor {
 		let (left, top) = (f32::from(area.left()), f32::from(area.top()));
 		let (width, height) = (f32::from(area.size.width), f32::from(area.size.height));
 		let (right, bottom) = (left + width, top + height);
-		let pad = if st.one_line { 2.0 } else { TOP_PAD };
+		let pad = if self.boxed { 0.0 } else if st.one_line { 2.0 } else { TOP_PAD };
 		self.pairs.clone_from(&st.pairs);
 
 		let n_lines = self.buf.len_lines();
@@ -2273,7 +2344,7 @@ impl Editor {
 		// cut to each row, so one that crosses a break is painted on both rows.
 		if let Some(re) = highlight {
 			let color = st.search.opacity(0.45);
-			let near = st.search_count.map(|n| self.near_on(&rows, re, n, st.search_forward));
+			let near = st.search_count.map(|n| self.near_on(&rows, re, n, st.search_forward, wake));
 			let mut budget = MAX_HIGHLIGHTS;
 			let mut of_line: Option<(usize, Vec<(usize, usize)>)> = None;   // the matches of the line the previous row belongs to
 			'rows: for vr in &rows {
@@ -2422,14 +2493,37 @@ impl Editor {
 	}
 
 	// the matches to paint when only `n` of them are, as (line, columns): those on the lines of `rows`
-	fn near_on(&mut self, rows: &[VRow], re: &Regex, n: usize, forward: bool) -> Vec<(usize, usize, usize)> {
+	fn near_on(&mut self, rows: &[VRow], re: &Regex, n: usize, forward: bool, wake: &Wake) -> Vec<(usize, usize, usize)> {
 		let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Vec::new() };
-		let key = (re.as_str().to_owned(), self.caret, n, forward);
-		if self.near.as_ref().is_none_or(|near| near.key != key) {
-			self.near = Some(Near { matches: self.buf.matches_near(re, self.caret, forward, n), key });
+		let near = &mut self.near;
+		let key = (re.as_str().to_owned(), self.caret, n, forward, near.text);
+		if let Some((of, rx)) = &near.job {
+			match rx.try_recv() {
+				Err(TryRecvError::Empty) => {}
+				done => {
+					if of.4 == near.text && let Ok(matches) = done {
+						(near.key, near.matches) = (of.clone(), matches);
+					}
+					near.job = None;
+				}
+			}
+		}
+		if near.key.0 != key.0 {
+			near.matches.clear();            // of another pattern
+			near.key = NearKey::default();
+			near.key.0.clone_from(&key.0);
+		}
+		if near.key != key && near.job.is_none() {
+			let (tx, rx) = mpsc::channel();
+			let (snap, re, wake, caret) = (self.buf.snapshot(), re.clone(), wake.clone(), self.caret);
+			near.job = Some((key, rx));
+			std::thread::spawn(move || {
+				let _ = tx.send(snap.matches_near(&re, caret, forward, n));
+				wake.now();
+			});
 		}
 		let (top, end) = (self.buf.line_to_char(first.line), self.buf.line_end(last.line));
-		self.near.iter().flat_map(|near| &near.matches).filter(|m| m.1 > top && m.0 < end).map(|&(a, b)| {
+		self.near.matches.iter().filter(|m| m.1 > top && m.0 < end).map(|&(a, b)| {
 			let (line, col) = self.buf.line_col(a);
 			(line, col, self.buf.line_col(b).1)
 		}).collect()
@@ -2450,7 +2544,7 @@ impl Editor {
 	// how far the window can be scrolled
 	fn scroll_max(&self, v: &View) -> Point<f64> {
 		let (w, h) = (f32::from(v.area.size.width) as f64, f32::from(v.area.size.height) as f64);
-		let content_w = if self.wrap_on { w } else { (v.text_x + self.widest.unwrap_or(0.0)) as f64 + 4.0 * v.char_w as f64 + 5.0 };
+		let content_w = if self.wrap_on { w } else { (v.text_x + self.widest.unwrap_or(0.0)) as f64 + if self.boxed && !v.one_line { 0.0 } else { 4.0 * v.char_w as f64 + 5.0 } };
 		let content_h = 2.0 * v.pad as f64 + self.total_rows() as f64 * v.row_h as f64;
 		point((content_w - w).max(0.0), (content_h - h).max(0.0))
 	}
@@ -2499,19 +2593,36 @@ impl Editor {
 
 	// ---------------------------------------------------------------- mouse
 
+	// the left button went down at `p`: is that a scroll bar? Then it is held from now on
+	pub fn grab_bar(&mut self, p: Point<Pixels>) -> bool {
+		let Some(v) = self.view.clone().filter(|v| !v.one_line) else { return false };
+		let Some(b) = self.bars(&v).into_iter().flatten().find(|b| b.track.contains(&p)) else { return false };
+		let along = |q: Point<Pixels>| f32::from(if b.vertical { q.y } else { q.x });
+		let len = f32::from(if b.vertical { b.thumb.size.height } else { b.thumb.size.width });
+		let on = along(p) - along(b.thumb.origin);
+		let grab = if (0.0..=len).contains(&on) { on } else { len / 2.0 };   // beside the thumb: it jumps there
+		self.drag = Some(Drag::Bar { vertical: b.vertical, grab });
+		self.drag_bar(p, b.vertical, grab);
+		true
+	}
+
+	// the line and the column (in bytes) at a point, both from 1; None below the last line
+	pub fn place_at(&self, p: Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+		let v = self.view.as_ref()?;
+		let y = f32::from(p.y - v.area.top()) as f64 + self.scroll.y - v.pad as f64;
+		if y < 0.0 || y >= self.total_rows() as f64 * v.row_h as f64 {
+			return None;
+		}
+		let (line, col) = self.buf.line_col(self.hit(p, v, window));
+		Some((line + 1, self.buf.line_slice(line, 0, col).len() + 1))
+	}
+
 	// The left button went down at `p`: move the caret, select a word or a line, add a cursor, or grab a scroll bar.
 	pub fn mouse_down(&mut self, p: Point<Pixels>, clicks: usize, m: Modifiers, window: &Window) {
-		let Some(v) = self.view.clone() else { return };
-		if !v.one_line {
-			for b in self.bars(&v).into_iter().flatten().filter(|b| b.track.contains(&p)) {
-				let along = |q: Point<Pixels>| f32::from(if b.vertical { q.y } else { q.x });
-				let len = f32::from(if b.vertical { b.thumb.size.height } else { b.thumb.size.width });
-				let on = along(p) - along(b.thumb.origin);
-				let grab = if (0.0..=len).contains(&on) { on } else { len / 2.0 };   // beside the thumb: it jumps there
-				self.drag = Some(Drag::Bar { vertical: b.vertical, grab });
-				return self.drag_bar(p, b.vertical, grab);
-			}
+		if self.grab_bar(p) {
+			return;
 		}
+		let Some(v) = self.view.clone() else { return };
 		if clicks < 2 {
 			self.clicked = None;
 		}

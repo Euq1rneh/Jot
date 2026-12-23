@@ -368,7 +368,7 @@ fn snapshot_search_matches_and_stops() {
 	let (ra, ma) = (r.idx_at(10, 0), m.idx_at(10, 0));
 	r.edit(ra, 0, &big, ra, ra, EditKind::Other);
 	m.edit(ma, 0, &big, ma, ma, EditKind::Other);
-	let snap = m.snapshot().unwrap();
+	let snap = m.snapshot();
 	m.edit(0, 0, "changed after the snapshot\n", 0, 0, EditKind::Other);   // must not show up in the copy
 	let rx = re("pasted 2999 zzz");
 	let stop = AtomicBool::new(false);
@@ -377,8 +377,12 @@ fn snapshot_search_matches_and_stops() {
 	assert_eq!(a, b);
 	assert!(a.is_some());
 	let stopped = AtomicBool::new(true);
-	assert!(m.snapshot().unwrap().find_until(&re("foo"), 0, true, &stopped).is_none());
-	assert!(r.snapshot().is_none());
+	assert!(m.snapshot().find_until(&re("foo"), 0, true, &stopped).is_none());
+	// of a normal file as well, and it is known whether the text is still the same
+	let snap = r.snapshot();
+	assert!(r.same_text(&snap));
+	r.edit(0, 0, "x", 0, 0, EditKind::Other);
+	assert!(!r.same_text(&snap) && snap.len_chars() + 1 == r.len_chars());
 }
 
 #[test]
@@ -587,4 +591,26 @@ fn the_next_matches_are_counted_from_the_caret_and_go_round() {
 	}
 	let blank = Regex::new("x*").unwrap();
 	assert!(Buffer::from_text("abc\n").matches_near(&blank, 0, true, 5).is_empty());
+}
+
+#[test]
+fn saving_in_place_keeps_the_file_and_leaves_no_copy() {
+	let dir = std::env::temp_dir().join("jot_save_in_place");
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let (path, twin, copy) = (dir.join("a.txt"), dir.join("twin.txt"), dir.join("swap").join("a.jot-swap"));
+	let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+	let save = |text: &str, copy: &std::path::Path| Buffer::from_text(text).save_in_place(&path, copy, "HEAD\n");
+	save("one\n", &copy).unwrap();                       // a new file
+	std::fs::hard_link(&path, &twin).unwrap();           // a second name shows whether it is still the same file
+	for text in ["longer than before, é\r\n", "short", "", "again\n"] {
+		save(text, &copy).unwrap();
+		assert_eq!((read(&path).as_str(), read(&twin).as_str()), (text, text));
+		assert_eq!(std::fs::read_dir(dir.join("swap")).unwrap().count(), 0);
+	}
+	Buffer::from_text("kept").write_copy(&copy, "HEAD\n").unwrap();
+	assert_eq!(read(&copy), "HEAD\nkept");
+	// no place for the safety copy: it is still saved
+	save("without a copy", &path.join("swap")).unwrap();
+	assert_eq!(read(&path), "without a copy");
 }

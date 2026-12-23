@@ -331,7 +331,7 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 
 	// a search on another thread: the window keeps drawing, and Esc stops it quickly
 	use std::sync::atomic::{AtomicBool, Ordering};
-	let snap = e.buf.snapshot().unwrap();
+	let snap = e.buf.snapshot();
 	let never = Regex::new("^this appears nowhere$").unwrap();
 	let t = Instant::now();
 	let job = std::thread::spawn(move || {
@@ -344,7 +344,7 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 		std::thread::sleep(std::time::Duration::from_millis(16));
 	}
 	println!("full search on a thread: {:?} -> {:?}; slowest frame meanwhile {:?}", t.elapsed(), job.join().unwrap(), worst);
-	let snap = e.buf.snapshot().unwrap();
+	let snap = e.buf.snapshot();
 	let stop = std::sync::Arc::new(AtomicBool::new(false));
 	let s2 = stop.clone();
 	let never = Regex::new("^this appears nowhere$").unwrap();
@@ -675,7 +675,11 @@ fn wrap_mid_file(cx: &mut gpui::TestAppContext) {
 
 // how many search highlight rectangles one frame paints
 fn highlight_rects(s: &mut Screen, e: &mut Editor, st: &EditorStyle, re: &Regex) -> usize {
-	quads(&s.draw(e, st, 800.0, Some(re), false), st.search.opacity(0.45))
+	loop {
+		let paint = s.draw(e, st, 800.0, Some(re), false);
+		if e.near.job.is_none() { return quads(&paint, st.search.opacity(0.45)); }      // else they are still being looked up
+		std::thread::sleep(Duration::from_millis(1));
+	}
 }
 
 #[gpui::test]
@@ -1145,14 +1149,15 @@ fn syntax_colors_are_painted_followed_through_edits_and_switched_off(cx: &mut gp
 	e.set_grammar(Some(g.clone()));
 	assert!(!paints_text_in(&mut s, &mut e, &st, kw));            // a grammar but no palette: still off
 	e.syntax_palette = Some(pal);
-	frame(&mut s, &mut e, &st, 800.0, false);
-	assert!(paints_text_in(&mut s, &mut e, &st, kw));             // on
+	assert!(!paints_text_in(&mut s, &mut e, &st, kw));            // on, but the frame does not wait for the colors
+	while e.syntax.as_ref().unwrap().busy() { frame(&mut s, &mut e, &st, 800.0, false); }
+	assert!(paints_text_in(&mut s, &mut e, &st, kw));
 	e.jump_to(0);
 	text(&mut e, "pub ");                                                 // typed: followed in the tree
 	assert_eq!(doc(&e), "pub fn main() {}\n\tlet x = 1;\n");
 	frame(&mut s, &mut e, &st, 800.0, false);
 	assert!(paints_text_in(&mut s, &mut e, &st, kw));
-	press(&mut e, "z", CMD);                                           // undone: parsed again
+	press(&mut e, "z", CMD);                                           // undone
 	assert_eq!(doc(&e), "fn main() {}\n\tlet x = 1;\n");
 	frame(&mut s, &mut e, &st, 800.0, false);
 	assert!(paints_text_in(&mut s, &mut e, &st, kw));
@@ -1171,7 +1176,7 @@ fn syntax_colors_are_painted_followed_through_edits_and_switched_off(cx: &mut gp
 	for _ in 0..3 { assert!(!paints_text_in(&mut s, &mut big, &st, kw)); }
 }
 
-// a text too big to parse on the spot: colors arrive from the worker, and typing meanwhile is not held up
+// a bigger text: colors arrive from the worker, and typing meanwhile is not held up
 #[gpui::test]
 fn a_big_text_is_colored_from_a_thread(cx: &mut gpui::TestAppContext) {
 	let mut s = Screen::new(cx);
@@ -1235,7 +1240,7 @@ fn diagnostics_are_found_by_caret_and_walked_in_order() {
 #[test]
 fn a_long_answer_is_narrowed_by_the_typed_word_before_it_is_cut() {
 	// a server like Godot's sends everything in reach and leaves the filtering to the client
-	let item = |l: String| CompItem { label: l.clone(), insert: l.clone(), filter: l, kind: 'f', snippet: false };
+	let item = |l: String| CompItem { label: l.clone(), insert: l.clone(), lower: l.to_lowercase(), filter: l, kind: 'f', snippet: false };
 	let mut items: Vec<CompItem> = (0..3000).map(|i| item(format!("alpha{i:04}"))).collect();
 	items.push(item("math_things".to_owned()));            // far past any cut of the first 500
 	let mut e = ed("let x = math_");
@@ -1252,7 +1257,7 @@ fn a_long_answer_is_narrowed_by_the_typed_word_before_it_is_cut() {
 
 #[test]
 fn the_completion_list_filters_walks_and_inserts() {
-	let item = |l: &str| CompItem { label: format!("{l}()"), insert: l.to_owned(), filter: l.to_owned(), kind: 'f', snippet: false };
+	let item = |l: &str| CompItem { label: format!("{l}()"), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', snippet: false };
 	let mut e = ed("let x = fo");
 	e.jump_to(e.buf.len_chars());
 	assert_eq!(e.word_start(), 8);
@@ -1323,7 +1328,7 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 		(quads(&out, bg), quads(&out, sel))
 	};
 	frame(&mut e, true);
-	let items = (0..30).map(|i| CompItem { label: format!("fo{i}"), insert: format!("fo{i}"), filter: format!("fo{i}"), kind: 'f', snippet: false }).collect();
+	let items = (0..30).map(|i| CompItem { label: format!("fo{i}"), insert: format!("fo{i}"), filter: format!("fo{i}"), lower: format!("fo{i}"), kind: 'f', snippet: false }).collect();
 	assert!(e.open_completion(items, 8));
 	assert_eq!(frame(&mut e, true), (1, 1));       // the list and its selected row
 	for _ in 0..12 {
@@ -1334,7 +1339,7 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 	assert_eq!(frame(&mut e, true), (0, 0));
 	assert!(e.comp.is_none());
 	e.extra.clear();
-	let items = vec![CompItem { label: "foo".into(), insert: "foo".into(), filter: "foo".into(), kind: 'f', snippet: false }];
+	let items = vec![CompItem { label: "foo".into(), insert: "foo".into(), filter: "foo".into(), lower: "foo".into(), kind: 'f', snippet: false }];
 	assert!(e.open_completion(items, 8));
 	frame(&mut e, false);                            // the keyboard went to the command bar
 	assert!(e.comp.is_none());
@@ -1344,7 +1349,7 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 fn enter_on_the_completion_list_inserts_and_adds_no_line() {
 	let mut e = ed("let x = fo");
 	e.jump_to(10);
-	let item = |l: &str| CompItem { label: l.to_owned(), insert: l.to_owned(), filter: l.to_owned(), kind: 'f', snippet: false };
+	let item = |l: &str| CompItem { label: l.to_owned(), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', snippet: false };
 	assert!(e.open_completion(vec![item("foo"), item("food")], 8));
 	press(&mut e, "down", NONE);
 	press(&mut e, "enter", NONE);
@@ -1368,7 +1373,7 @@ fn snippets_are_read_the_way_servers_write_them() {
 
 #[test]
 fn tab_walks_through_the_parameters_of_an_inserted_function() {
-	let item = |insert: &str| CompItem { label: "func(…)".to_owned(), insert: insert.to_owned(), filter: "func".to_owned(), kind: 'f', snippet: true };
+	let item = |insert: &str| CompItem { label: "func(…)".to_owned(), insert: insert.to_owned(), filter: "func".to_owned(), lower: "func".to_owned(), kind: 'f', snippet: true };
 	let mut e = ed("let x = fu");
 	e.jump_to(10);
 	assert!(e.open_completion(vec![item("func(${1:alpha}, ${2:b})$0")], 8));
@@ -1553,4 +1558,39 @@ fn only_some_matches_are_highlighted(cx: &mut gpui::TestAppContext) {
 	frame(&mut s, &mut e, &st, 800.0, false);
 	e.scroll_by(0.0, -5000.0);
 	assert_eq!(highlight_rects(&mut s, &mut e, &st, &re), 0);
+}
+
+// Undo and redo (also of several cursors at once) are followed edit by edit: the colors are not thrown away, and once
+// the parse is done they are what a new parse of the text gives.
+#[test]
+fn undo_and_redo_keep_the_colors() {
+	let g = Arc::new(Grammar::new("rust", tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap());
+	let colors = |s: &mut Syntax, r: &ropey::Rope| {
+		let n = r.len_bytes();
+		for _ in 0..5000 {
+			s.update(r, 0..n, &Wake::default());
+			if !s.busy() { break; }
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		(0..n).map(|b| s.hl().group_at(b)).collect::<Vec<_>>()
+	};
+	let mut e = Editor::new();
+	e.load(Buffer::from_text("fn é() {}\nfn b() {}\nfn c() {}\n"));
+	e.set_grammar(Some(g.clone()));
+	let first = colors(e.syntax.as_mut().unwrap(), e.buf.rope().unwrap());
+	assert!(first[0] != 0);
+	for l in 0..3 {
+		let at = e.buf.line_to_char(l);
+		if l == 0 { e.jump_to(at) } else { e.extra.push((at, at)); }
+	}
+	e.each(|e| e.type_text("pub /*é*/ "));
+	e.undo();
+	assert_eq!(e.buf.slice_string(0, 99), "fn é() {}\nfn b() {}\nfn c() {}\n");
+	assert_eq!(e.syntax.as_ref().unwrap().hl().groups, first, "before any new parse");
+	for back in [false, true, false, true] {
+		if back { e.undo() } else { e.redo() }
+		let got = colors(e.syntax.as_mut().unwrap(), e.buf.rope().unwrap());
+		assert_eq!(got, colors(&mut Syntax::new(g.clone()), e.buf.rope().unwrap()));
+		assert_eq!(got == first, back);
+	}
 }

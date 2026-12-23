@@ -9,17 +9,17 @@
 // The symbol defaults to tree_sitter_<folder name, '-' as '_'>. Lines are `key value...`, `#` starts a comment.
 //
 // Only text held in a rope is highlighted (a memory-mapped large file is not), and nothing over MAX_BYTES.
-// Parsing never holds up typing: a text of up to SYNC_BYTES is parsed on the spot (a millisecond or two), a bigger one
-// on a worker thread that also colors a window of bytes around the screen. Edits that come in meanwhile are applied
-// to the colors and the tree as they are made, and replayed onto the worker's result, so what is on screen stays
-// aligned with the text and only the newest bytes may be a moment late.
-//  undo / redo / reload parse again from scratch (typing is incremental); on Windows a loaded grammar's
+// The UI thread never parses, colors, looks at the folder or loads a grammar: threads do, for a text of any size, and
+// wake the window when they are done. A worker colors a window of bytes around the screen. Edits that come in meanwhile
+// are applied to the colors and the tree as they are made, and replayed onto the worker's result, so what is on screen
+// stays aligned with the text and only the newest bytes may be a moment late.
+//  a reload parses again from scratch (typing, undo and redo are incremental); on Windows a loaded grammar's
 // dll is locked until Jot exits; no injections (a language inside another).
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,8 +33,7 @@ use tree_sitter_language::LanguageFn;
 use crate::wake::Wake;
 
 pub const MAX_BYTES: usize = 16 << 20;     // bigger texts are not highlighted (a 10 MB file takes a few seconds to parse the first time, in the background)
-const SYNC_BYTES: usize = 64 << 10;       // up to this many bytes are parsed on the spot, no thread
-const MARGIN: usize = 64 << 10;           // bytes colored beyond the screen on each side, so scrolling does not need a query
+const MARGIN: usize = 64 << 10;           // bytes colored beyond the screen on each side, so scrolling rarely has to wait for a query
 pub const MAX_VISIBLE: usize = 1 << 20;        // bytes on screen worth coloring (a minified file is not)
 const RESCAN: Duration = Duration::from_secs(2);
 const MANIFEST: &str = "manifest.jot";
@@ -87,12 +86,15 @@ impl Grammar {
 
 // ---------------------------------------------------------------- the folder of language packs
 
+#[derive(Clone)]
 struct Pack {
 	exts: Vec<String>,
 	lib: PathBuf,
 	symbol: String,
 	query: PathBuf,
 }
+
+type Packs = HashMap<String, (Pack, [Option<SystemTime>; 3])>;     // folder name -> pack and its modified times
 
 #[derive(Default)]
 pub struct Registry {
@@ -102,7 +104,9 @@ pub struct Registry {
 	by_ext: HashMap<String, String>,                 // extension or file name, lowercase -> folder name
 	loaded: HashMap<String, Arc<Grammar>>,
 	failed: HashMap<String, String>,                 // tried once and did not load; tried again when the pack changes
-	checked: Option<Instant>,
+	loading: HashMap<String, Receiver<Result<Grammar, String>>>,     // being loaded on a thread
+	scanning: Option<Receiver<Packs>>,               // a thread is looking at the folder
+	checked: Option<Instant>,                        // when that was last done
 	pub errors: Vec<String>,                         // new failures, for the caller to show
 }
 
@@ -150,24 +154,73 @@ fn load(name: &str, p: &Pack) -> Result<Grammar, String> {
 	}
 }
 
+fn read_packs(dir: &Path) -> Packs {
+	std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+		let name = e.file_name().to_string_lossy().into_owned();
+		read_pack(&e.path(), &name).map(|found| (name, found))
+	}).collect()
+}
+
+// `f` on a thread of its own; the window is woken when the answer is there
+fn on_thread<T: Send + 'static>(wake: &Wake, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+	let (tx, rx) = mpsc::channel();
+	let wake = wake.clone();
+	std::thread::spawn(move || {
+		let _ = tx.send(f());
+		wake.now();
+	});
+	rx
+}
+
 impl Registry {
-	// Looks at the folder again, at most every RESCAN (or at once when the folder is another one or `force`).
-	// A pack that is new, changed or gone is reloaded when next needed; the others are left alone.
-	pub fn refresh(&mut self, dir: &Path, force: bool) {
-		if !force && self.dir == dir && self.checked.is_some_and(|t| t.elapsed() < RESCAN) {
-			return;
-		}
-		self.checked = Some(Instant::now());
+	// Called every frame: takes in what the threads have finished, and has the folder looked at again, at most every
+	// RESCAN (or at once when it is another folder). A pack that is new, changed or gone is reloaded when next needed; the
+	// others are left alone.
+	pub fn refresh(&mut self, dir: &Path, wake: &Wake) {
+		self.collect();
 		if self.dir != dir {
-			*self = Self { dir: dir.to_path_buf(), checked: self.checked, ..Self::default() };
+			*self = Self { dir: dir.to_path_buf(), ..Self::default() };
 		}
-		let mut seen: HashMap<String, (Pack, [Option<SystemTime>; 3])> = HashMap::new();
-		for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-			let name = e.file_name().to_string_lossy().into_owned();
-			if let Some(found) = read_pack(&e.path(), &name) {
-				seen.insert(name, found);
+		if self.scanning.is_none() && self.checked.is_none_or(|t| t.elapsed() >= RESCAN) {
+			let dir = dir.to_path_buf();
+			self.scanning = Some(on_thread(wake, move || read_packs(&dir)));
+		}
+	}
+
+	// the same for :syntax, which has to say what is there now
+	pub fn refresh_now(&mut self, dir: &Path) {
+		if self.dir != dir {
+			*self = Self { dir: dir.to_path_buf(), ..Self::default() };
+		}
+		self.scanning = None;
+		self.found(read_packs(dir));
+	}
+
+	fn collect(&mut self) {
+		match self.scanning.as_ref().map(|rx| rx.try_recv()) {
+			Some(Ok(seen)) => self.found(seen),
+			Some(Err(TryRecvError::Disconnected)) => (self.scanning, self.checked) = (None, Some(Instant::now())),
+			_ => {}
+		}
+		let done: Vec<_> = self.loading.iter().filter_map(|(name, rx)| match rx.try_recv() {
+			Ok(made) => Some((name.clone(), made)),
+			Err(TryRecvError::Empty) => None,
+			Err(TryRecvError::Disconnected) => Some((name.clone(), Err(format!("{name}: could not be loaded")))),
+		}).collect();
+		for (name, made) in done {
+			self.loading.remove(&name);
+			match made {
+				Ok(g) => { self.loaded.insert(name, Arc::new(g)); }
+				Err(e) => {
+					self.errors.push(e.clone());
+					self.failed.insert(name, e);
+				}
 			}
 		}
+	}
+
+	fn found(&mut self, seen: Packs) {
+		(self.scanning, self.checked) = (None, Some(Instant::now()));
 		let gone: Vec<String> = self.packs.keys().filter(|k| !seen.contains_key(*k)).cloned().collect();
 		for name in gone {
 			self.forget(&name);
@@ -186,6 +239,7 @@ impl Registry {
 		self.packs.remove(name);
 		self.stamps.remove(name);
 		self.loaded.remove(name);
+		self.loading.remove(name);
 		self.failed.remove(name);
 	}
 
@@ -199,26 +253,17 @@ impl Registry {
 		self.pack_name(path).cloned()
 	}
 
-	pub fn for_path(&mut self, path: &str) -> Option<Arc<Grammar>> {
+	// None also while the grammar is still being loaded: the window is woken when it is there
+	pub fn for_path(&mut self, path: &str, wake: &Wake) -> Option<Arc<Grammar>> {
 		let name = self.pack_name(path)?.clone();
 		if let Some(g) = self.loaded.get(&name) {
 			return Some(g.clone());
 		}
-		if self.failed.contains_key(&name) {
-			return None;
+		if !self.failed.contains_key(&name) && !self.loading.contains_key(&name) {
+			let (pack, of) = (self.packs[&name].clone(), name.clone());
+			self.loading.insert(name, on_thread(wake, move || load(&of, &pack)));
 		}
-		match load(&name, &self.packs[&name]) {
-			Ok(g) => {
-				let g = Arc::new(g);
-				self.loaded.insert(name, g.clone());
-				Some(g)
-			}
-			Err(e) => {
-				self.errors.push(e.clone());
-				self.failed.insert(name, e);
-				None
-			}
-		}
+		None
 	}
 
 	// "rust(rs) python(py pyi)", and the packs that did not load
@@ -266,10 +311,10 @@ pub struct Syntax {
 	hl: Hl,                                  // colors of a window of bytes, kept in step with the edits
 	dirty: bool,                             // the text changed since the last parse started
 	epoch: u64,                              // counts invalidations: a parse that started before one is thrown away
-	running: Option<mpsc::Receiver<Done>>,
+	running: Option<Receiver<Done>>,
 	behind: Vec<InputEdit>,                  // edits made since the running parse started
 	broken: bool,                            // a worker died: no more highlighting for this text
-	pub sync_max: usize,                     // texts up to this size are parsed on the spot
+	trash: Vec<Tree>,                        // trees that are no longer used: freeing one of a big text takes tens of ms, so the next worker does it
 	g: Arc<Grammar>,                         // last: the parser and tree go before the library does
 }
 
@@ -358,7 +403,7 @@ impl Syntax {
 		let _ = parser.set_language(&g.lang);       // Grammar::new already checked it
 		Self {
 			parser: Some(parser), tree: None, hl: Hl::default(), dirty: true, epoch: 0, running: None, behind: Vec::new(),
-			broken: false, sync_max: SYNC_BYTES, g,
+			broken: false, trash: Vec::new(), g,
 		}
 	}
 
@@ -395,7 +440,7 @@ impl Syntax {
 
 	// the text changed in a way that was not followed edit by edit: nothing is known about it until it is parsed again
 	pub fn invalidate(&mut self) {
-		self.tree = None;
+		self.trash.extend(self.tree.take());
 		self.hl = Hl::default();
 		self.behind.clear();
 		self.epoch += 1;
@@ -421,11 +466,7 @@ impl Syntax {
 							tree.edit(&e);
 							splice_hl(&mut hl, &e);
 						}
-						if let Some(old) = self.tree.replace(tree) {
-							// freeing the old tree of a big text takes tens of ms: not on the UI thread (the library stays loaded until it is gone)
-							let g = self.g.clone();
-							std::thread::spawn(move || { drop(old); drop(g); });
-						}
+						self.trash.extend(self.tree.replace(tree));
 						self.hl = hl;
 					}
 				}
@@ -434,16 +475,17 @@ impl Syntax {
 		}
 	}
 
-	// A worker parses a snapshot of the text (a rope is cloned in a moment) from the tree as it is now, colors `window`, and wakes the window.
+	// A worker parses a snapshot of the text (a rope is cloned in a moment) from the tree as it is now, colors `window`, and
+	// wakes the window. When the text has not changed since the last parse it only colors.
 	fn launch(&mut self, r: &Rope, window: Range<usize>, ctx: &Wake) {
 		let Some(mut parser) = self.parser.take() else { return };
 		let (rope, old, g, ctx, epoch) = (r.clone(), self.tree.clone(), self.g.clone(), ctx.clone(), self.epoch);
 		let (tx, rx) = mpsc::channel();
 		self.running = Some(rx);
 		self.behind.clear();
-		self.dirty = false;
+		let (dirty, trash) = (std::mem::replace(&mut self.dirty, false), std::mem::take(&mut self.trash));
 		std::thread::spawn(move || {
-			let tree = parse(&mut parser, &rope, old.as_ref());
+			let tree = if dirty { parse(&mut parser, &rope, old.as_ref()) } else { old.clone() };
 			let hl = match &tree {
 				Some(t) => Hl { base: window.start, groups: query_colors(&g, t, &rope, window.clone()) },
 				None => Hl::default(),
@@ -451,42 +493,38 @@ impl Syntax {
 			drop((rope, old));
 			let _ = tx.send(Done { parser, tree, hl, epoch });
 			ctx.now();
+			drop(trash);
 			drop(g);       // after the parser and the trees: the library is last
 		});
 	}
 
-	// Called every frame with the bytes on screen: starts or collects parses, and makes sure the colors cover `want`.
-	// Cheap when nothing changed. Returns the colors (they may be a parse behind).
-	pub fn update(&mut self, r: &Rope, want: Range<usize>, ctx: &Wake) -> &Hl {
+	// Called every frame with the bytes on screen: takes in what a worker has finished, and starts one when the text
+	// changed or the colors around `want` run out. What is on screen may be a parse behind.
+	pub fn update(&mut self, r: &Rope, want: Range<usize>, ctx: &Wake) {
 		self.collect();
 		let len = r.len_bytes();
 		if self.broken || len > MAX_BYTES || want.len() > MAX_VISIBLE {
 			self.hl.groups.clear();
-			self.dirty = false;                   // nothing to wait for; an edit or an invalidation makes it true again
-			return &self.hl;
+			return;
 		}
 		let window = want.start.saturating_sub(MARGIN)..(want.end + MARGIN).min(len);
-		if self.dirty && self.running.is_none() {
-			if len <= self.sync_max {
-				if let Some(p) = &mut self.parser {
-					if let Some(t) = parse(p, r, self.tree.as_ref()) {
-						self.tree = Some(t);
-					}
-					self.dirty = false;
-					self.behind.clear();
-					self.hl = Hl::default();           // made again just below
-				}
-			} else {
-				self.launch(r, window.clone(), ctx);
-			}
+		// before the screen gets to the end of them, so that scrolling finds its colors ready
+		let (from, to) = (self.hl.base, self.hl.base + self.hl.groups.len());
+		let short = (from > 0 && want.start < from + MARGIN / 2) || (to < len && want.end + MARGIN / 2 > to);
+		if self.running.is_none() && (self.dirty || (short && self.tree.is_some())) {
+			self.launch(r, window, ctx);
 		}
-		let covered = want.start >= self.hl.base && want.end <= self.hl.base + self.hl.groups.len();
-		if !covered {
-			if let Some(t) = &self.tree {
-				self.hl = Hl { base: window.start, groups: query_colors(&self.g, t, r, window) };
-			}
+	}
+}
+
+impl Drop for Syntax {
+	// a closed file: its tree is freed on another thread too (the library stays loaded until it is gone)
+	fn drop(&mut self) {
+		self.trash.extend(self.tree.take());
+		if !self.trash.is_empty() {
+			let (trash, g) = (std::mem::take(&mut self.trash), self.g.clone());
+			std::thread::spawn(move || { drop(trash); drop(g); });
 		}
-		&self.hl
 	}
 }
 

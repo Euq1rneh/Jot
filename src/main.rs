@@ -4,6 +4,7 @@ mod instance;
 mod links;
 mod lsp;
 mod buffer;
+mod disk;
 mod editor;
 mod folder;
 mod mapped;
@@ -25,7 +26,8 @@ use std::{fs, io};
 
 use gpui::{Keystroke, Modifiers, Rgba, SharedString};
 
-use buffer::Buffer;
+use buffer::{Buffer, Stamp};
+use disk::Disk;
 use config::migrate;
 use editor::Editor;
 use panel::Panel;
@@ -108,11 +110,9 @@ const DEFAULT_PAIRS: &str = "()[]{}\"\"''``";   // what `set pairs` starts out a
 const AUTOSAVE_DEFAULT: u64 = 30;                       // :set autosave without a number
 const AUTOSAVE_RANGE: (u64, u64) = (5, 3600);           // seconds between autosaves
 const SWAP_DEFAULT: u64 = 10;                           // :set swap without a number
-const MAX_DIAGNOSTICS: usize = 5000;                       // more than this many of a file are not kept
 const SWAP_RANGE: (u64, u64) = (2, 300);                // seconds between swap file writes
 const SWAP_MAGIC: &str = "JOTSWAP1";                    // first line of a swap file, then the file's path, then the text
 const SWAP_EXT: &str = "jot-swap";
-const SWAP_SYNC_MAX: usize = 1 << 20;                   // bigger texts are written on another thread
 
 const GRAMMARS_README: &str = "Language packs for syntax highlighting. One folder per language, dropped in while Jot runs:
 
@@ -214,6 +214,13 @@ jot.color.link = "#0088FF"
 jot.color.popup = "#44475A"
 jot.color.popupselected = "#6272A4"
 jot.color.popupfont = "#F8F8F2"
+
+-- the windows of plugins: without these they follow the colors above
+-- jot.color.windowbackground = "#21222C"
+-- jot.color.windowfont = "#F8F8F2"
+-- jot.color.windowborder = "#6272A4"
+-- jot.color.windowtitle = "#BD93F9"
+-- jot.color.windowselected = "#44475A"
 "##;
 
 const DEFAULT_SETTINGS: &str = r#"-- Jot Settings
@@ -354,12 +361,25 @@ enum ShellMsg {
 	Done { code: Option<i32>, cut: bool },   // cut: more than SHELL_MAX bytes, the rest was dropped
 }
 
-// a search of a large file running on another thread
+// a search running on another thread: of a large file, or for the pattern that is being typed
 struct SearchJob {
 	rx: mpsc::Receiver<Option<(usize, usize, bool)>>,
 	stop: Arc<AtomicBool>,
 	forward: bool,
 	inc: bool,        // for the pattern that is being typed (:set incsearch)
+}
+
+// an autosave running on another thread. The buffer can be typed in, and another one can be current, meanwhile
+struct SaveJob {
+	rx: mpsc::Receiver<Saved>,
+	id: u64,                    // the buffer
+	text: Buffer,               // what is being saved
+}
+
+enum Saved {
+	NoFile,                     // there is no such file (yet): only :w makes one
+	ChangedOutside,
+	Tried { result: io::Result<()>, before: Option<Stamp>, after: Option<Stamp> },     // the file before and after
 }
 
 // The search that follows the pattern while it is typed. Only Enter keeps the new place, see stop_inc.
@@ -393,6 +413,7 @@ struct Theme {
 	popup: [Rgba; 3],	// the completion list: background, selected row, text
 	diag: [Rgba; 4],	// the line under an error, warning, information and hint of a language server
 	link: Rgba,		// links in the tutor
+	window: [Option<Rgba>; 5],	// the windows of plugins, in the order of plugins::windows::COLORS (None: see there)
 }
 
 // A buffer that is not the current one. The current buffer lives in the Jot fields (ed, edit_id, filename,
@@ -434,12 +455,13 @@ struct Jot {
 	source_stack: Vec<PathBuf>,  // the files currently being sourced, outermost first
 	converted: bool,			// .jot files of an older Jot were turned into Lua files at this start
 	lua: mlua::Lua,			// runs the configuration files (config.rs)
-	plugins: plugins::Plugins,	// what jot.plugin loaded, and what their code waits for
+	plugins: plugins::Plugins,	// the plugins that are loaded, and what their code waits for
 	hits: Vec<String>,    		// the candidates for the command line text
 	hit_i: Option<usize>, 		// which candidate Tab last picked (None = none yet)
 	head: String,         		// the text before the candidate, e.g. ":source Jot/",
 	font_family: SharedString,	// the font everything is drawn with
 	ligatures: bool,			// draw the ligatures of the font (set ligatures), not in the terminals
+	font_name: String,		// what :set font was given, empty for the font that Jot comes with
 	font_file: Option<PathBuf>,	// :set font chose this file: view.rs loads it before the next frame
 	show_hits: bool,        	// true after Tab, false as soon as the user edits the command text
 	search_pat: String,		// last committed search pattern
@@ -461,7 +483,9 @@ struct Jot {
 	full: Option<usize>,		// the terminal of the current buffer, if it is one (like ed, it belongs to docs[cur])
 	wake: Wake,				// asks the window for a redraw when a terminal has something new
 	last_shell: String,		// for :!!
-	search_job: Option<SearchJob>,	// Some while a large file is being searched
+	search_job: Option<SearchJob>,	// Some while a search runs
+	save_job: Option<SaveJob>,	// Some while autosave writes
+	disk: Disk,				// writes and deletes the swap files
 	loading: Option<String>,		// the "lines are still being counted" message, until it is replaced
 	docs: Vec<Option<Doc>>,		// one slot per buffer; the current one's slot is None
 	cur: usize,				// index of the current buffer in docs
@@ -518,6 +542,7 @@ impl Default for Theme {
 			popup: [rgb(68, 71, 90), rgb(98, 114, 164), rgb(248, 248, 242)],
 			diag: [rgb(255, 85, 85), rgb(255, 184, 108), rgb(139, 233, 253), rgb(98, 114, 164)],
 			link: rgb(0, 136, 255),
+			window: [None; 5],
 		}
 	}
 }
@@ -534,22 +559,6 @@ fn is_folder(path: &Path) -> Result<TriBool, io::Error> {
 		Ok(TriBool::Yes)
 	} else {
 		Ok(TriBool::Unknown)
-	}
-}
-
-// the letter the completion list shows before an entry
-fn comp_kind(kind: u8) -> char {
-	match kind {
-		2 | 3 | 4 => 'f',      // method, function, constructor
-		5 | 10 => 'p',         // field, property
-		6 => 'v',
-		7 | 8 | 22 | 25 => 't',   // class, interface, struct, type parameter
-		9 => 'm',
-		13 | 20 => 'e',        // enum, enum member
-		14 => 'k',
-		15 => 's',
-		21 => 'c',
-		_ => '-',
 	}
 }
 
@@ -648,6 +657,15 @@ fn parse_substitute(s: &str) -> Option<(String, String, String)> {
 	Some((parts.pop()?, rep, flags))
 }
 
+// A pattern as / takes it. smartcase: one containing a capital letter is case sensitive.
+fn compile_pattern(pat: &str, ignore_case: bool, smart_case: bool) -> Result<regex::Regex, regex::Error> {
+	let has_upper = pat.chars().any(|c| c.is_uppercase());
+	regex::RegexBuilder::new(pat)
+		.case_insensitive(ignore_case && !(smart_case && has_upper))
+		.multi_line(true)                 // ^ and $ match at every line, like in Vim
+		.build()
+}
+
 // Substitute in every line of `text` (the first match only, all of them with `global`); returns the new text
 // and how many substitutions were made. A \r before a line break is left alone.
 fn substitute(text: &str, re: &regex::Regex, rep: &str, global: bool) -> (String, usize) {
@@ -710,7 +728,7 @@ impl Jot {
 			Error::UnknownCommand(command) => format!("E: Unknown command {command}"),
 			Error::UnknownSetArg(arg) => format!("E: Unknown set argument {arg}"),
 			Error::UnknownCaretType(caret_type) => format!("E: Unknown caret type {caret_type}. Available types: block, line"),
-			Error::ColorUsage => "E: color <border|background|cborder|cbackground|sbackground|sborder|font|caret|selection|search|cursorline|matchbracket|tab|tabselected|modeedit|modecommand|modefont|splash|error|warning|info|hint|popup|popupselected|popupfont|link|keyword|string|comment|function|type|number|constant|operator|punctuation|variable|property> <hex> (tab and tabselected also take 'default')".to_owned(),
+			Error::ColorUsage => "E: color <border|background|cborder|cbackground|sbackground|sborder|font|caret|selection|search|cursorline|matchbracket|tab|tabselected|modeedit|modecommand|modefont|splash|error|warning|info|hint|popup|popupselected|popupfont|link|windowbackground|windowfont|windowborder|windowtitle|windowselected|keyword|string|comment|function|type|number|constant|operator|punctuation|variable|property> <hex> (tab, tabselected and the window ones also take 'default')".to_owned(),
 			Error::BadHexColor(hex) => format!("E: Invalid hex color {hex}"),
 			Error::UnknownColorElement(name) => format!("E: Unknown color element {name}"),
 			Error::BadFontSize(v) => format!("E: Invalid font size '{v}' (use a number from 1 to 72)"),
@@ -867,6 +885,12 @@ impl Jot {
 			self.head = cmd[..=sp].to_owned();
 			return;
 		}
+		if command == "plugin" {
+			let typed = &cmd[sp + 1..];
+			self.hits = self.plugin_hits().into_iter().filter(|h| h.starts_with(typed)).collect();
+			self.head = cmd[..=sp].to_owned();
+			return;
+		}
 		if !["e", "e!", "w", "w!", "wq", "wq!", "cd", "source", "theme"].contains(&command) {
 			return;                                      // this command takes no path
 		}
@@ -911,7 +935,7 @@ impl Jot {
 			other => return self.error_log(Error::WrongArgument { arg: other.to_owned(), cmd: "syntax".to_owned() }),
 		}
 		let dir = self.config_dir.join(LANGUAGES_DIR_NAME);
-		self.registry.refresh(&dir, true);
+		self.registry.refresh_now(&dir);
 		let this = match self.registry.name_for(&self.filename) {
 			Some(n) => self.registry.failure(&n).map_or(n.clone(), |e| format!("{n} FAILED: {e}")),
 			None => "no pack for it".to_owned(),
@@ -997,6 +1021,9 @@ impl Jot {
 
 	// fill in the next candidate (forward = Tab, backward = Shift+Tab). Returns true if the text changed.
 	fn complete(&mut self, forward: bool) -> bool {
+		if self.hits.is_empty() {
+			self.build_hits();                       // only now: it reads a folder, which would hold up typing
+		}
 		if self.hits.is_empty() {
 			return false;
 		}
@@ -1100,9 +1127,52 @@ impl Jot {
 		Ok(self.lsp.load(&self.config_dir, servers))
 	}
 
+	// jot.opt.name: what :set has made of it. The first letter says what it is: a boolean, a number, a text, a table of
+	// words, or "-" for nothing.
+	fn option(&self, name: &str) -> Option<String> {
+		let or_no = |v: Option<String>| v.map_or("bfalse".to_owned(), |v| format!("n{v}"));
+		let on = match name {
+			"number" => self.line_numbers,
+			"wrap" => self.wrap,
+			"cursorline" | "cul" => self.cursorline,
+			"matchbracket" | "mb" => self.matchbracket,
+			"showtabs" => self.showtabs,
+			"splash" => self.splash_on,
+			"lsp" => self.lsp_on,
+			"lsplog" => self.lsp_log,
+			"autoindent" => self.autoindent,
+			"autopair" => self.autopair,
+			"ignorecase" => self.ignore_case,
+			"smartcase" => self.smart_case,
+			"hlsearch" => self.hl_search,
+			"incsearch" | "is" => self.inc_search,
+			"ligatures" => self.ligatures,
+			"relativenumber" | "rnu" => match self.relative_range {
+				Some(n) if self.relative => return Some(format!("n{n}")),
+				_ => self.relative,
+			},
+			"syntax" if self.syntax_on && !self.syntax_only.is_empty() => return Some(format!("t{}", self.syntax_only.join(" "))),
+			"syntax" => self.syntax_on,
+			"autosave" => return Some(or_no(self.autosave.map(|s| s.to_string()))),
+			"swap" => return Some(or_no(self.swap.map(|s| s.to_string()))),
+			"scrolloff" | "so" => return Some(format!("n{}", self.scrolloff)),
+			"cfontsize" => return Some(format!("n{}", self.cmd_font_px)),
+			"sfontsize" => return Some(format!("n{}", self.status_font_px)),
+			"termsize" => return Some(format!("n{}", self.panel.rows)),
+			"hlcount" => return Some(self.hl_count.map_or("sall".to_owned(), |n| format!("n{n}"))),
+			"pairs" => return Some(format!("s{}", self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect::<String>())),
+			"caret" => return Some(if self.block_caret { "sblock" } else { "sline" }.to_owned()),
+			"font" => return Some(if self.font_name.is_empty() { "-".to_owned() } else { format!("s{}", self.font_name) }),
+			"home" => return Some(format!("s{}", self.home_dir)),
+			"winborder" => return Some(format!("s{}", self.plugins.windows.border.name())),
+			_ => return None,
+		};
+		Some(format!("b{on}"))
+	}
+
 	// what a configuration file asks for (config/prelude.lua). Returns the error, without the "E: "
 	fn host(&mut self, what: &str, a: &str, b: &str) -> Option<String> {
-		if !["set", "color", "map", "unmap", "theme", "source", "cmd"].contains(&what) {
+		if !["set", "color", "map", "unmap", "theme", "source", "cmd", "open"].contains(&what) {
 			return self.plugin_host(what, a, b);
 		}
 		self.cmd.clear();
@@ -1120,7 +1190,8 @@ impl Jot {
 				self.theme(&path);
 			}
 			"source" => self.source_cmd(a),
-			"cmd" => self.run(&if a.starts_with(':') { a.to_owned() } else { format!(":{a}") }),
+			"cmd" => self.caused_by(b, |j| j.run(&if a.starts_with(':') { a.to_owned() } else { format!(":{a}") })),
+			"open" => self.caused_by(b, |j| j.edit(a, false)),
 			_ => unreachable!("it is in the list above"),
 		}
 		self.cmd.strip_prefix("E: ").map(str::to_owned)
@@ -1204,8 +1275,16 @@ impl Jot {
 			return;
 		}
 
+		self.plugins.forget_file(&key);
+		let settings = self.source_stack.is_empty() && key == path_key(&self.config_dir.join(SETTINGS_FILE));
+		if settings {
+			self.settings_start();
+		}
 		self.source_stack.push(filepath.clone());
 		self.source_run(&filepath);
+		if settings {
+			self.load_other_plugins();
+		}
 		self.source_stack.pop();
 		if self.source_stack.is_empty() {
 			self.plugins_loaded();
@@ -1269,10 +1348,9 @@ impl Jot {
 		};
 
 		if hex == "default" {        // back to following the other colors
-			match element {
-				"tab" => self.theme.tab = None,
-				"tabselected" => self.theme.tabselected = None,
-				_ => self.error_log(Error::BadHexColor(hex.to_owned())),
+			match self.optional_color(element) {
+				Some(slot) => *slot = None,
+				None => self.error_log(Error::BadHexColor(hex.to_owned())),
 			}
 			return;
 		}
@@ -1282,38 +1360,56 @@ impl Jot {
 			return;
 		};
 
-		match element {
-			"border" => self.theme.border = color,
-			"background" => self.theme.background = color,
-			"cborder" => self.theme.cborder = color,
-			"cbackground" => self.theme.cbackground = color,
-			"sbackground" => self.theme.sbackground = color,
-			"sborder" => self.theme.sborder = color,
-			"font" => self.theme.font = color,
-			"caret" => self.theme.caret = color,
-			"selection" => self.theme.selection = color,
-			"search" => self.theme.search = color,
-			"cursorline" => self.theme.cursorline = color,
-			"matchbracket" => self.theme.matchbracket = color,
-			"tab" => self.theme.tab = Some(color),
-			"tabselected" => self.theme.tabselected = Some(color),
-			"modeedit" => self.theme.modeedit = color,
-			"modecommand" => self.theme.modecommand = color,
-			"modefont" => self.theme.modefont = color,
-			"splash" => self.theme.splash = color,
-			"popup" => self.theme.popup[0] = color,
-			"popupselected" => self.theme.popup[1] = color,
-			"popupfont" => self.theme.popup[2] = color,
-			"error" => self.theme.diag[0] = color,
-			"warning" => self.theme.diag[1] = color,
-			"info" => self.theme.diag[2] = color,
-			"hint" => self.theme.diag[3] = color,
-			"link" => self.theme.link = color,
-			_ => match syntax::GROUPS.iter().position(|g| *g == element) {
-				Some(i) => self.theme.syntax[i] = color,
-				None => self.error_log(Error::UnknownColorElement(element.to_owned())),
-			},
+		if let Some(slot) = self.optional_color(element) {
+			*slot = Some(color);
+		} else if let Some(slot) = self.color_slot(element) {
+			*slot = color;
+		} else {
+			self.error_log(Error::UnknownColorElement(element.to_owned()));
 		}
+	}
+
+	// the colors that follow others until they are set, by name
+	fn optional_color(&mut self, element: &str) -> Option<&mut Option<Rgba>> {
+		match element {
+			"tab" => Some(&mut self.theme.tab),
+			"tabselected" => Some(&mut self.theme.tabselected),
+			_ => {
+				let name = element.strip_prefix("window")?;
+				Some(&mut self.theme.window[plugins::windows::COLORS.iter().position(|c| *c == name)?])
+			}
+		}
+	}
+
+	// the colors that always have a value, by name
+	fn color_slot(&mut self, element: &str) -> Option<&mut Rgba> {
+		Some(match element {
+			"border" => &mut self.theme.border,
+			"background" => &mut self.theme.background,
+			"cborder" => &mut self.theme.cborder,
+			"cbackground" => &mut self.theme.cbackground,
+			"sbackground" => &mut self.theme.sbackground,
+			"sborder" => &mut self.theme.sborder,
+			"font" => &mut self.theme.font,
+			"caret" => &mut self.theme.caret,
+			"selection" => &mut self.theme.selection,
+			"search" => &mut self.theme.search,
+			"cursorline" => &mut self.theme.cursorline,
+			"matchbracket" => &mut self.theme.matchbracket,
+			"modeedit" => &mut self.theme.modeedit,
+			"modecommand" => &mut self.theme.modecommand,
+			"modefont" => &mut self.theme.modefont,
+			"splash" => &mut self.theme.splash,
+			"popup" => &mut self.theme.popup[0],
+			"popupselected" => &mut self.theme.popup[1],
+			"popupfont" => &mut self.theme.popup[2],
+			"error" => &mut self.theme.diag[0],
+			"warning" => &mut self.theme.diag[1],
+			"info" => &mut self.theme.diag[2],
+			"hint" => &mut self.theme.diag[3],
+			"link" => &mut self.theme.link,
+			_ => &mut self.theme.syntax[syntax::GROUPS.iter().position(|g| *g == element)?],
+		})
 	}
 	
 	fn set(&mut self, arg : &str) {
@@ -1450,6 +1546,11 @@ impl Jot {
 				Ok(rows @ 1..=200) => self.panel.rows = rows,
 				_ => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "termsize".to_owned() }),
 			},
+			"winborder" => match plugins::windows::Border::new(value.trim()) {
+				Some(b) => self.plugins.windows.border = b,
+				None => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "winborder".to_owned() }),
+			},
+			"winborder?" => self.cmd = format!("winborder {}", self.plugins.windows.border.name()),
 			"termsize?" => self.cmd = format!("termsize {}", self.panel.rows),
 			"sfontsize" => {
 				if let Some(px) = self.parse_font_px(value) {
@@ -1465,6 +1566,7 @@ impl Jot {
 
 		if font_path.is_file(){
 			self.font_file = Some(font_path);
+			self.font_name = path.to_owned();
 		} else {
 			self.error_log(Error::NoFontFile(path.to_owned()));
 		}
@@ -1629,6 +1731,7 @@ impl Jot {
 				return;
 			}
 		}
+		self.poll_save(true);
 		if self.dirty && !force {
 			return self.message_log(Message::UnsavedProgress);
 		}
@@ -1646,6 +1749,8 @@ impl Jot {
 
 	// without it, an empty buffer is left if it was the only one
 	fn remove_doc(&mut self, i: usize) {
+		self.poll_save(true);
+		self.event("close", i);
 		if i != self.cur {
 			self.docs.remove(i);
 			self.cur -= (i < self.cur) as usize;
@@ -1653,6 +1758,8 @@ impl Jot {
 		}
 		self.cancel_search();
 		self.drop_swap();             // closing: nothing left to recover (the buffer is saved, or thrown away on purpose)
+		let closed = self.take_current();
+		self.plugins.closed.push(closed);
 		if self.docs.len() == 1 {
 			let empty = Doc { ed: Editor::new(), id: new_id(), filename: NO_NAME.to_owned(), dirty: false, loading: None, full: None };
 			self.put_current(empty);
@@ -1661,12 +1768,13 @@ impl Jot {
 		self.docs.remove(self.cur);
 		self.cur = self.cur.min(self.docs.len() - 1);
 		if let Some(d) = self.docs[self.cur].take() {
-			self.put_current(d);       // the buffer that was closed is dropped with the fields it replaces
+			self.put_current(d);
 		}
 	}
 
 	// :wa, stops at the first buffer that cannot be written (and stays on it)
 	fn write_all(&mut self, force: bool) -> bool {
+		self.poll_save(true);
 		let (start, focus) = (self.cur, self.panel.focus);
 		for i in 0..self.docs.len() {
 			if !self.doc_dirty(i) {
@@ -1698,7 +1806,7 @@ impl Jot {
 		// It is deleted when the buffer is saved or thrown away, so one that is still there after a start is
 		// what a crash left behind. Large (memory-mapped) files get neither a swap file nor autosave.
 		//  two Jot windows at once see each other's swap files as crash leftovers (:recover! would delete
-		// them); a swap write that is still running on its thread can bring back a file that was just deleted.
+		// them).
 	
 		fn swap_path(&self, name: &str, id: u64) -> PathBuf {
 			let key = if name == NO_NAME {
@@ -1711,6 +1819,13 @@ impl Jot {
 			self.config_dir.join("swap").join(format!("{key}.{}.{SWAP_EXT}", std::process::id()))
 		}
 	
+		// for Buffer::save_in_place: where the safety copy of a save goes, and how it starts. It is a swap file of its own, so
+		// that a save on a thread does not delete what write_swap wrote meanwhile.
+		fn save_copy(&self, path: &Path) -> (PathBuf, String) {
+			let name = path.to_string_lossy().replace('\\', "/");
+			(self.swap_path(&name, 0).with_extension(format!("save.{SWAP_EXT}")), format!("{SWAP_MAGIC}\n{name}\n"))
+		}
+
 		// write the current buffer's text to its swap file
 		fn write_swap(&mut self) {
 			self.swap_stale = false;
@@ -1719,38 +1834,103 @@ impl Jot {
 				return;
 			}
 			let path = self.swap_path(&self.filename, self.edit_id);
-			let mut data = format!("{SWAP_MAGIC}\n{}\n", self.filename).into_bytes();
-			data.extend_from_slice(self.ed.buf.slice_string(0, self.ed.buf.len_chars()).as_bytes());
-			let write = move || {
+			let (name, text) = (self.filename.clone(), self.ed.buf.snapshot());
+			self.disk.run(move || {
 				if let Some(dir) = path.parent() {
 					let _ = fs::create_dir_all(dir);
 				}
+				let data = format!("{SWAP_MAGIC}\n{name}\n{}", text.slice_string(0, text.len_chars()));
 				let _ = fs::write(&path, data);   // best effort: a swap file is a convenience
-			};
-			if self.ed.buf.len_bytes() < SWAP_SYNC_MAX { write() } else { std::thread::spawn(write); }
+			});
+		}
+
+		fn delete_swap(&mut self, path: PathBuf) {
+			self.disk.run(move || { let _ = fs::remove_file(path); });
 		}
 	
 		// the current buffer is saved or thrown away: its swap file is no longer needed
 		fn drop_swap(&mut self) {
-			let _ = fs::remove_file(self.swap_path(&self.filename, self.edit_id));
+			self.delete_swap(self.swap_path(&self.filename, self.edit_id));
 			self.swap_stale = false;
 		}
 	
-		// :w-like save of the current buffer for autosave; false when it could not be written
+		// Starts saving the current buffer, if autosave is on and there is something to save. A thread does all of it (only
+		// looking at a file can take a while), and typing goes on: poll_save sees how it went.
 		fn autosave_now(&mut self) {
-			// only a file that is already on disk: `:e newname` and typing must not make the file by itself (:w does)
-			if self.autosave.is_none() || !self.dirty || self.filename == NO_NAME || self.ed.buf.large() || !Path::new(&self.filename).is_file() {
+			if self.autosave.is_none() || !self.dirty || self.filename == NO_NAME || self.filename == TUTOR_NAME || self.ed.buf.large() {
 				return;
 			}
-			// another program changed the file: say so every time until the user decides (:w! or :e!), and stay on for the other files
-			if self.ed.buf.changed_outside(Path::new(&self.filename)) {
-				return self.error_log(Error::ChangedOutside(file_name_of(Path::new(&self.filename))));
+			self.poll_save(true);        // one at a time
+			let (path, text, wake) = (simplify(&self.resolve(&self.filename)), self.ed.buf.snapshot(), self.wake.clone());
+			let mut copy = self.ed.buf.snapshot();
+			let (safe, head) = self.save_copy(&path);
+			let (tx, rx) = mpsc::channel();
+			std::thread::spawn(move || {
+				// only a file that is already on disk: `:e newname` and typing must not make the file by itself (:w does)
+				let _ = tx.send(if !path.is_file() {
+					Saved::NoFile
+				} else if copy.changed_outside(&path) {
+					Saved::ChangedOutside
+				} else {
+					let before = buffer::stamp(&path);
+					let result = copy.save_in_place(&path, &safe, &head);
+					Saved::Tried { result, before, after: buffer::stamp(&path) }
+				});
+				wake.now();
+			});
+			self.save_job = Some(SaveJob { rx, id: self.edit_id, text });
+		}
+
+		// Takes in what the autosave thread did. `wait`: until it is done, before anything that saves, reloads or closes
+		// the file, or ends Jot.
+		fn poll_save(&mut self, wait: bool) {
+			let Some(job) = &self.save_job else { return };
+			let saved = if wait { job.rx.recv().ok() } else {
+				match job.rx.try_recv() {
+					Err(mpsc::TryRecvError::Empty) => return,
+					done => done.ok(),
+				}
+			};
+			let Some(job) = self.save_job.take() else { return };
+			let Some(i) = (0..self.docs.len()).find(|&i| self.doc_id(i) == job.id) else { return };
+			let full = PathBuf::from(self.doc_path(i));
+			let name = file_name_of(&full);
+			let (result, before, after) = match saved {
+				None | Some(Saved::NoFile) => return,
+				// say so every time until the user decides (:w! or :e!), and stay on for the other files
+				Some(Saved::ChangedOutside) => return self.error_log(Error::ChangedOutside(name)),
+				Some(Saved::Tried { result, before, after }) => (result, before, after),
+			};
+			let ed = if i == self.cur { &mut self.ed } else { &mut self.docs[i].as_mut().expect("only the current one is out").ed };
+			if result.is_ok() || after != before {
+				ed.buf.disk = after;
 			}
-			if self.write("") {
-				self.message_log(Message::Autosaved(file_name_of(Path::new(&self.filename))));
-			} else {
+			let as_saved = ed.buf.same_text(&job.text);          // else something was typed since: that is still unsaved
+			if let Err(e) = result {
+				self.save_failed(&full, e);
 				self.autosave = None;       // do not fail again every few seconds
 				self.cmd.push_str(" (autosave is off now)");
+				return;
+			}
+			if as_saved {
+				self.delete_swap(self.swap_path(&self.doc_path(i), job.id));
+				match &mut self.docs[i] {
+					Some(d) => d.dirty = false,
+					None => (self.dirty, self.swap_stale) = (false, false),
+				}
+			}
+			self.lsp_flush();
+			self.lsp.saved(&self.doc_path(i), &job.text);
+			self.event("save", i);
+			self.message_log(Message::Autosaved(name));
+		}
+
+		fn save_failed(&mut self, full: &Path, e: io::Error) {
+			if e.kind() == io::ErrorKind::NotFound {
+				let parent = full.parent().map(|p| p.display().to_string()).unwrap_or_default();
+				self.error_log(Error::NoSuchFile(parent));
+			} else {
+				self.error_log(Error::FileSystemError(e.to_string()));
 			}
 		}
 	
@@ -1771,9 +1951,12 @@ impl Jot {
 					self.write_swap();
 				}
 			}
+			// not while a command is being typed: the message would replace it
+			if self.mode == Mode::Edit {
+				self.poll_save(false);
+			}
 			if let Some(secs) = self.autosave {
-				// not while a command is being typed: the message would replace it
-				if self.mode == Mode::Edit && self.dirty && now.duration_since(self.last_auto).as_secs() >= secs {
+				if self.mode == Mode::Edit && self.save_job.is_none() && self.dirty && now.duration_since(self.last_auto).as_secs() >= secs {
 					self.last_auto = now;
 					self.autosave_now();
 				}
@@ -1781,7 +1964,8 @@ impl Jot {
 		}
 	
 		// the swap files a crash left behind: (path of the swap file, path of the file it belongs to, text)
-		fn leftover_swaps(&self) -> Vec<(PathBuf, String, String)> {
+		fn leftover_swaps(&mut self) -> Vec<(PathBuf, String, String)> {
+			self.disk.wait();
 			let Ok(entries) = fs::read_dir(self.config_dir.join("swap")) else { return Vec::new() };
 			let mut found: Vec<(std::time::SystemTime, PathBuf, String, String)> = Vec::new();
 			for e in entries.flatten() {
@@ -1840,9 +2024,10 @@ impl Jot {
 				} else {
 					self.add_doc(Doc { ed, id: new_id(), filename: name.clone(), dirty: true, loading: None, full: None });
 				}
+				self.event("open", self.cur);
 				self.write_swap();                       // the recovered text is under this session's protection first,
 				if self.swap_path(&self.filename, self.edit_id) != *p {
-					let _ = fs::remove_file(p);          // then the old file can go
+					self.delete_swap(p.clone());         // then the old file can go
 				}
 			}
 			let n = swaps.len();
@@ -1929,6 +2114,7 @@ impl Jot {
 	// :e file opens the file in a buffer of its own (or goes to the buffer that has it);
 	// :e reloads the current file, and :e! throws its changes away. A folder is listed (folder.rs)
 	fn edit(&mut self, arg: &str, force: bool) {
+		self.poll_save(true);
 		let arg = arg.trim();
 		let reload = arg.is_empty();
 		if reload && let Some(t) = self.term() {       // :e in the terminal of a command runs it again
@@ -2013,6 +2199,7 @@ impl Jot {
 			ed.load(buf);
 			self.add_doc(Doc { ed, id: new_id(), filename: path.clone(), dirty: false, loading: None, full: None });
 		}
+		self.event("open", self.cur);
 
 		self.loading = None;
 		if self.ed.buf.large() {
@@ -2026,6 +2213,7 @@ impl Jot {
 	}
 
 
+	#[cfg(test)]
 	fn write(&mut self, arg: &str) -> bool {
 		self.write_from(arg, None, false)
 	}
@@ -2039,6 +2227,7 @@ impl Jot {
 	// `screen`: the text to save, if it is not the current buffer
 	// `force`: also when another program changed the file since it was read or saved, or when the name is taken (:w!)
 	fn write_from(&mut self, arg: &str, mut screen: Option<Buffer>, force: bool) -> bool {
+		self.poll_save(true);
 		if self.filename == TUTOR_NAME && screen.is_none() {
 			self.error_log(Error::TutorNotSaved);
 			return false;
@@ -2085,19 +2274,15 @@ impl Jot {
 
 		self.cancel_search();   // it holds the file open, and Windows cannot replace an open file
 		let before = buffer::stamp(&full);
-		let res = screen.as_mut().unwrap_or(&mut self.ed.buf).save(&full);
+		let (safe, head) = self.save_copy(&full);
+		let res = screen.as_mut().unwrap_or(&mut self.ed.buf).save_in_place(&full, &safe, &head);
 		let after = buffer::stamp(&full);
 		// a save that failed halfway changed the file too, and that was us, not another program
 		if (unnamed || same_file) && (res.is_ok() || after != before) {
 			self.ed.buf.disk = after;
 		}
 		if let Err(e) = res {
-			if e.kind() == io::ErrorKind::NotFound {
-				let parent = full.parent().map(|p| p.display().to_string()).unwrap_or_default();
-				self.error_log(Error::NoSuchFile(parent));
-			} else {
-				self.error_log(Error::FileSystemError(e.to_string()));
-			}
+			self.save_failed(&full, e);
 			return false;
 		}
 
@@ -2121,6 +2306,10 @@ impl Jot {
 			self.lsp.saved(&self.filename, &self.ed.buf);
 		}
 
+		if unnamed || same_file {
+			self.event("save", self.cur);
+		}
+
 		let buf = screen.as_ref().unwrap_or(&self.ed.buf);
 		self.message_log(Message::Written {
 			path,
@@ -2131,13 +2320,7 @@ impl Jot {
 	}
 	
 	fn compile_search(&self, pat: &str) -> Result<regex::Regex, regex::Error> {
-		// smartcase: a pattern containing a capital letter is case sensitive
-		let has_upper = pat.chars().any(|c| c.is_uppercase());
-		let insensitive = self.ignore_case && !(self.smart_case && has_upper);
-		regex::RegexBuilder::new(pat)
-			.case_insensitive(insensitive)
-			.multi_line(true)                 // ^ and $ match at every line, like in Vim
-			.build()
+		compile_pattern(pat, self.ignore_case, self.smart_case)
 	}
 
 	// Which regex to paint right now, if any.
@@ -2173,7 +2356,7 @@ impl Jot {
 		let from = inc.from;
 		self.cancel_search();
 		match self.preview_re.clone() {
-			Some(re) => self.inc_find(re, from, forward),
+			Some(re) => self.search_on_thread(re, from, forward, true),      // whatever the size: the next letter is typed meanwhile
 			None => self.inc_found(None),
 		}
 	}
@@ -2181,19 +2364,19 @@ impl Jot {
 	// F3 / Shift+F3 while the pattern is typed (Ctrl+G / Ctrl+T in Neovim)
 	fn inc_step(&mut self, same_direction: bool) {
 		let forward = self.cmd.starts_with('/') == same_direction;
+		let large = self.ed.buf.large();
+		if !large && let Some(job) = self.search_job.take_if(|job| job.inc) && let Ok(found) = job.rx.recv() {
+			self.inc_found(found);                               // the step starts where the typed pattern leads to
+		}
 		let (Some(re), Some(found)) = (self.preview_re.clone(), self.inc.as_ref().and_then(|i| i.found)) else { return };
 		self.cancel_search();
 		if let Some(inc) = &mut self.inc {
 			(inc.stepped, inc.found) = (true, Some(found));      // Enter may come before a large file was searched
 		}
-		self.inc_find(re, found.0, forward);
-	}
-
-	fn inc_find(&mut self, re: regex::Regex, from: usize, forward: bool) {
-		if let Some(snap) = self.ed.buf.snapshot() {
-			return self.search_on_thread(snap, re, from, forward, true);
+		if large {
+			return self.search_on_thread(re, found.0, forward, true);
 		}
-		self.inc_found(self.ed.buf.find(&re, from, forward));
+		self.inc_found(self.ed.buf.find(&re, found.0, forward));
 	}
 
 	fn inc_found(&mut self, found: Option<(usize, usize, bool)>) {
@@ -2307,8 +2490,8 @@ impl Jot {
 			return;
 		}
 		// a large file is searched on another thread, on a frozen copy of the document
-		if let Some(snap) = self.ed.buf.snapshot() {
-			self.search_on_thread(snap, re, from, forward, false);
+		if self.ed.buf.large() {
+			self.search_on_thread(re, from, forward, false);
 			let prefix = if self.search_fwd { '/' } else { '?' };
 			self.cmd = format!("{prefix}{} (searching, Esc cancels)", self.search_pat);
 			return;
@@ -2317,12 +2500,14 @@ impl Jot {
 		self.finish_search(found, forward);
 	}
 
-	fn search_on_thread(&mut self, snap: Buffer, re: regex::Regex, from: usize, forward: bool, inc: bool) {
+	fn search_on_thread(&mut self, re: regex::Regex, from: usize, forward: bool, inc: bool) {
+		let (snap, wake) = (self.ed.buf.snapshot(), self.wake.clone());
 		let (tx, rx) = mpsc::channel();
 		let stop = Arc::new(AtomicBool::new(false));
 		let stop2 = stop.clone();
 		std::thread::spawn(move || {
 			let _ = tx.send(snap.find_until(&re, from, forward, &stop2));
+			wake.now();
 		});
 		self.search_job = Some(SearchJob { rx, stop, forward, inc });
 	}
@@ -2374,14 +2559,11 @@ impl Jot {
 			Event::Diagnostics { path, list } => {
 				let Some(ed) = self.editor_for(&path) else { return };
 				let buf = &ed.buf;
-				let mut out: Vec<editor::Diag> = list.iter().filter(|d| d.line < buf.len_lines()).map(|d| {
+				ed.diagnostics = list.iter().filter(|d| d.line < buf.len_lines()).map(|d| {
 					let from = buf.col_from_lsp(d.line, d.col0);
 					let to = if d.end_line == d.line { buf.col_from_lsp(d.line, d.col1).max(from) } else { usize::MAX };
 					editor::Diag { line: d.line, from, to, severity: d.severity, message: d.message.clone() }
 				}).collect();
-				out.sort_by_key(|d| (d.line, d.from));
-				out.truncate(MAX_DIAGNOSTICS);      //  the first ones only, a server with 50000 of them is not helped by more
-				ed.diagnostics = out;
 			}
 			Event::Definition(locs) => {
 				let l = &locs[0];
@@ -2433,7 +2615,6 @@ impl Jot {
 					return;
 				}
 				let n = items.len();
-				let items = items.into_iter().map(|i| editor::CompItem { label: i.label, insert: i.insert, filter: i.filter, kind: comp_kind(i.kind), snippet: i.snippet }).collect();
 				if !self.ed.open_completion(items, start) && manual {
 					self.cmd = if n == 0 {
 						"no completions: the server sent none for this place (still loading the project? try again in a moment)".to_owned()
@@ -2696,7 +2877,7 @@ impl Jot {
 	}
 
 	// pick up the result of a background search, if it is ready
-	fn poll_search(&mut self, ctx: &Wake) {
+	fn poll_search(&mut self) {
 		let Some(job) = &self.search_job else { return; };
 		let (forward, inc) = (job.forward, job.inc);
 		match job.rx.try_recv() {
@@ -2704,7 +2885,7 @@ impl Jot {
 				self.search_job = None;
 				if inc { self.inc_found(found) } else { self.finish_search(found, forward) }
 			}
-			Err(mpsc::TryRecvError::Empty) => ctx.after(std::time::Duration::from_millis(50)),
+			Err(mpsc::TryRecvError::Empty) => {}
 			Err(mpsc::TryRecvError::Disconnected) => self.search_job = None,
 		}
 	}
@@ -2818,10 +2999,11 @@ impl Jot {
 			"wa" | "wa!" => { self.write_all(name == "wa!"); },
 			"wqa" | "xa" | "wqa!" | "xa!" => { if self.write_all(name.ends_with('!')) { self.close = true; } },
 			"qa" | "qa!" => {
+				self.poll_save(true);
 				if name == "qa!" || !self.any_dirty() {
 					for i in 0..self.docs.len() {      // thrown away on purpose: no recovery files either
 						let id = if i == self.cur { self.edit_id } else { self.docs[i].as_ref().map_or(self.edit_id, |d| d.id) };
-						let _ = fs::remove_file(self.swap_path(&self.doc_path(i), id));
+						self.delete_swap(self.swap_path(&self.doc_path(i), id));
 					}
 					self.close = true;
 				} else {
@@ -3005,6 +3187,7 @@ fn new_jot() -> Jot {
 		hits: Vec::new(),
 		font_family: view::DEFAULT_FONT.into(),
 		ligatures: true,
+		font_name: String::new(),
 		font_file: None,
 		show_hits: false,
 		wild_start: 0,
@@ -3015,6 +3198,8 @@ fn new_jot() -> Jot {
 		wake: Wake::default(),
 		last_shell: String::new(),
 		search_job: None,
+		save_job: None,
+		disk: Disk::default(),
 		loading: None,
 		docs: vec![None],
 		cur: 0,
