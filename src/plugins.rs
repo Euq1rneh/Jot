@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::path::Path;
-use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -17,15 +17,21 @@ use mlua::IntoLuaMulti;
 
 use crate::buffer::Buffer;
 use crate::disk::Disk;
-use crate::{Error, Jot, Message, Mode, NO_NAME, PLUGINS_DIR_NAME, SETTINGS_FILE, SHELL_MAX, TUTOR_NAME, config, file_name_of, path_key};
+use crate::{Error, Jot, Message, Mode, NO_NAME, PLUGINS_DIR_NAME, SETTINGS_FILE, SHELL_MAX, config, file_name_of, is_page, path_key};
 
 mod frozen;
 mod fuzzy;
 mod grep;
+mod leave;
 mod lists;
+mod presave;
 mod walk;
+mod watch;
 pub mod windows;
 use frozen::Frozen;
+use leave::Leaving;
+use presave::Saving;
+use watch::Watches;
 use windows::{Shown, Windows};
 
 // what the prelude calls the init.lua of a plugin
@@ -36,6 +42,7 @@ const DISABLED_FILE: &str = "disabled-plugins.txt";          // in the config fo
 // The commands of Jot itself, which a plugin cannot take (the tests compare it with Jot::run).
 pub const BUILT_IN: &[&str] = &[
 	"mode", "pwd", "term", "terminal", "kill", "def", "definition", "gd", "hover", "fmt", "format", "diag", "dn", "dp", "lsp", "complete",
+	"rename", "rn", "action", "ca",
 	"match", "set", "tutor", "help", "follow", "back", "syntax", "r", "map", "unmap", "mapclear", "color", "source", "theme", "plugin",
 	"plugins", "w", "wq", "wa", "wqa", "xa", "qa", "recover", "ls", "buffers", "files", "b", "buffer", "bn", "bnext", "bp", "bprevious",
 	"bN", "bd", "bdelete", "e", "cd", "noh", "nohlsearch", "comment", "gc", "moveup", "mu", "movedown", "md", "q",
@@ -61,7 +68,9 @@ struct Handler {
 	file: String,                // the configuration file that set it up, which does so again when it is sourced again
 }
 
-// something that happened to a buffer with a file, for jot.on
+const EVENTS: [&str; 8] = ["open", "presave", "save", "enter", "leave", "close", "dirchanged", "quit"];
+
+// something that happened to a buffer with a file, for jot.on; or `path` is the new working folder
 struct Event {
 	what: &'static str,
 	id: u64,
@@ -83,6 +92,8 @@ pub struct Plugins {
 	finished: Vec<Done>,                     // not reported yet
 	frozen: Option<Frozen>,
 	after_thaw: Vec<i64>,                    // calls that go on when Jot does
+	saving: Option<Saving>,
+	leaving: Option<Leaving>,
 	quit_told: bool,
 	handlers: Vec<Handler>,
 	events: VecDeque<Event>,                 // not reported yet
@@ -90,10 +101,12 @@ pub struct Plugins {
 	calls: VecDeque<(i64, String, String, String)>,      // functions of jot.on to run: number, buffer, its file, chain
 	chain: String,                           // for the events that happen now
 	entered: (u64, String),                  // the buffer that "enter" was last reported for, and its file
+	folder: Option<String>,                  // the working folder that "dirchanged" was last reported for
 	pub windows: Windows,
 	reader: Disk,                            // reads the files of w:file
 	shown_tx: mpsc::Sender<Shown>,
 	shown_rx: mpsc::Receiver<Shown>,
+	watches: Watches,                        // jot.watch
 	sleeping: Vec<(i64, Instant)>,
 	questions: VecDeque<Question>,           // not asked yet
 	asking: Option<Question>,                // in the command bar now
@@ -107,8 +120,8 @@ impl Default for Plugins {
 		let (shown_tx, shown_rx) = mpsc::channel();
 		Self {
 			reader: Disk::default(), shown_tx, shown_rx,
-			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), quit_told: false, handlers: Vec::new(),
-			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), sleeping: Vec::new(),
+			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
+			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), watches: Watches::default(), sleeping: Vec::new(),
 			questions: VecDeque::new(), asking: None, answers: Vec::new(), note: None,
 		}
 	}
@@ -193,7 +206,7 @@ impl Running {
 impl Jot {
 	// ---------------------------------------------------------------- loading
 
-	// jot.plugin("git"). A plugin that fails is reported when the files are done, and does not stop settings.lua.
+	// jot.plugin("git"): only what settings.lua names runs. A plugin that fails is reported when the files are done, and does not stop settings.lua.
 	fn load_plugin(&mut self, name: &str, asked_by: &str) -> Option<String> {
 		let settings = path_key(&self.config_dir.join(SETTINGS_FILE));
 		if !asked_by.is_empty() || self.source_stack.len() != 1 || path_key(&self.source_stack[0]) != settings {
@@ -203,17 +216,17 @@ impl Jot {
 			return Some(format!("'{name}' is not the name of a folder in {PLUGINS_DIR_NAME}"));
 		}
 		let name = &self.plugin_folder(name).unwrap_or_else(|| name.to_owned());
-		self.load_unless_disabled(name);
+		self.plugins.done.push(name.to_owned());
+		if self.disabled_plugins().contains(name) {
+			self.disable_now(name);
+		} else {
+			self.load_now(name);
+		}
 		None
 	}
 
-	// settings.lua is done: the rest of the plugins folder, in the order of the names, as Neovim does with its packages
-	pub fn load_other_plugins(&mut self) {
-		for name in self.plugin_folders() {
-			if !self.plugins.done.contains(&name) {
-				self.load_unless_disabled(&name);
-			}
-		}
+	// settings.lua is done: what it does not name any more stops
+	pub fn forget_other_plugins(&mut self) {
 		let done = std::mem::take(&mut self.plugins.done);
 		let gone: Vec<String> = self.plugins.names().filter(|n| !done.iter().any(|d| d == n)).map(str::to_owned).collect();
 		for name in gone {
@@ -223,16 +236,8 @@ impl Jot {
 
 	pub fn settings_start(&mut self) {
 		self.plugins.done.clear();
+		self.plugins.close_kept("");        // those of the configuration files: what opened them is gone
 		self.lua_error(("settings",));
-	}
-
-	fn load_unless_disabled(&mut self, name: &str) {
-		self.plugins.done.push(name.to_owned());
-		if self.disabled_plugins().iter().any(|d| d == name) {
-			self.disable_now(name);
-		} else {
-			self.load_now(name);
-		}
 	}
 
 	fn disable_now(&mut self, name: &str) {
@@ -263,7 +268,10 @@ impl Jot {
 
 	fn load_now(&mut self, name: &str) {
 		self.forget_plugin(name);
+		let folder = self.config_dir.join(PLUGINS_DIR_NAME).join(name);
 		let result = match self.plugin_file(name, INIT) {
+			Err(_) if !folder.is_dir() => Some(format!("{SETTINGS_FILE} names this plugin, but there is no folder {name} in {}", self.config_dir.join(PLUGINS_DIR_NAME).display())),
+			Err(_) if !folder.join(format!("{INIT}.lua")).exists() => Some(format!("there is no {INIT}.lua in {}", folder.display())),
 			Ok(text) => self.lua_error(("load", name, text)).map(|(_, e)| e),
 			Err(e) => Some(e),
 		};
@@ -277,6 +285,25 @@ impl Jot {
 		}
 	}
 
+	fn help_file(&self, name: &str) -> PathBuf {
+		self.config_dir.join(PLUGINS_DIR_NAME).join(name).join("doc").join(format!("{name}.txt"))
+	}
+
+	// the name of a plugin as its folder has it, and its help page; one that is disabled has it too
+	pub fn plugin_help(&self, name: &str) -> Result<(String, String), String> {
+		let name = self.plugin_folder(name).ok_or_else(|| format!("there is no plugin {name} (:plugin lists them, :help alone is the help of Jot)"))?;
+		let path = self.help_file(&name);
+		match std::fs::read_to_string(&path) {
+			Ok(t) => Ok((name, t.trim_start_matches('\u{feff}').to_owned())),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("the plugin {name} has no help page (doc/{name}.txt in its folder)")),
+			Err(e) => Err(format!("cannot open {}: {e}", path.display())),
+		}
+	}
+
+	pub fn plugins_with_help(&self) -> Vec<String> {
+		self.plugin_folders().into_iter().filter(|n| self.help_file(n).is_file()).collect()
+	}
+
 	fn plugin_file(&self, name: &str, file: &str) -> Result<String, String> {
 		let path = self.config_dir.join(PLUGINS_DIR_NAME).join(name).join(format!("{file}.lua"));
 		std::fs::read_to_string(&path).map(|t| t.trim_start_matches('\u{feff}').to_owned()).map_err(|e| format!("cannot open {}: {e}", path.display()))
@@ -284,6 +311,7 @@ impl Jot {
 
 	fn forget_plugin(&mut self, name: &str) {
 		self.lua_error(("forget", name));
+		self.plugins.close_kept(name);
 		self.plugins.commands.retain(|c| c.1 != name);
 		self.plugins.handlers.retain(|h| h.owner != name);
 		self.plugins.list.retain(|p| p.name != name);
@@ -365,10 +393,16 @@ impl Jot {
 			if self.frozen() {
 				continue;
 			}
+			if self.plugins.saving.is_some() {
+				self.go_on_saving();
+				continue;
+			}
 			self.note_entered();
 			let p = &mut self.plugins;
 			if let Some(n) = p.after_thaw.pop() {              // the last one first: it is inside of the others
 				self.go_on_with(("done", n));
+			} else if p.leaving.is_some() {
+				self.go_on_leaving();
 			} else if let Some((n, id, path, chain)) = p.calls.pop_front() {
 				self.go_on_with(("event", n, id, path, chain));
 			} else if !p.events.is_empty() {
@@ -382,6 +416,8 @@ impl Jot {
 			} else if let Some(i) = p.sleeping.iter().position(|s| s.1 < now) {
 				let (n, _) = p.sleeping.remove(i);
 				self.go_on_with(("done", n));
+			} else if let Some(n) = p.watches.next() {
+				self.go_on_with(("watched", n));
 			} else if !self.report_window_event() {
 				self.plugins.closed.clear();
 				break;
@@ -398,10 +434,10 @@ impl Jot {
 
 	// ---------------------------------------------------------------- jot.on
 
-	// the file of a buffer; None for a folder, a terminal, the tutor, [Output] and what has no name yet
+	// the file of a buffer; None for a folder, a terminal, the tutor, a help page, [Output] and what has no name yet
 	fn doc_file(&self, i: usize) -> Option<String> {
 		let f = self.doc_path(i);
-		(self.doc_full(i).is_none() && f != NO_NAME && f != TUTOR_NAME && !f.is_empty() && !f.ends_with('/')).then_some(f)
+		(self.doc_full(i).is_none() && f != NO_NAME && !is_page(&f) && !f.is_empty() && !f.ends_with('/')).then_some(f)
 	}
 
 	// Something happened to buffer `i`. The next frame reports it, so never in the middle of what Jot is doing.
@@ -414,9 +450,23 @@ impl Jot {
 
 	// "enter" compares: a command like :wa goes through all buffers and comes back, which is nobody's business
 	fn note_entered(&mut self) {
+		if self.plugins.folder.as_ref() != Some(&self.work_dir) {
+			let first = self.plugins.folder.replace(self.work_dir.clone()).is_none();      // the one that Jot starts in
+			if !first {
+				self.plugins.events.push_back(Event { what: "dirchanged", id: 0, path: self.work_dir.clone(), chain: self.plugins.chain.clone() });
+				self.wake.now();
+			}
+		}
+		if self.plugins.leaving.is_some() {
+			return;
+		}
 		let now = (self.edit_id, self.doc_file(self.cur).unwrap_or_default());
 		if now != self.plugins.entered {
-			self.plugins.entered = now;
+			let old = std::mem::replace(&mut self.plugins.entered, now);
+			// one that is closed has had its "close"
+			if old.0 != self.edit_id && let Some(i) = (0..self.docs.len()).find(|&i| self.doc_id(i) == old.0) {
+				self.event("leave", i);
+			}
 			self.event("enter", self.cur);
 		}
 	}
@@ -439,6 +489,9 @@ impl Jot {
 		if let Some(e) = self.plugins.events.pop_front() {
 			let known = |h: &&Handler| h.event == e.what && !e.chain.contains(&format!(",{},", h.n));
 			let numbers: Vec<i64> = self.plugins.handlers.iter().filter(known).map(|h| h.n).collect();
+			if e.what == "leave" {
+				return self.leave(e, numbers.into());
+			}
 			self.plugins.calls.extend(numbers.into_iter().map(|n| (n, e.id.to_string(), e.path.clone(), e.chain.clone())));
 		}
 	}
@@ -463,6 +516,7 @@ impl Jot {
 			if from <= to { Ok(from..to) } else { Err("the end is in front of the start".to_owned()) }
 		};
 		match what {
+			"changed" => return Ok(if i.is_some_and(|i| self.doc_dirty(i)) { "yes" } else { "" }.to_owned()),
 			"count" => return Ok(b.len_lines().to_string()),
 			"lines" => {
 				let to = n[n.len() - 1].min(b.len_lines());
@@ -543,7 +597,7 @@ impl Jot {
 		self.ed.changed = false;                 // noted here, and a :w may follow before the next frame
 		if i != cur {
 			// ponytail: the whole text for each edit, which only a plugin that makes hundreds in another buffer will feel
-			if self.swap_stale && self.filename != TUTOR_NAME {
+			if self.swap_stale && !is_page(&self.filename) {
 				self.write_swap();
 			}
 			self.put_aside(cur);
@@ -577,7 +631,9 @@ impl Jot {
 		let path = self.resolve(path);
 		let entries = std::fs::read_dir(&path).map_err(|e| format!("cannot list {}: {e}", path.display()))?;
 		let mut names: Vec<String> = entries.flatten().map(|e| {
-			format!("{}{}", e.file_name().to_string_lossy(), if e.path().is_dir() { "/" } else { "" })
+			// the folder says already what most of them are; to ask for each one takes long in a large folder on Windows
+			let folder = e.file_type().is_ok_and(|t| if t.is_symlink() { e.path().is_dir() } else { t.is_dir() });
+			format!("{}{}", e.file_name().to_string_lossy(), if folder { "/" } else { "" })
 		}).collect();
 		names.sort_by_cached_key(|n| (n.to_lowercase(), n.clone()));
 		Ok(names.join("\0"))
@@ -636,10 +692,16 @@ impl Jot {
 				let path = self.resolve(a);
 				return std::fs::write(&path, b).err().map(|e| format!("cannot write {}: {e}", path.display()));
 			}
+			"watch" => {
+				let (n, path) = numbered();
+				let path = self.resolve(path);
+				self.plugins.watches.add(n, path, &self.wake);
+			}
+			"unwatch" => self.plugins.watches.remove(a.parse().unwrap_or(0)),
 			"on" => {
 				let (n, event) = numbered();
-				if !["open", "save", "enter", "close", "quit"].contains(&event) {
-					return Some(format!("there is no event '{event}', only open, save, enter, close and quit"));
+				if !EVENTS.contains(&event) {
+					return Some(format!("there is no event '{event}', only {}", EVENTS.join(", ")));
 				}
 				let file = self.source_stack.last().map(|p| path_key(p)).unwrap_or_default();
 				self.plugins.handlers.push(Handler { n, event: event.to_owned(), owner: b.to_owned(), file });
@@ -687,16 +749,17 @@ impl Jot {
 			}
 			"run" | "run and wait" | "run and block" => {
 				let (n, args) = numbered();
-				let dir = if b.is_empty() { self.work_dir.clone().into() } else { self.resolve(b) };
+				let (dir, stdin) = b.split_once('\0').map_or((b, None), |(d, s)| (d, Some(s.to_owned())));
+				let dir = if dir.is_empty() { self.work_dir.clone().into() } else { self.resolve(dir) };
 				// the ones that wait start with how many milliseconds, 0 for no limit
 				let (limit, args) = if what == "run" { ("0", args) } else { args.split_once('\0').expect("the prelude sends a limit") };
 				let limit = limit.parse().ok().filter(|l| *l > 0).map(Duration::from_millis);
 				let args: Vec<&str> = args.split('\0').collect();
 				let failed = |e| format!("could not run {}: {e}", args[0]);
 				if what == "run and block" {
-					return give(self.run_and_block(&args, &dir, limit).map_err(failed));
+					return give(self.run_and_block(&args, &dir, stdin, limit).map_err(failed));
 				}
-				match self.start_program(n, &args, &dir, self.plugins.tx.clone()) {
+				match self.start_program(n, &args, &dir, stdin, self.plugins.tx.clone()) {
 					Ok(running) => self.plugins.running.push(running),
 					Err(e) => return Some(failed(e)),
 				}
@@ -723,9 +786,9 @@ impl Jot {
 
 	// The same without a way to pause the code: while a file is loaded, or inside of table.sort. Then the thread of the
 	// window waits, so there is no Ctrl+C. The answer is "code size out err", with the size of `out`.
-	fn run_and_block(&self, args: &[&str], dir: &std::path::Path, time: Option<Duration>) -> io::Result<String> {
+	fn run_and_block(&self, args: &[&str], dir: &Path, stdin: Option<String>, time: Option<Duration>) -> io::Result<String> {
 		let (tx, rx) = mpsc::channel();
-		let r = self.start_program(0, args, dir, tx)?;
+		let r = self.start_program(0, args, dir, stdin, tx)?;
 		let done = match time {
 			Some(t) => rx.recv_timeout(t).ok(),
 			None => rx.recv().ok(),
@@ -739,16 +802,17 @@ impl Jot {
 	}
 
 	// `n` goes to `tx` with the exit code when it is done
-	fn start_program(&self, n: i64, args: &[&str], dir: &std::path::Path, tx: mpsc::Sender<Done>) -> io::Result<Running> {
+	fn start_program(&self, n: i64, args: &[&str], dir: &Path, stdin: Option<String>, tx: mpsc::Sender<Done>) -> io::Result<Running> {
 		if !dir.is_dir() {
 			return Err(io::Error::other(format!("there is no folder {}", dir.display())));
 		}
 		let mut c = Command::new(args[0]);
-		c.args(&args[1..]).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+		c.args(&args[1..]).current_dir(dir).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
 		#[cfg(windows)]
 		std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);      // no console window
 		let mut child = c.spawn()?;
 		let (out_pipe, err_pipe) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+		let in_pipe = child.stdin.take();
 		let wake = self.wake.clone();
 		let started = Running { n, child: Arc::new(Mutex::new(child)), out: Output::default(), err: Output::default() };
 		let (child, out, err) = (started.child.clone(), started.out.clone(), started.err.clone());
@@ -756,6 +820,9 @@ impl Jot {
 			// both at once: a program stops when one of them is full and nobody reads it
 			std::thread::scope(|s| {
 				s.spawn(|| err.read(err_pipe, &child));
+				if let (Some(mut pipe), Some(text)) = (in_pipe, stdin) {
+					s.spawn(move || pipe.write_all(text.as_bytes()));        // it may end without reading all of it
+				}
 				out.read(out_pipe, &child);
 			});
 			// it has closed its output, so it has ended or is about to; not wait(), which would keep kill() waiting too
@@ -789,6 +856,10 @@ impl Jot {
 			self.cmd = format!("E: there is no plugin '{name}' in the {PLUGINS_DIR_NAME} folder");
 			return;
 		};
+		if !self.is_named(name) {
+			self.cmd = format!("E: {name} needs jot.plugin(\"{name}\") in {SETTINGS_FILE}, and then a new start of Jot");
+			return;
+		}
 		let mut disabled = self.disabled_plugins();
 		let was = disabled.contains(name);
 		let loaded = self.plugins.list.iter().any(|p| p.name == *name && p.loaded);
@@ -816,10 +887,15 @@ impl Jot {
 		}
 	}
 
+	// did settings.lua name it, when it ran?
+	fn is_named(&self, name: &str) -> bool {
+		self.plugins.names().any(|n| n == name)
+	}
+
 	// what can come after ":plugin "
 	pub fn plugin_hits(&self) -> Vec<String> {
 		let disabled = self.disabled_plugins();
-		self.plugin_folders().iter().flat_map(|n| {
+		self.plugin_folders().iter().filter(|n| self.is_named(n)).flat_map(|n| {
 			let verbs: &[&str] = if disabled.contains(n) { &["enable"] } else { &["disable", "reload"] };
 			verbs.iter().map(move |v| format!("{n} {v}"))
 		}).collect()
@@ -837,7 +913,8 @@ impl Jot {
 			self.cmd = "E: usage: :plugin <name> disable, enable or reload".to_owned();
 			return;
 		}
-		if self.plugins.list.is_empty() {
+		let others: Vec<String> = self.plugin_folders().into_iter().filter(|n| !self.is_named(n)).collect();
+		if self.plugins.list.is_empty() && others.is_empty() {
 			self.cmd = format!("no plugins (a folder with an init.lua in {} is one)", self.config_dir.join(PLUGINS_DIR_NAME).display());
 			return;
 		}
@@ -846,10 +923,14 @@ impl Jot {
 		for p in &self.plugins.list {
 			let commands: Vec<String> = self.plugins.commands.iter().filter(|c| c.1 == p.name).map(|c| format!(":{}", c.0)).collect();
 			lines.push(format!("{}  {}", p.name, if p.loaded { commands.join(" ") } else if disabled.contains(&p.name) { "disabled".to_owned() } else { "not loaded".to_owned() }).trim_end().to_owned());
+			if self.help_file(&p.name).is_file() {
+				lines.push(format!("\t:help {}", p.name));
+			}
 			if let Some(e) = &p.error {
 				lines.push(format!("\tlast error: {e}"));
 			}
 		}
+		lines.extend(others.iter().map(|n| format!("{n}  not in {SETTINGS_FILE}: jot.plugin(\"{n}\") there runs it")));
 		self.open_output(":plugin");
 		self.ed.append(&format!("{}\n", lines.join("\n")));
 	}

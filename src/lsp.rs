@@ -20,7 +20,7 @@
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
 // ponytail: one server per entry of servers.lua with one root (the first file's); a server that died stays dead
-// until :lsp restart; no completion, rename or code actions; diagnostics are not moved by edits made after they
+// until :lsp restart; diagnostics are not moved by edits made after they
 // arrived (the server sends new ones a moment later).
 
 use std::collections::{HashMap, HashSet};
@@ -99,22 +99,56 @@ pub struct RawEdit {
 	pub text: String,
 }
 
+// one step of what a rename or a code action does to the files
+pub enum FileOp {
+	// `version`: of the text that the positions are in; 0: the file was not followed; None: the server did not say
+	Edit { path: String, version: Option<i64>, edits: Vec<RawEdit> },
+	Create { path: String, may_exist: bool },
+	Rename { from: String, to: String },          // a file or a folder
+}
+
+// What the server knew when it was asked: its index in `slots`, and the version of every file it follows. Positions in an
+// answer are only good for these versions.
+#[derive(Clone)]
+pub struct Basis {
+	slot: usize,
+	versions: HashMap<String, i64>,      // by key(path)
+}
+
+// an entry of the list that :action shows
+pub struct Action {
+	pub title: String,
+	pub kind: char,          // q quick fix, r refactoring, s for the whole file, - anything else
+	json: Value,
+}
+
 pub enum Event {
 	Diagnostics { path: String, list: Vec<RawDiag> },     // in the order of the text
 	Definition(Vec<Loc>),
 	Hover { text: String, full: bool },
 	Format { path: String, version: i64, edits: Vec<RawEdit> },
 	Completion { seq: u64, items: Vec<CompItem> },
+	Actions { list: Vec<Action>, basis: Basis },
+	// Change these files, then tell the server with `edited` (`then` says what). `ops` is an error when Jot cannot do all of it.
+	Edit { title: String, ops: Result<Vec<FileOp>, String>, then: Then },
 	Message(String),      // something to show (an error from a server, or its window/showMessage)
 	Died(String),
 }
 
-#[derive(Clone, Copy)]
+// what the server is to hear once the files are changed
+pub enum Then {
+	Nothing,
+	Run { slot: usize, command: Value },      // the second half of a code action
+	Reply { slot: usize, id: Value },         // the server asked for the change itself (workspace/applyEdit)
+}
+
 pub enum Req {
 	Definition,
 	Hover { full: bool },
 	Format,
 	Completion { seq: u64 },     // seq: the owner's number for it, so that an old answer can be told from the new one
+	Rename(String),              // the new name
+	Actions { end: (usize, usize) },      // for the text from the position to `end`
 }
 
 enum Pending {
@@ -123,6 +157,10 @@ enum Pending {
 	Hover { full: bool },
 	Format { path: String, version: i64 },
 	Completion { seq: u64 },
+	Rename { name: String, basis: Basis },
+	Actions(Basis),
+	Resolve(Basis),        // the rest of a code action that came without its edit
+	Command,
 }
 
 type Asked = Arc<Mutex<HashMap<u64, Pending>>>;      // what was asked and not answered yet, by request id
@@ -131,10 +169,13 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// a problem as the server sent it (its first and last line, and the JSON): a request for code actions gives it back
+type SentDiag = (usize, usize, String);
+
 // what the reader thread hands to `poll`
 enum Said {
 	Event(Event),
-	Diagnostics { path: String, version: Option<i64>, list: Vec<RawDiag> },
+	Diagnostics { path: String, version: Option<i64>, list: Vec<RawDiag>, raw: Vec<SentDiag> },
 	Msg(Value),           // everything else, which is short
 	Ended(String),        // the server is gone, with the last thing it said on stderr
 }
@@ -343,6 +384,7 @@ struct Server {
 	save: bool,                        // wants didSave
 	save_text: bool,                   // ... with the text in it
 	root: String,                      // uri
+	caps: Value,                       // what the server can do (its answer to initialize)
 	pending: Asked,
 	name: String,                      // first word of the command, for messages
 	stopped: bool,
@@ -461,7 +503,7 @@ impl Server {
 	fn new(child: Option<Child>, tx: Sender<Out>, rx: Receiver<Said>, name: String) -> Self {
 		Self {
 			child, tx: Some(tx), rx, next_id: 1, ready: false, sync: 2, save: false, save_text: false,
-			root: String::new(), pending: Asked::default(), name, stopped: false, log: Arc::default(), detached: Arc::default(),
+			root: String::new(), caps: Value::Null, pending: Asked::default(), name, stopped: false, log: Arc::default(), detached: Arc::default(),
 		}
 	}
 
@@ -502,7 +544,8 @@ impl Server {
 			"workspaceFolders": [{"uri": self.root, "name": folder}],
 			"capabilities": {
 				"general": {"positionEncodings": ["utf-16"]},
-				"workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false},
+				"workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": true,
+					"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename"], "failureHandling": "abort"}},
 				"window": {"showMessage": {}},
 				"textDocument": {
 					"synchronization": {"didSave": true},
@@ -511,6 +554,13 @@ impl Server {
 					"definition": {"linkSupport": true},
 					"formatting": {},
 					"completion": {"completionItem": {"snippetSupport": true}},
+					"rename": {},
+					"codeAction": {
+						"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"]}},
+						"isPreferredSupport": true,
+						"dataSupport": true,
+						"resolveSupport": {"properties": ["edit"]},
+					},
 				},
 			},
 		});
@@ -645,6 +695,7 @@ struct Doc {
 	uri: String,
 	version: i64,
 	open: bool,         // the server has been told about it (didOpen) and the Buffer records its edits
+	problems: Vec<SentDiag>,
 }
 
 #[derive(Default)]
@@ -845,7 +896,7 @@ impl Lsp {
 			if !s.ready || uri.is_empty() {
 				continue;
 			}
-			let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false });
+			let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false, problems: Vec::new() });
 			d.slot = slot;
 			if d.open && !buf.tracking() {     // the buffer was replaced under this name (:e)
 				s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
@@ -910,6 +961,14 @@ impl Lsp {
 		if !s.ready {
 			return Err("the language server is still starting".to_owned());
 		}
+		if let Some((can, what)) = match req {
+			Req::Rename(_) => Some(("renameProvider", "rename")),
+			Req::Actions { .. } => Some(("codeActionProvider", "suggest code actions")),
+			_ => None,
+		} && matches!(s.caps[can], Value::Null | Value::Bool(false)) {
+			return Err(format!("{} cannot {what}", s.name));
+		}
+		let basis = || Basis { slot: d.slot, versions: self.docs.iter().filter(|(_, o)| o.open && o.slot == d.slot).map(|(k, o)| (k.clone(), o.version)).collect() };
 		let td = json!({"uri": d.uri});
 		let at = json!({"textDocument": td, "position": {"line": pos.0, "character": pos.1}});
 		match req {
@@ -924,8 +983,45 @@ impl Lsp {
 				let p = json!({"textDocument": td, "options": {"tabSize": 4, "insertSpaces": true}});
 				s.request("textDocument/formatting", p, Pending::Format { path: path.to_owned(), version: d.version });
 			}
+			Req::Rename(name) => {
+				let mut p = at;
+				p["newName"] = json!(name);
+				s.request("textDocument/rename", p, Pending::Rename { name, basis: basis() });
+			}
+			Req::Actions { end } => {
+				let near: Vec<Value> = d.problems.iter().filter(|(from, to, _)| *from <= end.0 && *to >= pos.0).filter_map(|p| serde_json::from_str(&p.2).ok()).collect();
+				let p = json!({"textDocument": td, "range": {"start": at["position"], "end": {"line": end.0, "character": end.1}}, "context": {"diagnostics": near, "triggerKind": 1}});
+				s.request("textDocument/codeAction", p, Pending::Actions(basis()));
+			}
 		}
 		Ok(())
+	}
+
+	// Do what a code action says. One that came without its edit is completed by the server first.
+	pub fn act(&mut self, action: Action, basis: Basis) {
+		let Some(Slot::Running(s)) = self.slots.get_mut(basis.slot) else { return };
+		let a = action.json;
+		if a["edit"].is_null() && !a["command"].is_string() && s.caps["codeActionProvider"]["resolveProvider"] == true {
+			return s.request("codeAction/resolve", a, Pending::Resolve(basis));
+		}
+		self.queued.push(action_event(&a, &basis));
+	}
+
+	// The files of an Event::Edit are changed (call `sync` first, so that the server has the edits), or `failed` says why not.
+	pub fn edited(&mut self, then: Then, failed: Option<&str>) {
+		match then {
+			Then::Nothing => {}
+			Then::Run { slot, command } => {
+				if let (None, Some(Slot::Running(s))) = (failed, self.slots.get_mut(slot)) {
+					s.request("workspace/executeCommand", json!({"command": command["command"], "arguments": command["arguments"].as_array().cloned().unwrap_or_default()}), Pending::Command);
+				}
+			}
+			Then::Reply { slot, id } => {
+				if let Some(Slot::Running(s)) = self.slots.get(slot) {
+					s.reply(id, failed.map_or_else(|| json!({"applied": true}), |why| json!({"applied": false, "failureReason": why})));
+				}
+			}
+		}
 	}
 
 	// one line about the server of a file, for :lsp
@@ -989,8 +1085,13 @@ impl Lsp {
 						Ok(Said::Event(e)) => out.push(e),
 						// diagnostics for a text that has been edited since are old news: the server is about to send new ones
 						Ok(Said::Diagnostics { path, version: Some(v), .. }) if docs.get(&key(&path)).is_none_or(|d| d.version != v) => {}
-						Ok(Said::Diagnostics { path, list, .. }) => out.push(Event::Diagnostics { path, list }),
-						Ok(Said::Msg(m)) => handle(s, m, &mut out),
+						Ok(Said::Diagnostics { path, list, raw, .. }) => {
+							if let Some(d) = docs.get_mut(&key(&path)) {
+								d.problems = raw;
+							}
+							out.push(Event::Diagnostics { path, list });
+						}
+						Ok(Said::Msg(m)) => handle(s, i, m, &mut out),
 						Err(TryRecvError::Empty) => break,
 						Ok(Said::Ended(words)) => gone = Some(words),
 						Err(TryRecvError::Disconnected) => {
@@ -1076,19 +1177,56 @@ fn completions(v: &Value) -> Vec<CompItem> {
 	items.into_iter().take(MAX_ITEMS).map(|(_, i)| i).collect()
 }
 
+fn text_edit(e: &Value) -> Option<RawEdit> {
+	Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
+}
+
+// A WorkspaceEdit, as steps in the order they are to be done. An error if there is anything in it that Jot does not
+// understand: half of a rename is worse than none.
+fn file_ops(v: &Value, basis: Option<&Basis>) -> Result<Vec<FileOp>, String> {
+	let bad = || "the server sent a change that Jot does not understand".to_owned();
+	let path = |uri: &Value| uri.as_str().and_then(path_of).ok_or_else(bad);
+	let edit = |uri: &Value, version: &Value, edits: &Value| {
+		let path = path(uri)?;
+		let version = version.as_i64().or_else(|| basis.map(|b| b.versions.get(&key(&path)).copied().unwrap_or(0)));
+		let edits = edits.as_array().ok_or_else(bad)?.iter().map(|e| text_edit(e).ok_or_else(bad)).collect::<Result<_, _>>()?;
+		Ok(FileOp::Edit { path, version, edits })
+	};
+	if let Some(steps) = v["documentChanges"].as_array() {
+		return steps.iter().map(|c| match c["kind"].as_str() {
+			None => edit(&c["textDocument"]["uri"], &c["textDocument"]["version"], &c["edits"]),
+			Some("create") => Ok(FileOp::Create { path: path(&c["uri"])?, may_exist: c["options"]["ignoreIfExists"] == true }),
+			Some("rename") => Ok(FileOp::Rename { from: path(&c["oldUri"])?, to: path(&c["newUri"])? }),
+			Some(other) => Err(format!("the server wants to {other} a file, which Jot does not do")),
+		}).collect();
+	}
+	v["changes"].as_object().into_iter().flatten().map(|(uri, edits)| edit(&json!(uri), &Value::Null, edits)).collect()
+}
+
+// a code action: a change to files, then a command for the server (either may be missing); or only a command (its name is a text)
+fn action_event(a: &Value, basis: &Basis) -> Event {
+	let command = if a["command"].is_string() { a } else { &a["command"] };
+	let then = if command.is_object() { Then::Run { slot: basis.slot, command: command.clone() } } else { Then::Nothing };
+	Event::Edit { title: one_line(a["title"].as_str().unwrap_or("")), ops: file_ops(&a["edit"], Some(basis)), then }
+}
+
 // Runs on the reader thread: what can be long is made into what the UI needs here, and the JSON is freed here too.
 fn digest(msg: Value, asked: &Asked) -> Said {
 	if msg["method"] == "textDocument/publishDiagnostics" {
 		let p = &msg["params"];
 		let Some(path) = p["uri"].as_str().and_then(path_of) else { return Said::Msg(Value::Null) };
+		let mut raw = Vec::new();
 		let mut list: Vec<RawDiag> = p["diagnostics"].as_array().into_iter().flatten().filter_map(|d| {
 			let (line, col0) = pos(&d["range"]["start"])?;
 			let (end_line, col1) = pos(&d["range"]["end"])?;
+			if raw.len() < MAX_DIAGNOSTICS {
+				raw.push((line, end_line, d.to_string()));
+			}
 			Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
 		}).collect();
 		list.sort_by_key(|d| (d.line, d.col0));
 		list.truncate(MAX_DIAGNOSTICS);
-		return Said::Diagnostics { path, version: p["version"].as_i64(), list };
+		return Said::Diagnostics { path, version: p["version"].as_i64(), list, raw };
 	}
 	if msg.get("method").is_some() || msg.get("error").is_some() {
 		return Said::Msg(msg);
@@ -1111,18 +1249,38 @@ fn digest(msg: Value, asked: &Asked) -> Said {
 		}
 		Some(Pending::Completion { seq }) => Event::Completion { seq, items: completions(r) },
 		Some(Pending::Format { path, version }) => {
-			let edits: Vec<RawEdit> = r.as_array().map(|a| a.iter().filter_map(|e| {
-				Some(RawEdit { start: pos(&e["range"]["start"])?, end: pos(&e["range"]["end"])?, text: e["newText"].as_str()?.to_owned() })
-			}).collect()).unwrap_or_default();
+			let edits = r.as_array().into_iter().flatten().filter_map(text_edit).collect();
 			Event::Format { path, version, edits }
 		}
+		Some(Pending::Rename { name, basis }) => {
+			let ops = file_ops(r, Some(&basis));
+			if ops.as_ref().is_ok_and(Vec::is_empty) { Event::Message("nothing to rename here".to_owned()) } else { Event::Edit { title: format!("renamed to {name}"), ops, then: Then::Nothing } }
+		}
+		Some(Pending::Actions(basis)) => {
+			let list: Vec<Action> = r.as_array().into_iter().flatten().filter(|a| a["disabled"].is_null()).filter_map(|a| {
+				let kind = match a["kind"].as_str().unwrap_or("").split('.').next() {
+					Some("quickfix") => 'q',
+					Some("refactor") => 'r',
+					Some("source") => 's',
+					_ => '-',
+				};
+				Some(Action { title: one_line(a["title"].as_str()?), kind, json: a.clone() })
+			}).collect();
+			if list.is_empty() { Event::Message("no code actions here".to_owned()) } else { Event::Actions { list, basis } }
+		}
+		Some(Pending::Resolve(basis)) => action_event(r, &basis),
+		Some(Pending::Command) => return Said::Msg(Value::Null),      // what it did came as workspace/applyEdit
 	})
 }
 
-fn handle(s: &mut Server, msg: Value, out: &mut Vec<Event>) {
+fn handle(s: &mut Server, slot: usize, msg: Value, out: &mut Vec<Event>) {
 	let method = msg.get("method").and_then(Value::as_str);
 	match (method, msg.get("id")) {
 		// the server asks Jot something: it must be answered, or it waits for ever
+		(Some("workspace/applyEdit"), Some(id)) => {
+			let p = &msg["params"];
+			out.push(Event::Edit { title: one_line(p["label"].as_str().unwrap_or("")), ops: file_ops(&p["edit"], None), then: Then::Reply { slot, id: id.clone() } });
+		}
 		(Some(m), Some(id)) => {
 			let result = match m {
 				"workspace/configuration" => Value::Array(msg["params"]["items"].as_array().map_or(vec![], |items| items.iter().map(|i| {
@@ -1130,7 +1288,6 @@ fn handle(s: &mut Server, msg: Value, out: &mut Vec<Event>) {
 					if i["section"] == "rust-analyzer" && !detached.is_empty() { json!({"detachedFiles": *detached}) } else { Value::Null }
 				}).collect())),
 				"workspace/workspaceFolders" => json!([{"uri": s.root, "name": "root"}]),
-				"workspace/applyEdit" => json!({"applied": false, "failureReason": "Jot does not apply edits a server sends"}),
 				_ => Value::Null,      // client/registerCapability, window/workDoneProgress/create, ...
 			};
 			s.reply(id.clone(), result);
@@ -1145,13 +1302,17 @@ fn handle(s: &mut Server, msg: Value, out: &mut Vec<Event>) {
 			let Some(p) = id.as_u64().and_then(|i| locked(&s.pending).remove(&i)) else { return };
 			if let Some(e) = msg.get("error") {
 				if matches!(e["code"].as_i64(), Some(-32801 | -32800)) {
+					if matches!(p, Pending::Rename { .. } | Pending::Actions(_) | Pending::Resolve(_)) {
+						out.push(Event::Message("the text changed while the server worked on it, try again".to_owned()));
+					}
 					return;      // the text changed under the request (or it was cancelled): typing does that all the time
 				}
 				out.push(Event::Message(format!("E: {}: {}", s.name, one_line(e["message"].as_str().unwrap_or("error")))));
 				return;
 			}
 			if matches!(p, Pending::Init) {
-				let ts = &msg["result"]["capabilities"]["textDocumentSync"];
+				s.caps = msg["result"]["capabilities"].clone();
+				let ts = &s.caps["textDocumentSync"];
 				s.sync = ts.as_u64().or_else(|| ts["change"].as_u64()).unwrap_or(1) as u8;
 				s.save = !ts["save"].is_null() && ts["save"] != Value::Bool(false);
 				s.save_text = ts["save"]["includeText"].as_bool().unwrap_or(false);
@@ -1183,7 +1344,8 @@ impl Server {
 	fn fake() -> (Self, Receiver<Out>, Fake) {
 		let (tx, out) = mpsc::channel();
 		let (rtx, rx) = mpsc::channel();
-		let s = Server::new(None, tx, rx, "fake".to_owned());
+		let mut s = Server::new(None, tx, rx, "fake".to_owned());
+		s.caps = json!({"renameProvider": true, "codeActionProvider": {"resolveProvider": true}});
 		let asked = s.pending.clone();
 		(s, out, Fake { tx: rtx, asked })
 	}

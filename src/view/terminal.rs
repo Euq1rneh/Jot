@@ -81,7 +81,7 @@ impl JotView {
 		let p = &mut self.jot.panel;
 		match (key, p.focused().is_some()) {
 			("down", false) => return p.enter(),
-			("up", true) => p.focus = false,
+			("up", true) => self.jot.focus_text(),
 			("left" | "right", true) => p.step(key == "right"),
 			_ => return false,
 		}
@@ -97,6 +97,11 @@ impl JotView {
 			cell_w: cell.0.round() as u16,
 			cell_h: cell.1 as u16,
 		};
+	}
+
+	// how much of the window render_panel takes
+	pub fn panel_height(&self, title_h: f32, row_h: f32) -> f32 {
+		if self.jot.panel.is_visible() { EDGE + title_h + 4.0 + self.jot.panel.size.rows as f32 * row_h + 2.0 } else { 0.0 }
 	}
 
 	// `bottom`: where it ends, in the window

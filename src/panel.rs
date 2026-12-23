@@ -212,27 +212,31 @@ impl Jot {
 		}
 	}
 
-	// :mode edit, :mode command and :mode terminal. In the mode that is asked for already, nothing changes.
+	// :mode edit, :mode command, :mode terminal and :mode window. In the mode that is asked for already, nothing changes.
 	pub fn mode_cmd(&mut self, arg: &str) {
 		match arg {
 			"command" if self.mode == Mode::Command && !self.cmd.is_empty() => {}      // what is being typed stays
 			"command" => self.set_mode(Mode::Command),
-			"edit" | "terminal" => {
+			"edit" | "terminal" | "window" => {
 				if self.mode == Mode::Command {
 					self.set_mode(Mode::Edit);
 				}
-				if arg == "edit" { self.go_to_text() } else { self.go_to_terminal() }
+				match arg {
+					"edit" => self.go_to_text(),
+					"terminal" => self.go_to_terminal(),
+					_ => self.next_window(),
+				}
 			}
 			_ => {
 				self.set_mode(Mode::Edit);
-				self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: "mode (edit, command or terminal)".to_owned() });
+				self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: "mode (edit, command, terminal or window)".to_owned() });
 			}
 		}
 	}
 
 	// the keyboard goes to the text; from a terminal in a buffer that is the nearest buffer before it with text
 	fn go_to_text(&mut self) {
-		self.panel.focus = false;
+		self.focus_text();
 		if self.full.is_none() {
 			return;
 		}
@@ -338,7 +342,7 @@ impl Jot {
 		}
 		self.full = Some(n);
 		self.ed.readonly = true;          // there is no text in it, and none is going to be
-		self.panel.focus = false;
+		self.focus_text();
 	}
 
 	// what ran in a buffer's terminal runs again

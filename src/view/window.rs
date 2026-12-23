@@ -1,33 +1,62 @@
 // How the windows of plugins (plugins/windows.rs) are drawn, and how keys and the mouse get to them.
 
 use super::*;
-use crate::plugins::windows::{Border, Place, TitlePos, WinEvent};
+use crate::plugins::windows::{Border, Place, Side, TitlePos, WinEvent};
 
 const PAD: f32 = 5.0;        // the editor starts its text this far from the left
 
 impl JotView {
 	// Over everything but the status and the command bar, which start at `bottom`. While a call of a plugin has the keyboard,
-	// a layer behind the windows keeps the mouse from the rest of Jot.
-	pub fn render_windows(&mut self, width: f32, bottom: f32, cell: (f32, f32), cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+	// a layer behind its windows keeps the mouse from the rest of Jot. Those with a side are beside the text, which is
+	// between `beside`; the second result is how much room they take from it, left and right.
+	pub fn render_windows(&mut self, width: f32, bottom: f32, beside: (f32, f32), cell: (f32, f32), cx: &mut Context<Self>) -> (Vec<gpui::AnyElement>, (f32, f32)) {
 		let size = ((width / cell.0 + 0.05) as usize, (bottom.max(0.0) / cell.1 + 0.05) as usize);
-		if self.jot.plugins.set_size(size) {
+		let height = (beside.1 - beside.0).max(0.0);
+		if self.jot.plugins.set_size(size, (height / cell.1 + 0.05) as usize) {
 			self.wake.now();
 		}
 		let mut out = Vec::new();
-		if self.jot.window_keyboard().is_some() {
-			out.push(div().debug_selector(|| "outside".into()).absolute().inset_0().occlude()
+		let t = &self.jot.theme;
+		// a strip for each of them, the first one at the edge: the window, and from where on its cells count
+		let mut strips: Vec<(u64, (f32, f32))> = Vec::new();
+		let (mut room_left, mut room_right) = (0.0, 0.0);
+		for w in &self.jot.plugins.windows.list {
+			let Some(side) = w.side else { continue };
+			let p = self.jot.plugins.place(w);
+			let bare = self.jot.plugins.border(w) == Border::None;
+			let strip = (p.padding[3] + p.cols + p.padding[1] + if bare { 0 } else { 2 }) as f32 * cell.0 + if bare { 2.0 * PAD } else { 0.0 };
+			let x = if side == Side::Left { room_left } else { width - room_right - strip };
+			*(if side == Side::Left { &mut room_left } else { &mut room_right }) += strip;
+			let [background, _, line, ..] = t.window_colors(&w.colors);
+			out.push(div().absolute().left(px(x)).top(px(beside.0)).w(px(strip)).h(px(height)).occlude()
+				.bg(if bare { background } else { t.background })
+				.when(bare, |d| d.border_color(line).map(|d| if side == Side::Left { d.border_r_1() } else { d.border_l_1() }))
+				.into_any_element());
+			strips.push((w.id, (x + if bare { PAD } else { 0.0 }, beside.0)));
+		}
+		// what stays open is behind the layer
+		let modal = self.jot.window_keyboard().is_some_and(|id| !self.jot.plugins.is_kept(id));
+		let (kept, others): (Vec<_>, Vec<_>) = self.jot.plugins.windows.list.iter().partition(|w| w.keep);
+		let (beside_text, over): (Vec<_>, Vec<_>) = kept.into_iter().partition(|w| self.jot.plugins.beside(w).is_some());
+		let first = beside_text.len() + over.len();
+		let all: Vec<_> = beside_text.into_iter().chain(over).chain(others).collect();
+		let layer = |cx: &mut Context<Self>| {
+			div().debug_selector(|| "outside".into()).absolute().inset_0().occlude()
 				.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
 					this.jot.plugins.window_event(WinEvent::new(0, "outside"));
 					cx.notify();
-				})).into_any_element());
-		}
-		let t = &self.jot.theme;
-		for w in &self.jot.plugins.windows.list {
+				})).into_any_element()
+		};
+		for (i, w) in all.iter().enumerate() {
+			if modal && i == first {
+				out.push(layer(cx));
+			}
 			let id = w.id;
 			let Place { x, y, cols, rows, padding } = self.jot.plugins.place(w);
+			let (dx, dy) = self.jot.plugins.beside(w).and_then(|id| strips.iter().find(|s| s.0 == id)).map_or((0.0, 0.0), |s| s.1);
 			let [top, right, bottom, left] = padding.map(|n| n as f32);
 			let (top, right, bottom, left) = (top * cell.1, right * cell.0, bottom * cell.1, left * cell.0);
-			let (x, y, cols, rows) = (x as f32 * cell.0, y as f32 * cell.1, cols as f32 * cell.0, rows as f32 * cell.1);
+			let (x, y, cols, rows) = (x as f32 * cell.0 + dx, y as f32 * cell.1 + dy, cols as f32 * cell.0, rows as f32 * cell.1);
 			let border = self.jot.plugins.border(w);
 			let [background, _, border_color, title_color, _] = t.window_colors(&w.colors);
 			let titled = !w.title.is_empty() && border != Border::None;
@@ -72,7 +101,10 @@ impl JotView {
 					.into_any_element());
 			}
 		}
-		out
+		if modal && first == all.len() {
+			out.push(layer(cx));             // the plugin has closed its windows, but not ended
+		}
+		(out, (room_left, room_right))
 	}
 
 	// False: it is text, and comes back through replace_text_in_range.
@@ -209,6 +241,9 @@ impl Element for WindowArea {
 			}
 			view.update(cx, |this, cx| {
 				focus.focus(window, cx);
+				if this.jot.go_to_window(id) && this.jot.mode == Mode::Command {
+					this.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
+				}
 				let Some(w) = this.jot.plugins.window(id) else { return };
 				if w.input {
 					w.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);

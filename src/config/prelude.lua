@@ -6,6 +6,7 @@
 local host, takes_value = ...
 local load, os_all = load, os
 local create, resume, status, yield, running, yieldable = coroutine.create, coroutine.resume, coroutine.status, coroutine.yield, coroutine.running, coroutine.isyieldable
+local coroutine_close = coroutine.close
 local pack, unpack, tostring = table.pack, table.unpack, tostring
 os = nil
 
@@ -72,6 +73,7 @@ local function chain() return task and task.chain end
 local handlers = {}      -- the functions of jot.on: number -> { fn, owner }
 local keys = {}          -- the functions of jot.map: number -> { fn, owner }
 local commands = {}      -- the functions of jot.command: name -> { fn, owner }
+local watches = {}       -- the functions of jot.watch: number -> { fn, owner, path }
 local waiting = {}       -- the calls that wait: number -> task
 local options = {}       -- plugin -> what jot.plugin said about it
 local modules = {}       -- "plugin/file" -> { what the file returned }
@@ -145,7 +147,8 @@ function jot.command(name, fn)
 	commands[name] = { fn = fn, owner = owner }
 end
 
--- event: "open", "save", "enter", "close", or "quit": Jot is about to close. fn gets the buffer.
+-- event: "open", "presave" (its text can still be changed), "save", "enter", "leave", "close", "dirchanged", or "quit": Jot is
+-- about to close. fn gets the buffer, at "dirchanged" the new working folder.
 function jot.on(event, fn)
 	if type(event) ~= "string" or type(fn) ~= "function" then error('usage: jot.on("save", function(buf) ... end)', 2) end
 	last = last + 1
@@ -194,6 +197,10 @@ end
 
 function Buf:count()
 	return (numbers(ask("buf count", place("buf:count()", self))))
+end
+
+function Buf:changed()                    -- is there something in it that is not saved?
+	return ask("buf changed", place("buf:changed()", self)) ~= ""
 end
 
 function Buf:lines(from, to)
@@ -289,6 +296,24 @@ function jot.list(path)
 	return list
 end
 
+-- Calls fn(path) after something in this folder was added, removed or renamed, or after this file has changed (plugins/watch.rs).
+local Watch = {}
+Watch.__index = Watch
+
+function jot.watch(path, fn)
+	if type(path) ~= "string" or type(fn) ~= "function" then error('usage: jot.watch("folder", function(path) ... end)', 2) end
+	last = last + 1
+	call("watch", last .. "\0" .. path)
+	watches[last] = { fn = fn, owner = owner, path = path }
+	return setmetatable({ n = last }, Watch)
+end
+
+function Watch:stop()                    -- also when it has stopped already
+	if getmetatable(self) ~= Watch then error("usage: watch:stop()", 2) end
+	watches[self.n] = nil
+	call("unwatch", tostring(self.n))
+end
+
 -- how many columns and rows fit in Jot, above the status bar
 function jot.size()
 	local cols, rows = numbers(ask("size"))
@@ -305,7 +330,7 @@ local function call_id(name, level)
 	return task.id
 end
 
--- A window (plugins/windows.rs). It is closed when the call that opened it ends.
+-- A window (plugins/windows.rs). It is closed when the call that opened it ends, or with keep = true by w:close().
 local Win = { __name = "window" }
 local windows = setmetatable({}, { __mode = "v" })       -- number -> window, for jot.wait
 
@@ -367,7 +392,7 @@ end
 local function look(usage, w, opts, new)
 	local colors = opts.colors or {}
 	if type(colors) ~= "table" then error("usage: " .. usage, 3) end
-	local all = { border = opts.border, title_pos = opts.title_pos }
+	local all = { border = opts.border, title_pos = opts.title_pos, side = opts.side }
 	for name, color in pairs(colors) do all["color " .. tostring(name)] = color end
 	for name, value in pairs(all) do
 		local r = host("win look", w.id .. "\0\0" .. name, tostring(value))
@@ -379,12 +404,13 @@ local function look(usage, w, opts, new)
 end
 
 function jot.window(opts)
-	local usage = 'jot.window({ cols = 40, rows = 10 }), and x, y, parent, margin, padding, gap, border, title, title_pos, colors and input ("" or a text to start with) if needed'
+	local usage = 'jot.window({ cols = 40, rows = 10 }), and x, y, parent, margin, padding, gap, border, title, title_pos, colors, side, keep and input ("" or a text to start with) if needed'
 	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.input ~= nil and type(opts.input) ~= "string" or opts.parent ~= nil and getmetatable(opts.parent) ~= Win then error("usage: " .. usage, 2) end
 	local at = box(usage, opts, opts.gap)
 	local id = call_id("jot.window")
 	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.input and "\0i" .. opts.input or ""), opts.title) }, Win)
 	windows[w.id] = w
+	if opts.keep then ask("win keep", w.id .. "\0", owner) end
 	look(usage, w, opts, true)
 	return w
 end
@@ -437,6 +463,14 @@ end
 
 function methods:close()                  -- also when it is closed already
 	host("win close", win("w:close()", self))
+end
+
+function methods:closed()
+	return ask("win open?", win("w:closed()", self)) == ""
+end
+
+function methods:focus()                  -- the keyboard goes to this window, if it is one with keep = true
+	ask("win focus", win("w:focus()", self))
 end
 
 -- Many lines that are searched on another thread (plugins/lists.rs). A list is gone when the call that made it ends.
@@ -538,17 +572,18 @@ function jot.wait(...)
 		list[i] = list[i].id
 	end
 	if not windows_too then error("usage: jot.wait(window, ...), with one window at least", 2) end
-	local id, what, text, n, line, col = wait("jot.wait", "wait", table.concat(list, " "))
+	local id, what, text, n, line, col = wait("jot.wait", "wait", call_id("jot.wait") .. "\0" .. table.concat(list, " "))
 	local ev = { window = windows[id], list = lists[id], line = line, col = col }
 	if what == "key" or what == "text" then ev[what] = text else ev[what] = n or true end
 	return ev
 end
 
 -- jot.run({ "git", "status" }, { cwd = "..." }) -> { code = 0, out = "...", err = "..." }. No shell is involved.
+-- stdin = "text" is what the program reads.
 -- With wait = true Jot itself stands still until the program is done, or Ctrl+C stops it: that is the error "interrupted".
 -- With a number of seconds the program is stopped after that time too, and `code` is 124. Neovim does the same.
 function jot.run(args, opts)
-	local usage = 'usage: jot.run({ "git", "status" }), and { cwd = "folder", wait = 10 } after it if needed'
+	local usage = 'usage: jot.run({ "git", "status" }), and { cwd = "folder", stdin = "text", wait = 10 } after it if needed'
 	if type(args) ~= "table" or #args == 0 or opts ~= nil and type(opts) ~= "table" then error(usage, 2) end
 	local list = {}
 	for i, a in ipairs(args) do
@@ -557,6 +592,9 @@ function jot.run(args, opts)
 	end
 	local cwd = opts and opts.cwd
 	if cwd ~= nil and type(cwd) ~= "string" then error(usage, 2) end
+	local stdin = opts and opts.stdin
+	if stdin ~= nil and type(stdin) ~= "string" then error(usage, 2) end
+	if stdin then cwd = (cwd or "") .. "\0" .. stdin end
 	local seconds = opts and opts.wait
 	if seconds then
 		if seconds ~= true and (type(seconds) ~= "number" or not (seconds > 0 and seconds <= 1e6)) then error(usage, 2) end
@@ -636,10 +674,14 @@ local function go(t, ...)
 	owner, task, t.waits = t.owner, t, nil
 	local ok, err = resume(t.co, ...)
 	owner, task = owner_before, task_before
-	if t.id and not (ok and status(t.co) == "suspended" and t.waits) then host("win end", tostring(t.id)) end
+	local ended = status(t.co) == "dead"
+	if ended or not t.waits then
+		coroutine_close(t.co)                     -- a call that failed still has its local <close> variables
+		if t.id then host("win end", tostring(t.id), ok and ended and "" or "failed") end
+	end
 	if not ok then
 		return t.owner, err
-	elseif status(t.co) == "suspended" and not t.waits then
+	elseif not ended and not t.waits then
 		return t.owner, "coroutine.yield waits for nothing here (jot.sleep waits for a time)"      -- or it ran too long: config.rs
 	end
 end
@@ -656,9 +698,19 @@ function dispatch.module(name, file, text)
 	load_file(name, file, text)
 end
 
+local function forget_watches(name)
+	for n, w in pairs(copy(watches)) do
+		if w.owner == name then
+			watches[n] = nil
+			host("unwatch", tostring(n))
+		end
+	end
+end
+
 -- settings.lua runs (again), and says what the options are
 function dispatch.settings()
 	options = {}
+	forget_watches("")
 end
 
 -- everything that a plugin has set up, before it is loaded again or because it failed
@@ -672,9 +724,11 @@ function dispatch.forget(name)
 	for n, t in pairs(waiting) do
 		if t.owner == name then
 			host("stop", tostring(n))
-			if t.id then host("win end", tostring(t.id)) end
+			coroutine_close(t.co)
+			if t.id then host("win end", tostring(t.id), "failed") end
 		end
 	end
+	forget_watches(name)
 	for _, list in ipairs({ commands, waiting, handlers }) do
 		for k, v in pairs(copy(list)) do
 			if v.owner == name then list[k] = nil end
@@ -697,7 +751,12 @@ end
 
 function dispatch.event(n, id, path, from)
 	local h = handlers[n]
-	if h then return go({ co = create(h.fn), owner = h.owner, chain = from .. n .. "," }, buffer(id, path)) end
+	if h then return go({ co = create(h.fn), owner = h.owner, chain = from .. n .. "," }, id == "0" and path or buffer(id, path)) end
+end
+
+function dispatch.watched(n)
+	local w = watches[n]
+	if w then return go({ co = create(w.fn), owner = w.owner, chain = chain() }, w.path) end
 end
 
 -- Shift+Esc: the call with this number is over
@@ -706,6 +765,7 @@ function dispatch.stop(id)
 		if t.id == id then
 			waiting[n] = nil
 			host("stop", tostring(n))
+			coroutine_close(t.co)
 		end
 	end
 end

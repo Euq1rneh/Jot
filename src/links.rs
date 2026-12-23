@@ -1,4 +1,4 @@
-//! Links in the tutor, the way Neovim's tutor does them. Nothing is stored: the text holds the markup, and
+//! Links in the tutor and in the help pages of plugins, the way Neovim's tutor does them. Nothing is stored: the text holds the markup, and
 //! everything (what is hidden, what is underlined, where a link goes) is worked out from the text when needed,
 //! so editing the tutor never leaves a stale list behind.
 //!

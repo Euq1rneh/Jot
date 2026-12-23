@@ -71,9 +71,12 @@ fn a_plugin_adds_commands_and_gets_its_options() {
 	assert_eq!(j.cmd, "from a key");
 	j.run(":oops");
 	assert!(j.cmd.starts_with("E: a/init.lua:4: attempt to index"), "{}", j.cmd);
-	j.run(":never");                                     // a folder that settings.lua does not name is loaded too
-	assert_eq!(j.cmd, "b runs");
+	j.run(":never");                                     // a folder that settings.lua does not name does not run
+	assert_eq!(j.cmd, "E: Unknown command never");
+	j.run(":plugin b enable");
+	assert!(j.cmd.starts_with("E: b needs jot.plugin(\"b\") in settings.lua"), "{}", j.cmd);
 	j.run(":plugin");
+	assert!(text(&j).contains("\nb  not in settings.lua"), "{}", text(&j));
 	assert!(text(&j).contains("a  :hello :oops\n\tlast error: a/init.lua:4:"), "{}", text(&j));
 	// the names of a plugin are its own, and the libraries that are left out stay out
 	let settings = j.config_dir.join(SETTINGS_FILE);
@@ -93,7 +96,7 @@ fn a_plugin_that_cannot_be_loaded_is_reported_and_the_rest_goes_on() {
 	j.run(":fine");
 	assert_eq!(j.cmd, "yes");
 	j.run(":plugin");
-	assert!(text(&j).contains("bad  not loaded\n") && text(&j).contains("gone: cannot open") && text(&j).contains("good  :fine"), "{}", text(&j));
+	assert!(text(&j).contains("bad  not loaded\n") && text(&j).contains("gone: settings.lua names this plugin") && text(&j).contains("good  :fine"), "{}", text(&j));
 
 	for (settings, says) in [
 		("jot.command('w', 'x')", "usage: jot.command"),
@@ -491,26 +494,19 @@ fn a_plugin_is_loaded_again_on_request() {
 // the example of the tutor, with `sort` as the formatter
 #[test]
 #[cfg(unix)]
-fn a_formatter_runs_after_each_save() {
+fn a_formatter_runs_before_each_save() {
 	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
-	let start = tutor.find("\tjot.on(\"save\", function(buf)\n\t\tif not buf.path").unwrap();
-	let example = &tutor[start..start + tutor[start..].find("\n\tend)\n").unwrap() + 6];
-	let example = example.replace("{ \"rustfmt\", buf.path }", "{ \"sort\", \"-o\", buf.path, buf.path }");
-	assert!(example.contains("sort"));
+	let start = tutor.find("\tjot.on(\"presave\", function(buf)").unwrap();
+	let example = tutor[start..start + tutor[start..].find("\n\tend)\n").unwrap() + 6].replace("rustfmt", "sort");
 	let mut j = jot_with("format", "jot.plugin('a')", &[("plugins/a/init.lua", &example), ("one.rs", "b\nc\na\n")]);
 	j.run(":e one.rs");
 	j.ed.goto_line(3);
 	j.ed.insert("x");
 	(j.dirty, j.ed.changed) = (true, false);
 	j.run(":w");
-	wait_until(&mut j, |j| text(j) == "b\nc\nxa\n" && j.plugins.running.is_empty() && j.plugins.events.is_empty());
-	assert!(!j.dirty && j.ed.buf.line_col(j.ed.caret).0 == 2, "{}", j.cmd);
-	j.run(":2");
-	j.ed.insert("z");
-	(j.dirty, j.ed.changed) = (true, false);
-	j.run(":w");
-	wait_until(&mut j, |j| text(j) == "b\nxa\nzc\n");
-	assert!(!j.dirty && j.ed.buf.line_col(j.ed.caret).0 == 1);
+	wait_until(&mut j, |j| !j.dirty);
+	assert_eq!((text(&j).as_str(), j.ed.line_col_1based()), ("b\nc\nxa\n", (3, 2)));
+	assert_eq!(fs::read_to_string(j.config_dir.join("one.rs")).unwrap(), "b\nc\nxa\n");
 }
 
 #[test]
@@ -578,7 +574,7 @@ fn a_plugin_stays_disabled_until_it_is_enabled() {
 		("plugins/.git/init.lua", "error('no')"),
 		("plugins/notes/readme.txt", ""),
 	];
-	let mut j = jot_with("disable", "jot.plugin('a', { x = 'opt' })", &files);
+	let mut j = jot_with("disable", "jot.plugin('a', { x = 'opt' }) jot.plugin('b')", &files);
 	let run = |j: &mut Jot, c: &str| { j.run(c); j.cmd.clone() };
 	assert_eq!((run(&mut j, ":aa"), run(&mut j, ":bb")), ("a opt".to_owned(), "b".to_owned()));
 	assert_eq!(j.plugin_hits(), ["a disable", "a reload", "b disable", "b reload"]);
@@ -605,11 +601,23 @@ fn a_plugin_stays_disabled_until_it_is_enabled() {
 	assert_eq!(k.disabled_plugins(), ["b"]);
 
 	// settings.lua again: options that are not there any more are gone, and so is a folder
-	fs::write(k.config_dir.join(SETTINGS_FILE), "").unwrap();
+	fs::write(k.config_dir.join(SETTINGS_FILE), "jot.plugin('a')").unwrap();
 	fs::remove_dir_all(k.config_dir.join("plugins/b")).unwrap();
 	let settings = k.config_dir.join(SETTINGS_FILE).display().to_string();
 	k.run(&format!(":source {settings}"));
 	assert_eq!((run(&mut k, ":aa"), k.plugins.names().count()), ("a nil".to_owned(), 1));
+
+	// it names what is not there, and the others run
+	fs::write(k.config_dir.join(SETTINGS_FILE), "jot.plugin('gone') jot.plugin('notes') jot.plugin('a')").unwrap();
+	let said = run(&mut k, &format!(":source {settings}"));
+	assert!(said.starts_with("E: ") && said.contains("settings.lua names this plugin, but there is no folder gone in "), "{said}");
+	assert_eq!(run(&mut k, ":aa"), "a nil");
+	k.run(":plugin");
+	assert!(text(&k).contains("gone  not loaded") && text(&k).contains("there is no init.lua in "), "{}", text(&k));
+	// and one that it does not name any more stops
+	fs::write(k.config_dir.join(SETTINGS_FILE), "").unwrap();
+	k.run(&format!(":source {settings}"));
+	assert_eq!(run(&mut k, ":aa"), "E: Unknown command aa");
 }
 
 // as with BufUnload in Neovim: the text is still there, for as long as the function does not let Jot go on
@@ -690,4 +698,199 @@ fn a_mistake_is_reported_with_its_line() {
 			assert_eq!(j.cmd, format!("E: {want}"));
 		}
 	}
+}
+
+#[test]
+fn a_plugin_has_a_help_page() {
+	let mut j = jot_with("help", "jot.plugin('a')", &[
+		("plugins/a/init.lua", ""),
+		("plugins/a/doc/a.txt", "\u{feff}A\nsee [Options](*opts*)\nOPTIONS *opts*\n"),
+		("plugins/b/init.lua", ""),
+		("one.txt", "one"),
+	]);
+	j.run(":e one.txt");
+	j.run(":plugin a disable");
+	j.run(":help a");
+	assert_eq!((j.filename.as_str(), text(&j).starts_with("A\nsee"), j.docs.len()), ("[Help a]", true, 2), "{}", j.cmd);
+	j.ed.jump_to(8);
+	j.ed.conceal = true;                                  // the view does that
+	j.run(":follow");
+	assert_eq!(j.ed.line_col_1based().0, 3);
+	j.run(":help");                                       // another page has its own way back
+	j.run(":back");
+	assert!(j.cmd.starts_with("E: "), "{}", j.cmd);
+	j.run(":help a");
+	j.run(":back");
+	assert_eq!((j.ed.caret, j.docs.len()), (8, 3));
+	j.run(":w");
+	assert!(j.cmd.starts_with("E: a help page"), "{}", j.cmd);
+	fs::write(j.config_dir.join("plugins/a/doc/a.txt"), "new").unwrap();
+	j.run(":e");
+	assert_eq!(text(&j), "new");
+	for (name, says) in [("b", "E: the plugin b has no help page (doc/b.txt"), ("../a", "E: there is no plugin ../a"), ("x", "E: there is no plugin x")] {
+		j.run(&format!(":help {name}"));
+		assert!(j.cmd.starts_with(says), "{}", j.cmd);
+	}
+	j.run(":plugin");
+	assert!(text(&j).contains("\t:help a\n") && !text(&j).contains(":help b"), "{}", text(&j));
+	j.cmd = ":help ".to_owned();
+	j.build_hits();
+	assert_eq!(j.hits, ["a"]);
+}
+
+// the help pages that are in this repository: every link has its place
+#[test]
+fn the_links_of_the_help_pages_work() {
+	for page in ["plugins/finder/doc/finder.txt", "plugins/git/doc/git.txt"] {
+		let Ok(text) = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(page)) else { continue };
+		let lines: Vec<&str> = text.lines().collect();
+		for link in lines.iter().flat_map(|l| crate::links::scan(l).links) {
+			if let crate::links::Target::Anchor(name) = crate::links::parse_target(&link.target) {
+				assert!(crate::links::find_anchor(&lines, 0, &name).is_some(), "{page}: {name}");
+			}
+		}
+	}
+}
+
+// `sort` stands for a formatter
+#[test]
+#[cfg(unix)]
+fn a_plugin_changes_the_text_before_a_save() {
+	let mut j = jot_with("presave", "jot.plugin('a')", &[
+		("plugins/a/init.lua", "local function format(wait, program) return function(buf)\n\
+			if not buf.path:find('%.srt$') then return end\n\
+			local r = jot.run(program or { 'sort' }, { stdin = buf:text(), wait = wait })\n\
+			if r.code ~= 0 then error('no: ' .. r.err, 0) end\n\
+			buf:replace(1, 1, buf:count(), #buf:line(buf:count()) + 1, r.out)\n\
+			end end\n\
+			jot.on('presave', format(true))\n\
+			jot.on('presave', function(buf) if buf.path:find('bad') then format(true, { 'sh', '-c', 'echo broken >&2; exit 1' })(buf) end if buf.path:find('slow') then jot.run({ 'sleep', '60' }, { wait = true }) end end)\n\
+			jot.on('presave', function(buf) jot.sleep(0) said = (said or '') .. 'late' end)\n\
+			jot.on('save', function(buf) said = (said or '') .. buf:line(1) .. ' ' end)\n\
+			jot.command('said', function() jot.print(said) said = nil end)\n\
+			jot.command('both', function() jot.cmd('w') jot.print(jot.read(jot.buf().path)) end)"),
+		("one.srt", "b\na\n"), ("two.srt", "d\nc\n"), ("bad.srt", "f\ne\n"), ("slow.srt", "h\ng\n"), ("plain.txt", "z\ny\n"),
+	]);
+	let read = |j: &Jot, name: &str| fs::read_to_string(j.config_dir.join(name)).unwrap();
+	let edit = |j: &mut Jot| { j.ed.jump_to(0); j.ed.insert("x"); (j.dirty, j.ed.changed) = (true, false); };
+	j.run(":e one.srt");
+	edit(&mut j);
+	j.run(":w");
+	assert!(j.frozen() && read(&j, "one.srt") == "b\na\n");
+	wait_until(&mut j, |j| !j.dirty);
+	assert_eq!((read(&j, "one.srt").as_str(), j.cmd.contains("one.srt")), ("a\nxb\n", true), "{}", j.cmd);
+	wait_until(&mut j, |j| j.plugins.sleeping.is_empty() && j.plugins.events.is_empty());
+	j.run(":said");
+	assert!(j.cmd.contains("a ") && j.cmd.contains("late"), "{}", j.cmd);
+
+	// jot.cmd("w") is done when the next line runs
+	edit(&mut j);
+	j.run(":both");
+	wait_until(&mut j, |j| j.cmd == "xa\nxb\n");
+
+	// it fails: saved as it is
+	j.run(":e bad.srt");
+	edit(&mut j);
+	j.run(":w");
+	wait_until(&mut j, |j| !j.dirty);
+	assert_eq!(read(&j, "bad.srt"), "e\nxf\n");               // the first function did its work
+	assert!(j.cmd.contains("bad.srt") && j.cmd.contains("no: broken") && !j.cmd.starts_with("E:"), "{}", j.cmd);
+	j.run(":e slow.srt");
+	edit(&mut j);
+	j.run(":w");
+	wait_until(&mut j, |j| j.frozen_label().is_some_and(|l| l.contains("sleep")));
+	assert!(j.dirty);
+	j.interrupt();
+	wait_until(&mut j, |j| !j.dirty);
+	assert_eq!(read(&j, "slow.srt"), "g\nxh\n");
+
+	// all of them, and then it closes
+	fs::remove_file(j.config_dir.join("slow.srt")).unwrap();
+	j.run(":bd!");
+	j.run(":e two.srt");
+	edit(&mut j);
+	j.run(":b one.srt");
+	edit(&mut j);
+	j.run(":e plain.txt");
+	edit(&mut j);
+	j.run(":w copy.srt");                                  // a copy under another name is no save of the buffer
+	assert_eq!(read(&j, "copy.srt"), "xz\ny\n");
+	j.run(":wqa");
+	assert!(j.frozen() && !j.close);
+	wait_until(&mut j, |j| j.close);
+	assert_eq!((read(&j, "two.srt"), read(&j, "one.srt"), read(&j, "plain.txt")), ("c\nxd\n".into(), "xb\nxxa\n".into(), "xz\ny\n".into()));
+}
+
+#[test]
+fn leaving_a_buffer_and_changing_the_folder() {
+	let mut j = jot_with("leave", "jot.plugin('a')", &[
+		("plugins/a/init.lua", "said = ''\n\
+			local function log(s) said = said .. s .. ' ' end\n\
+			jot.on('leave', function(buf) log('leave:' .. buf.path:match('[^/]*$') .. tostring(jot.buf().id == buf.id)) if buf:changed() then jot.cmd('w') end end)\n\
+			jot.on('enter', function(buf) log('enter:' .. buf.path:match('[^/]*$') .. tostring(buf:changed())) end)\n\
+			jot.on('dirchanged', function(dir) log(dir:match('[^/]*$')) end)\n\
+			jot.command('said', function() jot.print(said) said = '' end)"),
+		("one.txt", "one"), ("two.txt", "two"), ("sub/x", ""),
+	]);
+	let seen = |j: &mut Jot, cmds: &[&str]| {
+		for c in cmds { j.run(c); }
+		for _ in 0..3 { j.poll_plugins(); }
+		j.run(":said");
+		j.cmd.trim().to_owned()
+	};
+	assert_eq!(seen(&mut j, &[":e one.txt"]), "enter:one.txtfalse");
+	j.ed.insert("x");
+	(j.dirty, j.ed.changed) = (true, false);
+	assert_eq!(seen(&mut j, &[":e two.txt"]), "leave:one.txttrue enter:two.txtfalse");
+	assert_eq!((fs::read_to_string(j.config_dir.join("one.txt")).unwrap().as_str(), text(&j).as_str(), j.dirty, j.any_dirty()), ("xone", "two", false, false));
+	assert_eq!(seen(&mut j, &[":help"]), "leave:two.txttrue");
+	assert_eq!(seen(&mut j, &[":b one.txt"]), "enter:one.txtfalse");
+	assert_eq!(seen(&mut j, &[":bd"]), "enter:two.txtfalse");      // closed, not left
+	assert_eq!(seen(&mut j, &[":cd sub", ":cd ."]), "sub");
+	assert_eq!(seen(&mut j, &[":cd nowhere"]), "");
+}
+
+#[test]
+fn a_plugin_hears_of_changes_in_a_folder() {
+	let mut j = jot_with("watch", "jot.plugin('a')", &[
+		("plugins/a/init.lua", "said = ''\n\
+			local function log(what) return function(path) said = said .. what .. ':' .. path .. ' ' jot.print(said) end end\n\
+			one = jot.watch('one', log('one'))\n\
+			jot.watch('two', log('two'))\n\
+			jot.watch('file.txt', log('file'))\n\
+			jot.command('stop', function() one:stop() one:stop() end)\n\
+			jot.command('said', function() jot.print(said) said = '' end)\n\
+			jot.command('hold', function()\n\
+				local _ <close> = setmetatable({}, { __close = function() said = said .. 'closed ' end })\n\
+				local w = jot.window({ cols = 5, rows = 1 })\n\
+				jot.wait(w)\n\
+			end)\n\
+			jot.command('fail', function() local _ <close> = setmetatable({}, { __close = function() said = said .. 'failed ' end }) error('x') end)"),
+		("one/x", ""), ("one/in/y", ""), ("two/x", ""), ("file.txt", "1"),
+	]);
+	let said = |j: &mut Jot| { j.run(":said"); j.cmd.trim().to_owned() };
+	std::thread::sleep(Duration::from_millis(20));           // the clock of the disk is not so fine
+	for i in 0..20 { fs::write(j.config_dir.join(format!("one/new{i}")), "").unwrap(); }
+	fs::write(j.config_dir.join("one/in/z"), "").unwrap();
+	fs::write(j.config_dir.join("two/x"), "other").unwrap();       // what is in a file does not count for its folder
+	wait_until(&mut j, |j| j.cmd.contains("one"));
+	assert_eq!(said(&mut j), "one:one");
+	fs::write(j.config_dir.join("file.txt"), "12").unwrap();
+	wait_until(&mut j, |j| j.cmd.contains("file"));
+	j.run(":stop");
+	// it can be deleted, and that is a change
+	fs::remove_dir_all(j.config_dir.join("one")).unwrap();
+	fs::remove_dir_all(j.config_dir.join("two")).unwrap();
+	wait_until(&mut j, |j| j.cmd.contains("two"));
+	assert_eq!(said(&mut j), "file:file.txt two:two");
+
+	// a call that is stopped or that fails closes its variables
+	j.run(":hold");
+	j.close_windows();
+	assert_eq!(said(&mut j), "closed");
+	j.run(":fail");
+	assert_eq!(said(&mut j), "failed");
+	assert_eq!(j.plugins.watches.len(), 2);
+	j.run(":plugin a disable");
+	assert_eq!(j.plugins.watches.len(), 0);
 }

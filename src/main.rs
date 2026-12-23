@@ -93,6 +93,7 @@ const DEFAULT_SPLASH: &str = r"     _       _
 ";
 const SHELL_MAX: u64 = 10 << 20;                        // bytes of output kept from a command
 const TUTOR_NAME: &str = "[Tutor]";                    // its buffer's file name: it can be edited but never saved
+const HELP_START: &str = "[Help ";                     // the same for the help page of a plugin, "[Help name]"
 
 // Ctrl + wheel changes the font size smoothly: the size is multiplied by the wheel's zoom factor raised to
 // this power. Smaller = slower and finer, 1.0 = what the wheel asks for. (The keys still move 1 px at a time.)
@@ -131,6 +132,7 @@ const DEFAULT_SERVERS: &str = r#"-- Jot Language servers
 -- "ext:languageId" when the id is not the usual one ("ts:typescript"). Remove the -- to use a line, then :lsp reload.
 -- Ctrl+Space (or two letters, a dot) opens the completion list: Up and Down choose, Enter or Tab insert, Esc closes.
 -- :def goes to the definition, :hover shows what the server knows (:hover! in a buffer), :fmt formats the file,
+-- :rename changes a name everywhere it is used, :action lists what the server can change at the cursor,
 -- :diag lists the problems, :dn / :dp jump to the next / previous one, :lsp shows what the server is doing.
 -- A server is found in the lsp folder next to this file (or a folder inside it) before the system's PATH.
 -- Large files (memory-mapped) are never followed. jot.opt.lsp = false (in settings.lua) turns it all off.
@@ -158,7 +160,7 @@ A server is a program that Jot runs, so only drop in ones from a source you trus
 const DEFAULT_KEYBINDINGS: &str = r#"-- Jot Keybindings
 -- One jot.map per shortcut. <CR> at the end runs the command, without it the text waits in the command bar.
 -- Jot starts with these already (ctrl+s, ctrl+w, ctrl+f, ctrl+g, ctrl+h, ctrl+o, ctrl+pageup, ctrl+pagedown),
--- and with a key for each mode: alt+e (:mode edit), alt+c (:mode command), alt+t (:mode terminal).
+-- and with a key for each mode: alt+e (:mode edit), alt+c (:mode command), alt+t (:mode terminal), and alt+w (:mode window) for windows of plugins that stay open.
 -- Remove the -- to use a line. :help has the rest.
 
 --jot.map("ctrl+q", ":q<CR>")
@@ -225,6 +227,7 @@ jot.color.popupfont = "#F8F8F2"
 
 const DEFAULT_SETTINGS: &str = r#"-- Jot Settings
 -- jot.opt.name = value is :set, jot.cmd("...") runs any other command. :help has the list.
+-- jot.plugin("name") runs the plugin with that name from the plugins folder.
 
 jot.source("keybindings.lua")
 jot.source("colors.lua")
@@ -512,9 +515,11 @@ struct Jot {
 	lsp_on: bool,			// follow the files with them (set lsp)
 	lsp_log: bool,			// write what is said to and by them to a file (set lsplog)
 	comp_seq: u64,			// the number of the last completion request: older answers are dropped
+	actions_for: Option<(u64, usize)>,	// the buffer and the place that code actions were asked for
+	actions: Option<(Vec<lsp::Action>, lsp::Basis)>,	// ... and the ones in the list that is open
 	comp_for: Option<(u64, usize, bool)>,	// the buffer, the start of the word and whether it was asked for with Ctrl+Space
 	comments :Vec<(String, String)>,
-	link_back: Vec<usize>,		// where the tutor's links were followed from (:back), newest last
+	link_back: Vec<(u64, usize)>,	// where the links of the tutor or a help page were followed from (:back): the buffer and the place, newest last
 }
 
 impl Default for Theme {
@@ -565,6 +570,11 @@ fn is_folder(path: &Path) -> Result<TriBool, io::Error> {
 fn path_key(path: &Path) -> String {
 	let key = path.to_string_lossy().replace('\\', "/");
 	if cfg!(windows) { key.to_lowercase() } else { key }
+}
+
+// a buffer with the tutor or the help page of a plugin
+fn is_page(name: &str) -> bool {
+	name == TUTOR_NAME || name.starts_with(HELP_START)
 }
 
 fn file_name_of(path: &Path) -> String {
@@ -749,7 +759,7 @@ impl Jot {
 			Error::ShellUsage => "E: :!command runs it, :!! runs the last one again, :! opens a shell, :r !command inserts its output".to_owned(),
 			Error::ShellFailed(e) => format!("E: could not run it: {e}"),
 			Error::ShellBufferChanged => "E: the buffer changed while the command ran, its output was dropped".to_owned(),
-			Error::TutorNotSaved => "E: the tutor cannot be saved (:e puts it back as it was, :q closes it)".to_owned(),
+			Error::TutorNotSaved => "E: a help page cannot be saved (:e puts it back as it was, :q closes it)".to_owned(),
 			Error::ChangedOutside(name) => format!("E: not saved, another program changed it (:w! overwrites, :e! reloads): \"{name}\""),
 			Error::FileExists(name) => format!("E: not saved, there is a file with that name (:w! <name> overwrites): \"{name}\""),
 			Error::NoFileName => "E: No file name".to_owned(),
@@ -888,6 +898,12 @@ impl Jot {
 		if command == "plugin" {
 			let typed = &cmd[sp + 1..];
 			self.hits = self.plugin_hits().into_iter().filter(|h| h.starts_with(typed)).collect();
+			self.head = cmd[..=sp].to_owned();
+			return;
+		}
+		if command == "help" {
+			let typed = &cmd[sp + 1..];
+			self.hits = self.plugins_with_help().into_iter().filter(|h| h.starts_with(typed)).collect();
 			self.head = cmd[..=sp].to_owned();
 			return;
 		}
@@ -1283,7 +1299,7 @@ impl Jot {
 		self.source_stack.push(filepath.clone());
 		self.source_run(&filepath);
 		if settings {
-			self.load_other_plugins();
+			self.forget_other_plugins();
 		}
 		self.source_stack.pop();
 		if self.source_stack.is_empty() {
@@ -1606,7 +1622,7 @@ impl Jot {
 	}
 
 	fn doc_dirty(&self, i: usize) -> bool {
-		if self.doc_path(i) == TUTOR_NAME || self.output_index() == Some(i) {
+		if is_page(&self.doc_path(i)) || self.output_index() == Some(i) {
 			return false;      // nothing in it is worth keeping
 		}
 		if i == self.cur { self.dirty } else { self.docs[i].as_ref().is_some_and(|d| d.dirty) }
@@ -1644,7 +1660,7 @@ impl Jot {
 	}
 
 	fn switch_to(&mut self, i: usize) {
-		self.panel.focus = false;     // it is the text that is asked for
+		self.focus_text();     // it is the text that is asked for
 		if i == self.cur || i >= self.docs.len() {
 			return;
 		}
@@ -1670,7 +1686,7 @@ impl Jot {
 	
 	// a new buffer, which becomes the current one
 	fn add_doc(&mut self, d: Doc) {
-		self.panel.focus = false;
+		self.focus_text();
 		self.cancel_search();
 		self.leaving_buffer();
 		let old = self.take_current();
@@ -1775,7 +1791,7 @@ impl Jot {
 	// :wa, stops at the first buffer that cannot be written (and stays on it)
 	fn write_all(&mut self, force: bool) -> bool {
 		self.poll_save(true);
-		let (start, focus) = (self.cur, self.panel.focus);
+		let (start, focus) = (self.cur, (self.panel.focus, self.plugins.windows.focus));
 		for i in 0..self.docs.len() {
 			if !self.doc_dirty(i) {
 				continue;
@@ -1786,7 +1802,7 @@ impl Jot {
 			}
 		}
 		self.switch_to(start);
-		self.panel.focus = focus;
+		(self.panel.focus, self.plugins.windows.focus) = focus;
 		true
 	}
 
@@ -1857,7 +1873,7 @@ impl Jot {
 		// Starts saving the current buffer, if autosave is on and there is something to save. A thread does all of it (only
 		// looking at a file can take a while), and typing goes on: poll_save sees how it went.
 		fn autosave_now(&mut self) {
-			if self.autosave.is_none() || !self.dirty || self.filename == NO_NAME || self.filename == TUTOR_NAME || self.ed.buf.large() {
+			if self.autosave.is_none() || !self.dirty || self.filename == NO_NAME || is_page(&self.filename) || self.ed.buf.large() {
 				return;
 			}
 			self.poll_save(true);        // one at a time
@@ -1998,7 +2014,7 @@ impl Jot {
 		// :recover opens every recovery file as a modified buffer (save it with :w, or :bd! to throw it away);
 		// :recover! deletes them all
 		fn recover(&mut self, discard: bool) {
-			self.panel.focus = false;
+			self.focus_text();
 			let swaps = self.leftover_swaps();
 			if discard {
 				for (p, _, _) in &swaps {
@@ -2037,27 +2053,42 @@ impl Jot {
 	
 	// :tutor / :help: the playground text in an unnamed buffer (the empty one you start with is filled)
 	//  no topics (:help set); the index at the top of the text is the table of contents
-	fn tutor(&mut self) {
-		self.panel.focus = false;
+	// :help name: the page of a plugin, plugins/name/doc/name.txt, as Neovim has them
+	fn help(&mut self, arg: &str) {
+		let name = arg.trim();
+		if name.is_empty() {
+			self.open_page(TUTOR_NAME, TUTOR);
+			self.cmd = "tutor: the index is at the top, you can try everything, it cannot be saved".to_owned();
+			return;
+		}
+		match self.plugin_help(name) {
+			Ok((name, text)) => {
+				self.open_page(&format!("{HELP_START}{name}]"), &text);
+				self.cmd = format!("help of the plugin {name}, :q closes it");
+			}
+			Err(e) => self.cmd = format!("E: {e}"),
+		}
+	}
+
+	fn open_page(&mut self, name: &str, text: &str) {
+		self.focus_text();
 		self.cancel_search();
-		self.link_back.clear();
-		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_path(i) == TUTOR_NAME) {
+		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_path(i) == name) {
 			self.switch_to(i);                   // already open: go to it
 		} else {
 			let mut ed = Editor::new();
-			ed.load(Buffer::from_text(TUTOR));
+			ed.load(Buffer::from_text(text));
 			if self.pristine() {
 				self.ed = ed;
-				self.filename = TUTOR_NAME.to_owned();
+				self.filename = name.to_owned();
 				self.swap_stale = false;
 			} else {
-				self.add_doc(Doc { ed, id: new_id(), filename: TUTOR_NAME.to_owned(), dirty: false, loading: None, full: None });
+				self.add_doc(Doc { ed, id: new_id(), filename: name.to_owned(), dirty: false, loading: None, full: None });
 			}
 		}
-		self.cmd = "tutor: the index is at the top, you can try everything, it cannot be saved".to_owned();
 	}
 
-	// ---------------------------------------------------------------- links in the tutor (links.rs)
+	// ---------------------------------------------------------------- links in the tutor and the help pages (links.rs)
 	// Neovim's tutor#FollowLink: the target is read from the text at the link, *anchor* goes to the line that ends in it
 	// (searching on from the link and wrapping round), and :command is typed into the command bar, not run.
 
@@ -2076,7 +2107,7 @@ impl Jot {
 				let from = self.ed.buf.line_col(self.ed.caret).0;
 				match links::find_anchor(&lines, from, &name) {
 					Some(line) => {
-						self.link_back.push(self.ed.caret);
+						self.link_back.push((self.edit_id, self.ed.caret));
 						self.ed.goto_line(line + 1);
 					}
 					None => self.error_log(Error::DeadLink(name)),
@@ -2092,8 +2123,12 @@ impl Jot {
 
 	// :back: to where the last link was followed from
 	fn back_link(&mut self) {
-		match self.link_back.pop().filter(|_| self.filename == TUTOR_NAME) {
-			Some(idx) => self.ed.jump_to(idx),
+		let here = self.edit_id;
+		match self.link_back.iter().rposition(|b| b.0 == here) {
+			Some(i) => {
+				let (_, at) = self.link_back.remove(i);
+				self.ed.jump_to(at);
+			}
 			None => self.error_log(Error::NoBack),
 		}
 	}
@@ -2128,9 +2163,14 @@ impl Jot {
 			return;
 		}
 
-		if reload && self.filename == TUTOR_NAME {       // back to the text as it was written
-			self.ed.load(Buffer::from_text(TUTOR));
-			self.link_back.clear();
+		if reload && is_page(&self.filename) {           // back to the text as it was written
+			let name = self.filename.strip_prefix(HELP_START).and_then(|n| n.strip_suffix(']')).map(str::to_owned);
+			match name.map_or(Ok(TUTOR.to_owned()), |n| self.plugin_help(&n).map(|h| h.1)) {
+				Ok(text) => self.ed.load(Buffer::from_text(&text)),
+				Err(e) => self.cmd = format!("E: {e}"),
+			}
+			let here = self.edit_id;
+			self.link_back.retain(|b| b.0 != here);
 			return;
 		}
 
@@ -2150,7 +2190,7 @@ impl Jot {
 			return;
 		}
 
-		self.panel.focus = false;
+		self.focus_text();
 		let full = simplify(&self.resolve(&target));
 
 		if target.ends_with(['/', '\\']) || full.is_dir() {
@@ -2228,49 +2268,7 @@ impl Jot {
 	// `force`: also when another program changed the file since it was read or saved, or when the name is taken (:w!)
 	fn write_from(&mut self, arg: &str, mut screen: Option<Buffer>, force: bool) -> bool {
 		self.poll_save(true);
-		if self.filename == TUTOR_NAME && screen.is_none() {
-			self.error_log(Error::TutorNotSaved);
-			return false;
-		}
-		let arg = arg.trim();
-		let unnamed = self.filename == NO_NAME && screen.is_none();
-
-		// No argument: use the current file name. No argument and no name: error.
-		let target: String = if !arg.is_empty() {
-			arg.to_owned()
-		} else if self.filename != NO_NAME && screen.is_none() {
-			self.filename.clone()
-		} else {
-			self.error_log(Error::NoFileName);
-			return false;
-		};
-
-		// A trailing slash means "folder", and PathBuf would hide that, so check the raw text.
-		if target.ends_with(['/', '\\']) {
-			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
-			return false;
-		}
-
-		// expand ~, fix Windows drives, make relative paths relative to work_dir
-		let full = simplify(&self.resolve(&target));
-
-		if full.file_name().is_none() || full.is_dir() {
-			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
-			return false;
-		}
-
-		// Are we saving the buffer's own file? Decide before anything changes.
-		let same_file = self.filename != NO_NAME && screen.is_none()
-			&& path_key(&full) == path_key(&simplify(&self.resolve(&self.filename)));
-
-		if same_file && !force && self.ed.buf.changed_outside(&full) {
-			self.error_log(Error::ChangedOutside(file_name_of(&full)));
-			return false;
-		}
-		if !same_file && !force && full.exists() {
-			self.error_log(Error::FileExists(file_name_of(&full)));
-			return false;
-		}
+		let Some((full, unnamed, same_file)) = self.save_target(arg, screen.is_some(), force) else { return false };
 
 		self.cancel_search();   // it holds the file open, and Windows cannot replace an open file
 		let before = buffer::stamp(&full);
@@ -2318,7 +2316,56 @@ impl Jot {
 		});
 		true
 	}
-	
+
+	// Where :w arg saves to, whether that gives the buffer its name, and whether it is the file that it has already. None: it
+	// may not be saved there, and the command bar says why. `screen`: it is not the buffer that is saved.
+	fn save_target(&mut self, arg: &str, screen: bool, force: bool) -> Option<(PathBuf, bool, bool)> {
+		if is_page(&self.filename) && !screen {
+			self.error_log(Error::TutorNotSaved);
+			return None;
+		}
+		let arg = arg.trim();
+		let unnamed = self.filename == NO_NAME && !screen;
+
+		// No argument: use the current file name. No argument and no name: error.
+		let target: String = if !arg.is_empty() {
+			arg.to_owned()
+		} else if self.filename != NO_NAME && !screen {
+			self.filename.clone()
+		} else {
+			self.error_log(Error::NoFileName);
+			return None;
+		};
+
+		// A trailing slash means "folder", and PathBuf would hide that, so check the raw text.
+		if target.ends_with(['/', '\\']) {
+			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
+			return None;
+		}
+
+		// expand ~, fix Windows drives, make relative paths relative to work_dir
+		let full = simplify(&self.resolve(&target));
+
+		if full.file_name().is_none() || full.is_dir() {
+			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
+			return None;
+		}
+
+		// Are we saving the buffer's own file? Decide before anything changes.
+		let same_file = self.filename != NO_NAME && !screen
+			&& path_key(&full) == path_key(&simplify(&self.resolve(&self.filename)));
+
+		if same_file && !force && self.ed.buf.changed_outside(&full) {
+			self.error_log(Error::ChangedOutside(file_name_of(&full)));
+			return None;
+		}
+		if !same_file && !force && full.exists() {
+			self.error_log(Error::FileExists(file_name_of(&full)));
+			return None;
+		}
+		Some((full, unnamed, same_file))
+	}
+
 	fn compile_search(&self, pat: &str) -> Result<regex::Regex, regex::Error> {
 		compile_pattern(pat, self.ignore_case, self.smart_case)
 	}
@@ -2532,7 +2579,7 @@ impl Jot {
 
 	// Tell the servers what the buffers hold now (see Lsp::sync). Every frame, and before anything that asks a server.
 	fn lsp_flush(&mut self) {
-		let named = |n: &str| n != NO_NAME && n != TUTOR_NAME && !n.is_empty() && !n.ends_with('/');
+		let named = |n: &str| n != NO_NAME && !is_page(n) && !n.is_empty() && !n.ends_with('/');
 		let mut files: Vec<(String, &mut Buffer)> = Vec::new();
 		if named(&self.filename) {
 			files.push((self.filename.clone(), &mut self.ed.buf));
@@ -2623,6 +2670,30 @@ impl Jot {
 					};
 				}
 			}
+			Event::Actions { list, basis } => {
+				let here = (self.edit_id, self.ed.caret);
+				let asked = self.actions_for.take();
+				if self.mode != Mode::Edit {
+					return;                       // something is being typed into the command bar
+				}
+				if asked != Some(here) {
+					self.cmd = "the cursor moved, so the code actions are not shown".to_owned();
+					return;
+				}
+				self.ed.open_menu(list.iter().map(|a| (a.kind, a.title.clone())));
+				self.actions = Some((list, basis));
+				self.cmd = "code actions: Up and Down choose, Enter does it, Esc closes the list".to_owned();
+			}
+			Event::Edit { title, ops, then } => {
+				let done = ops.and_then(|ops| self.apply_ops(ops));
+				self.lsp_flush();                // what the server does next is about the new text
+				self.lsp.edited(then, done.as_ref().err().map(String::as_str));
+				self.cmd = match done {
+					Ok(what) if title.is_empty() || what.is_empty() => title + &what,
+					Ok(what) => format!("{title}: {what}"),
+					Err(e) => format!("E: lsp: {e}"),
+				};
+			}
 			Event::Message(m) => self.cmd = m,
 			Event::Died(why) => {
 				self.clear_diagnostics();
@@ -2651,7 +2722,7 @@ impl Jot {
 		}
 	}
 
-	// :def, :hover, :hover!, :fmt: the answer comes in a later frame
+	// :def, :hover, :hover!, :fmt, :rename, :action: the answer comes in a later frame
 	fn lsp_ask(&mut self, req: lsp::Req) {
 		if !self.lsp_on {
 			return self.error_log(Error::Lsp("it is off (set lsp)".to_owned()));
@@ -2665,6 +2736,176 @@ impl Jot {
 			Ok(()) => self.cmd = "waiting for the language server...".to_owned(),
 			Err(e) => self.error_log(Error::Lsp(e)),
 		}
+	}
+
+	// :rename newname; without a name the old one is put in the command bar, to change it there
+	fn rename_cmd(&mut self, name: &str) {
+		let old = self.ed.word_here();
+		if old.is_empty() {
+			self.cmd = "E: put the cursor on the name to change".to_owned();
+		} else if name.is_empty() {
+			self.set_mode(Mode::Command);
+			self.cmd = format!(":rename {old}");
+		} else {
+			self.lsp_ask(lsp::Req::Rename(name.to_owned()));
+		}
+	}
+
+	// :action: what the server can do about the selection, or the place of the caret. The list opens when it has answered.
+	fn action_cmd(&mut self) {
+		let end = self.ed.selection().map_or(self.ed.caret, |s| s.1);
+		self.actions_for = Some((self.edit_id, self.ed.caret));
+		self.lsp_ask(lsp::Req::Actions { end: self.ed.buf.lsp_position(end) });
+	}
+
+	// entry `i` of the list of code actions was chosen
+	fn act(&mut self, i: usize) {
+		let Some((mut list, basis)) = self.actions.take().filter(|(l, _)| i < l.len()) else { return };
+		let action = list.swap_remove(i);
+		self.cmd = action.title.clone();
+		self.lsp.act(action, basis);
+		self.wake.now();
+	}
+
+	fn doc_at(&self, path: &str) -> Option<usize> {
+		let k = lsp::key(path);
+		(0..self.docs.len()).find(|&i| lsp::key(&self.doc_path(i)) == k)
+	}
+
+	// Change files the way a language server says, like Neovim: each one is opened in a buffer and not saved, so that :wa
+	// keeps the change and Ctrl+Z in a buffer takes it back there. Only creating folders and renaming files happens on
+	// the disk at once. Everything that can be checked is checked before the first change.
+	// Returns what was done, or why nothing was.
+	fn apply_ops(&mut self, ops: Vec<lsp::FileOp>) -> Result<String, String> {
+		self.poll_save(true);
+		self.lsp_flush();
+		let (start, focus) = (self.edit_id, (self.panel.focus, self.plugins.windows.focus));
+		let done = self.check_ops(&ops).and_then(|_| self.do_ops(ops));
+		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_id(i) == start) {
+			self.switch_to(i);
+		}
+		(self.panel.focus, self.plugins.windows.focus) = focus;
+		done
+	}
+
+	// opens the files too: whether a text can be edited is only known then
+	fn check_ops(&mut self, ops: &[lsp::FileOp]) -> Result<(), String> {
+		use lsp::FileOp;
+		let mut made: Vec<String> = Vec::new();         // files and folders that an earlier step makes
+		for op in ops {
+			match op {
+				FileOp::Edit { path, version, .. } => {
+					let k = lsp::key(path);
+					if made.iter().any(|m| k == *m || k.starts_with(&format!("{m}/"))) {
+						continue;
+					}
+					let name = file_name_of(Path::new(path));
+					let (now, open) = (self.lsp.doc_version(path), self.doc_at(path));
+					let unsaved = open.is_some_and(|i| self.doc_dirty(i));
+					let same = match version {
+						Some(0) => !unsaved,                // the server read it from the disk
+						Some(v) => now == Some(*v),
+						None => now.is_some() || !unsaved,
+					};
+					if !same {
+						return Err(format!("{name} changed since the server looked at it, so nothing was done. Try again"));
+					}
+					if open.is_none() && !Path::new(path).is_file() {
+						return Err(format!("{name} is to be changed, but there is no such file"));
+					}
+					self.show_file(path)?;
+					if self.ed.readonly || self.ed.buf.read_only() || self.ed.buf.large() {
+						return Err(format!("{name} is to be changed too, but it is too large or cannot be edited, so nothing was done"));
+					}
+				}
+				FileOp::Create { path, may_exist } => {
+					if !may_exist && (Path::new(path).exists() || self.doc_at(path).is_some()) {
+						return Err(format!("{path} exists already, so nothing was done"));
+					}
+					made.push(lsp::key(path));
+				}
+				FileOp::Rename { from, to } => {
+					// on Windows a name that only changes its case is still the same file
+					if lsp::key(from) != lsp::key(to) && (Path::new(to).exists() || self.doc_at(to).is_some()) {
+						return Err(format!("{to} exists already, so nothing was done"));
+					}
+					if !Path::new(from).exists() && self.doc_at(from).is_none() {
+						return Err(format!("{from} is to be renamed, but there is no such file"));
+					}
+					made.push(lsp::key(to));
+				}
+			}
+		}
+		Ok(())
+	}
+
+	fn do_ops(&mut self, ops: Vec<lsp::FileOp>) -> Result<String, String> {
+		use lsp::FileOp;
+		let folder_for = |path: &str| Path::new(path).parent().map_or(Ok(()), fs::create_dir_all).map_err(|e| format!("cannot create the folder of {path}: {e}"));
+		let (mut count, mut files, mut moved) = (0, Vec::new(), Vec::new());
+		for op in ops {
+			match op {
+				FileOp::Edit { path, edits, .. } => {
+					self.show_file(&path)?;
+					let list = edits.iter().map(|e| {
+						let b = &self.ed.buf;
+						(b.idx_from_lsp(e.start.0, e.start.1), b.idx_from_lsp(e.end.0, e.end.1), self.ed.fit_newlines(&e.text))
+					}).collect();
+					if self.ed.apply_edits(list) {
+						count += edits.len();
+						if !files.contains(&self.edit_id) {
+							files.push(self.edit_id);
+						}
+						self.text_changed();
+					}
+				}
+				FileOp::Create { path, .. } => {
+					if !Path::new(&path).exists() && self.doc_at(&path).is_none() {
+						folder_for(&path)?;
+						self.show_file(&path)?;
+						files.push(self.edit_id);
+						self.text_changed();             // :wa is to write it, even if it stays empty
+					}
+				}
+				FileOp::Rename { from, to } => {
+					if Path::new(&from).exists() {
+						folder_for(&to)?;
+						fs::rename(&from, &to).map_err(|e| format!("cannot rename {from}: {e}"))?;
+					}
+					let (k, inside) = (lsp::key(&from), format!("{}/", lsp::key(&from)));
+					for i in 0..self.docs.len() {
+						let old = self.doc_path(i);
+						if lsp::key(&old) == k || lsp::key(&old).starts_with(&inside) {
+							self.switch_to(i);
+							self.drop_swap();                  // it has the old name
+							self.filename = format!("{to}{}", old.get(from.len()..).unwrap_or(""));
+							self.swap_stale = self.dirty;
+						}
+					}
+					moved.push(format!("{} is now {}", file_name_of(Path::new(&from)), file_name_of(Path::new(&to))));
+				}
+			}
+		}
+		let s = |n: usize| if n == 1 { "" } else { "s" };
+		let mut said = Vec::new();
+		if !files.is_empty() {
+			said.push(format!("{count} change{} in {} file{}, :wa saves {}", s(count), files.len(), s(files.len()), if files.len() == 1 { "it" } else { "them" }));
+		}
+		said.extend(moved);
+		Ok(said.join(", "))
+	}
+
+	// the current buffer was edited, and not by typing
+	fn text_changed(&mut self) {
+		self.cancel_search();
+		self.ed.changed = false;      // taken care of here: this buffer may not be on the screen again until it is saved
+		self.dirty = true;
+		self.swap_stale = true;
+	}
+
+	fn show_file(&mut self, path: &str) -> Result<(), String> {
+		self.open_file(Path::new(path), false);
+		if lsp::key(&self.filename) == lsp::key(path) { Ok(()) } else { Err(std::mem::take(&mut self.cmd)) }
 	}
 
 	// :diag: the problems of this file as a list in the output buffer
@@ -2953,6 +3194,10 @@ impl Jot {
 			return self.ed.goto_line(usize::MAX);
 		}
 		
+		if matches!(name, "w" | "w!" | "wq" | "wq!" | "wa" | "wa!" | "wqa" | "wqa!" | "xa" | "xa!") && self.before_save(line, name, arg) {
+			return;
+		}
+
 		match name {
 			"pwd" => self.message_log(Message::WorkDir),
 			"term" | "terminal" => self.term_cmd(arg),
@@ -2961,6 +3206,8 @@ impl Jot {
 			"hover" => self.lsp_ask(lsp::Req::Hover { full: false }),
 			"hover!" => self.lsp_ask(lsp::Req::Hover { full: true }),
 			"fmt" | "format" => self.lsp_ask(lsp::Req::Format),
+			"rename" | "rn" => self.rename_cmd(arg.trim()),
+			"action" | "ca" => self.action_cmd(),
 			"diag" => self.diag_list(),
 			"dn" => self.diag_step(true),
 			"dp" => self.diag_step(false),
@@ -2968,7 +3215,7 @@ impl Jot {
 			"complete" => self.ed.comp_request = Some(true),
 			"match" => if !self.ed.jump_to_partner() { self.error_log(Error::NoMatch) },
 			"set" => self.set(arg),
-			"tutor" | "help" => self.tutor(),
+			"tutor" | "help" => self.help(arg),
 			"follow" => self.follow_link(),
 			"back" => self.back_link(),
 			"syntax" => self.syntax_cmd(arg),
@@ -3073,6 +3320,7 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
 	("alt+e", ":mode edit<CR>"),
 	("alt+c", ":mode command<CR>"),
 	("alt+t", ":mode terminal<CR>"),
+	("alt+w", ":mode window<CR>"),
 ];
 
 fn default_keymap() -> Vec<(Vec<Keystroke>, String)> {
@@ -3226,6 +3474,8 @@ fn new_jot() -> Jot {
 		lsp_on: true,
 		lsp_log: false,
 		comp_seq: 0,
+		actions_for: None,
+		actions: None,
 		comp_for: None,
 		search_pat: String::new(),
 		search_re: None,

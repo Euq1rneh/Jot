@@ -244,7 +244,7 @@ fn initialize_decides_how_edits_are_sent() {
 	for (caps, want) in [(json!({"textDocumentSync": 1}), 1), (json!({"textDocumentSync": 0}), 0), (json!({}), 1)] {
 		let id = s.next_id;
 		locked(&s.pending).insert(id, Pending::Init);
-		handle(&mut s, json!({"id": id, "result": {"capabilities": caps}}), &mut Vec::new());
+		handle(&mut s, 0, json!({"id": id, "result": {"capabilities": caps}}), &mut Vec::new());
 		assert_eq!(s.sync, want);
 	}
 }

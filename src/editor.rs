@@ -155,12 +155,14 @@ const DIAG_LINES: usize = 12;      // lines of the message box
 const COMP_MIN: usize = 2;       // letters typed in a word before the list is asked for (. and :: ask at once)
 const COMP_ROWS: usize = 10;     // rows of the list
 const COMP_WIDTH: usize = 60;    // widest row, in chars
+const MENU_WIDTH: usize = 100;   // ... of a list of code actions, which are sentences
 
 struct Completion {
 	items: Vec<CompItem>,
 	shown: Vec<usize>,       // the items that match what is typed, in order
 	sel: usize,              // which of `shown` is selected
 	start: usize,            // where the word being completed starts
+	menu: bool,              // a list to pick from instead (code actions): nothing is typed into it, any other key closes it
 }
 
 impl Drop for Completion {
@@ -319,6 +321,7 @@ pub struct Editor {
 	pub cursorline: Option<Rgba>, // paint the caret's line (all its rows) with this color
 	comp: Option<Completion>,       // the completion list, while it is open
 	snippet: Option<Snippet>,       // placeholders still to visit (Tab / Shift+Tab), after a completion with parameters
+	pub picked: Option<usize>,      // the entry of open_menu that was chosen; the owner takes it
 	pub comp_request: Option<bool>, // the editor wants a list (true: asked for with Ctrl+Space); the owner takes it and asks the server
 	pub popup_colors: [Rgba; 3], // completion list: background, selected row, text
 	pub diag_float: bool,           // show the message of the problem under the caret in a box (after DIAG_DELAY)
@@ -793,6 +796,7 @@ impl Editor {
 			cursorline: None,
 			comp: None,
 			snippet: None,
+			picked: None,
 			comp_request: None,
 			popup_colors: [rgb(68, 71, 90), rgb(98, 114, 164), rgb(248, 248, 242)],
 			diag_float: false,
@@ -913,7 +917,7 @@ impl Editor {
 		(l as i32 + 1, c as i32 + 1)
 	}
 
-	fn selection(&self) -> Option<(usize, usize)> {
+	pub fn selection(&self) -> Option<(usize, usize)> {
 		if self.anchor == self.caret { None } else { Some((self.anchor.min(self.caret), self.anchor.max(self.caret))) }
 	}
 
@@ -1300,6 +1304,12 @@ impl Editor {
 		self.caret - before.chars().rev().take_while(|c| is_word(*c)).count()
 	}
 
+	// the word that the caret is in, or at an end of
+	pub fn word_here(&self) -> String {
+		let (line, col) = self.buf.line_col(self.word_start());
+		self.buf.line_text(line).chars().skip(col).take_while(|c| is_word(*c)).collect()
+	}
+
 	// what has been typed of the word that starts at `start` (None: the caret is not in that word any more)
 	fn comp_prefix(&self, start: usize) -> Option<String> {
 		(start <= self.caret).then(|| self.buf.slice_string(start, self.caret)).filter(|t| t.chars().all(is_word))
@@ -1307,9 +1317,16 @@ impl Editor {
 
 	// Open the list for the word that starts at `start`; false when nothing in it matches what is typed.
 	pub fn open_completion(&mut self, items: Vec<CompItem>, start: usize) -> bool {
-		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start });
+		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, menu: false });
 		self.comp_refresh();
 		self.comp.is_some()
+	}
+
+	// Open a list at the caret that is only there to pick from: `picked` gets the number of the entry.
+	pub fn open_menu(&mut self, entries: impl Iterator<Item = (char, String)>) {
+		let items: Vec<CompItem> = entries.map(|(kind, label)| CompItem { label, insert: String::new(), filter: String::new(), lower: String::new(), snippet: false, kind }).collect();
+		self.picked = None;
+		self.comp = (!items.is_empty()).then(|| Completion { shown: (0..items.len()).collect(), items, sel: 0, start: self.caret, menu: true });
 	}
 
 	pub fn close_completion(&mut self) -> bool {
@@ -1318,8 +1335,8 @@ impl Editor {
 
 	// the typing went on (or the caret moved): keep the items that still match, or close the list
 	fn comp_refresh(&mut self) {
-		let Some(start) = self.comp.as_ref().map(|c| c.start) else { return };
-		let usable = self.extra.is_empty() && self.caret == self.anchor && self.buf.rope().is_some();
+		let Some((start, menu)) = self.comp.as_ref().map(|c| (c.start, c.menu)) else { return };
+		let usable = !menu && self.extra.is_empty() && self.caret == self.anchor && self.buf.rope().is_some();
 		let Some(prefix) = usable.then(|| self.comp_prefix(start)).flatten() else {
 			self.comp = None;
 			return;
@@ -1337,6 +1354,10 @@ impl Editor {
 	fn comp_accept(&mut self) {
 		let Some(c) = self.comp.take() else { return };
 		let Some(&i) = c.shown.get(c.sel) else { return };
+		if c.menu {
+			self.picked = Some(i);
+			return;
+		}
 		if c.start > self.caret {
 			return;
 		}
@@ -1449,7 +1470,7 @@ impl Editor {
 		let [bg, selected, text] = self.popup_colors;
 		let labels: Vec<ShapedLine> = (first..first + rows).map(|k| {
 			let it = &c.items[c.shown[k]];
-			v.label(window, format!("{} {}", it.kind, it.label).chars().take(COMP_WIDTH).collect::<String>().replace(['\n', '\t'], " "), text)
+			v.label(window, format!("{} {}", it.kind, it.label).chars().take(if c.menu { MENU_WIDTH } else { COMP_WIDTH }).collect::<String>().replace(['\n', '\t'], " "), text)
 		}).collect();
 		let (w, h) = (widest(&labels) + 12.0, rows as f32 * v.row_h + 4.0);
 		let typed = f32::from(v.label(window, self.buf.slice_string(c.start, self.caret), text).width);
@@ -2472,8 +2493,9 @@ impl Editor {
 		}
 
 		// the completion list: gone when the editor lost the keyboard or the caret left the word (a click, for one)
-		if let Some(start) = self.comp.as_ref().map(|c| c.start) {
-			if !focused || self.comp_prefix(start).is_none() || !self.extra.is_empty() || self.caret != self.anchor {
+		if let Some((start, menu)) = self.comp.as_ref().map(|c| (c.start, c.menu)) {
+			let left = if menu { self.caret != start } else { self.comp_prefix(start).is_none() || !self.extra.is_empty() || self.caret != self.anchor };
+			if !focused || left {
 				self.comp = None;
 			} else {
 				self.paint_completion(&mut out, caret_at, &v, window);

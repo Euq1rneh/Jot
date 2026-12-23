@@ -1001,7 +1001,8 @@ fn a_window_can_be_in_another_one(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
-	let Ok(finder) = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/finder/init.lua")) else { return };
+	let read = |name: &str| fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).ok();
+	let (Some(finder), Some(grep)) = (read("plugins/finder/init.lua"), read("plugins/finder/grep.lua")) else { return };
 	let mut j = jot_with_plugin("jot_find", "
 		jot.command('from', function()
 			local item = require('finder').pick('Fruit', jot.lines({ 'apple', 'banana', 'cherry' }), 'an')
@@ -1010,7 +1011,7 @@ fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
 		jot.command('gone', function() local l = jot.lines('a') kept = l end)
 		jot.command('use', function() kept:count() end)
 		jot.command('nowhere', function() jot.files({ cwd = 'nope' }) end)",
-		&[("plugins/finder/init.lua", &finder), ("src/main.rs", "fn main() {}\n"), ("src/deep/other.rs", "// other\n"), (".hidden/main.rs", ""), ("out/main.rs", ""), (".ignore", "out\n")]);
+		&[("settings.lua", "jot.plugin('p') jot.plugin('finder')"), ("plugins/finder/init.lua", &finder), ("plugins/finder/grep.lua", &grep), ("src/main.rs", "fn main() {}\n"), ("src/deep/other.rs", "// other\n"), (".hidden/main.rs", ""), ("out/main.rs", ""), (".ignore", "out\n")]);
 	j.wake = Wake::default();                        // the tests do not allow it from other threads
 	let (view, cx) = open_test(cx, j);
 	// frames, until it is so
@@ -1029,9 +1030,9 @@ fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
 	let count = |v: &JotView| v.jot.plugins.windows.list.get(2).map(|w| w.text().trim_start_matches(['>', ' ']).to_owned()).unwrap_or_default();
 	cx.simulate_resize(size(px(1400.0), px(800.0)));
 	run(&view, cx, ":find");
-	until(&view, cx, &|v| count(v) == "11 / 11");
+	until(&view, cx, &|v| count(v) == "12 / 12");
 	cx.simulate_input("main");
-	until(&view, cx, &|v| count(v) == "1 / 11");
+	until(&view, cx, &|v| count(v) == "1 / 12");
 	let all = windows(&view, cx);
 	let rows = all[1].1.lines().count();                                 // the best one is in the last row, at the prompt
 	assert_eq!((all[1].1.trim_start_matches('\n'), all[1].2), ("> src/main.rs", Some(rows - 1)));
@@ -1041,6 +1042,11 @@ fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
 	assert_eq!(text(&view, cx), "// other\n");
 	assert!(view.read_with(cx, |v, _| v.jot.plugins.windows.lists.is_empty()));
 
+	for (command, title, typed) in [(":find files grep", "Find Files", "grep"), (":find grep", "Live Grep", ""), (":find greppy x", "Find Files", "greppy x")] {
+		run(&view, cx, command);
+		assert_eq!(view.read_with(cx, |v, _| (v.jot.plugins.windows.list[2].title.clone(), v.jot.plugins.windows.list[3].text())), (title.to_owned(), typed.to_owned()));
+		cx.simulate_keystrokes("escape");
+	}
 	run(&view, cx, ":from");
 	until(&view, cx, &|v| count(v) == "1 / 3");
 	cx.simulate_keystrokes("enter");
@@ -1055,7 +1061,7 @@ fn find_opens_a_file_of_the_project(cx: &mut TestAppContext) {
 #[gpui::test]
 fn grep_goes_to_a_line_of_the_project(cx: &mut TestAppContext) {
 	let read = |name: &str| fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).ok();
-	let (Some(finder), Some(grep)) = (read("plugins/finder/init.lua"), read("plugins/grep/init.lua")) else { return };
+	let (Some(finder), Some(grep)) = (read("plugins/finder/init.lua"), read("plugins/finder/grep.lua")) else { return };
 	let long = format!("{}\n\tlet {} = word();\n", "\n".repeat(98), "x".repeat(300));
 	let mut j = jot_with_plugin("jot_grep_view", "
 		jot.command('first', function()
@@ -1066,7 +1072,7 @@ fn grep_goes_to_a_line_of_the_project(cx: &mut TestAppContext) {
 			jot.print(i.text .. '|' .. i.path:sub(-9) .. '|' .. i.line .. '|' .. i.col .. '|' .. i.matches[1][1] .. '-' .. i.matches[1][2] .. '|' .. table.concat({ list:count() }, '/'))
 		end)
 		jot.command('usage', function() jot.grep(1) end)",
-		&[("plugins/finder/init.lua", &finder), ("plugins/grep/init.lua", &grep), ("src/a.rs", "one\n  a word( here\n"), ("src/b.rs", &long), ("out/c.rs", "word"), (".ignore", "out\n")]);
+		&[("settings.lua", "jot.plugin('p') jot.plugin('finder')"), ("plugins/finder/init.lua", &finder), ("plugins/finder/grep.lua", &grep), ("src/a.rs", "one\n  a word( here\n"), ("src/b.rs", &long), ("out/c.rs", "word"), (".ignore", "out\n")]);
 	j.wake = Wake::default();
 	j.run(":set ignorecase");
 	let (view, cx) = open_test(cx, j);
@@ -1088,7 +1094,7 @@ fn grep_goes_to_a_line_of_the_project(cx: &mut TestAppContext) {
 	run(&view, cx, ":usage");
 	assert!(cmd(&view, cx).starts_with("E: p/init.lua:9: usage: jot.grep()"), "{}", cmd(&view, cx));
 
-	run(&view, cx, ":grep word\\(");
+	run(&view, cx, ":find grep word\\(");
 	until(&view, cx, &|v| v.jot.plugins.windows.list.get(1).is_some_and(|w| w.text().contains("> src/a.rs:2: a word( here")));
 	let all = windows(&view, cx);
 	assert!(all[1].1.contains("  src/b.rs:100: let xxx") && all[1].1.contains('…'), "{}", all[1].1);
@@ -1198,4 +1204,120 @@ fn ctrl_c_ends_a_wait_and_other_keys_come_after_it(cx: &mut TestAppContext) {
 	}
 	assert_eq!(fs::read_to_string(&log).unwrap(), "end");
 	assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn a_kept_window_stays_beside_the_text(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_keep", "
+		log = {}
+		jot.command('side', function()
+			w = jot.window({ keep = true, side = 'left', cols = 20, title = 'Side' })
+			w:set({ 'one', 'two' })
+			while true do
+				local e = jot.wait(w)
+				table.insert(log, e.key or e.click and 'click' or e.closed and 'closed' or '?')
+				if e.key == 'q' then w:close() end
+				if w:closed() then return end
+				if e.key == 'p' then
+					local p = jot.window({ cols = 10, rows = 2 })
+					jot.wait(p)
+					p:close()
+				end
+			end
+		end)
+		jot.command('pane', function() w = jot.window({ keep = true, side = 'right', cols = 10, rows = 1 }) end)
+		jot.command('shut', function() w:close() end)
+		jot.command('fill', function() w:set({ 'later' }) end)
+		jot.command('again', function() w:focus() end)
+		jot.command('bad', function() jot.window({ keep = true, cols = 5, rows = 1 }) error('oops') end)
+		jot.command('log', function() jot.print(table.concat(log, ',') .. (w:closed() and ' closed' or ' open')) end)
+	", &[]);
+	let (view, cx) = open_test(cx, j);
+	let left = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.ed.area().unwrap().left());
+	let at_first = left(cx);
+	run(&view, cx, ":side");
+	// it does not take the keyboard, and the text goes on beside it
+	cx.simulate_input("a");
+	assert_eq!(text(&view, cx).trim_end(), "a");
+	assert!(left(cx) > at_first + px(100.0), "{}", cmd(&view, cx));
+	let id = windows(&view, cx)[0].0;
+	let area = view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].ed.area().unwrap());
+	assert!(area.right() <= left(cx), "{area:?}");
+	assert!(area.size.height > px(400.0), "{area:?}");
+	// there and back: with the keys, with the mouse
+	cx.simulate_keystrokes("alt-w");
+	cx.simulate_input("x");
+	assert_eq!(windows(&view, cx).len(), 1, "{}", cmd(&view, cx));
+	cx.simulate_keystrokes("alt-w");
+	cx.simulate_input("b");
+	assert_eq!(windows(&view, cx).len(), 1, "{}", cmd(&view, cx));
+	let p = in_window(&view, cx, id, 1.0);
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_input("y");
+	cx.simulate_keystrokes("alt-e");
+	cx.simulate_input("c");
+	assert_eq!(text(&view, cx).trim_end(), "abc");
+	run(&view, cx, ":log");
+	assert!(cmd(&view, cx).ends_with("x,click,y open"), "{}", cmd(&view, cx));
+	// a window over it that is not kept has the keyboard, and it comes back
+	cx.simulate_keystrokes("alt-w");
+	cx.simulate_input("p");
+	assert_eq!(windows(&view, cx).len(), 2);
+	cx.simulate_input("z");
+	assert_eq!(windows(&view, cx).len(), 1);
+	cx.simulate_input("q");
+	assert_eq!(windows(&view, cx).len(), 0);
+	assert_eq!(left(cx), at_first);
+	cx.simulate_input("d");
+	assert_eq!(text(&view, cx).trim_end(), "abcd");
+	run(&view, cx, ":log");
+	assert!(cmd(&view, cx).ends_with(" closed"), "{}", cmd(&view, cx));
+
+	// another function closes it, and the one that waits is told
+	run(&view, cx, ":side");
+	run(&view, cx, ":shut");
+	run(&view, cx, ":log");
+	assert!(cmd(&view, cx).ends_with("q,closed closed"), "{}", cmd(&view, cx));
+
+	// the call has ended: the window stays, others can fill it, and one can wait for it
+	run(&view, cx, ":pane");
+	assert_eq!(windows(&view, cx).len(), 1);
+	run(&view, cx, ":fill");
+	assert_eq!(windows(&view, cx)[0].1.trim_end(), "later");
+	run(&view, cx, ":mode window");
+	assert!(cmd(&view, cx).contains("no window"), "{}", cmd(&view, cx));
+	run(&view, cx, ":again");
+	assert!(cmd(&view, cx).contains("nobody waits"), "{}", cmd(&view, cx));
+	// a call that fails takes its own along
+	run(&view, cx, ":bad");
+	assert_eq!(windows(&view, cx).len(), 1);
+	run(&view, cx, ":plugin p disable");
+	assert_eq!(windows(&view, cx).len(), 0);
+}
+
+#[gpui::test]
+fn a_later_call_waits_for_a_kept_window(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_adopt", "
+		jot.command('pane', function() w = jot.window({ keep = true, side = 'right', cols = 10, rows = 1 }) end)
+		jot.command('adopt', function()
+			while true do
+				local e = jot.wait(w)
+				if e.key == 'escape' then return end
+				w:set({ e.key })
+			end
+		end)
+	", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":pane");
+	run(&view, cx, ":adopt");
+	cx.simulate_keystrokes("alt-w");
+	cx.simulate_input("k");
+	assert_eq!(windows(&view, cx).first().map(|w| w.1.trim_end().to_owned()), Some("k".to_owned()), "{}", cmd(&view, cx));
+	cx.simulate_keystrokes("escape");
+	assert_eq!(windows(&view, cx).len(), 1);       // and it stays again
+	cx.simulate_input("t");
+	assert_eq!(text(&view, cx).trim_end(), "t");
+	run(&view, cx, ":adopt");
+	cx.simulate_keystrokes("alt-w shift-escape");
+	assert_eq!(windows(&view, cx).len(), 0);
 }

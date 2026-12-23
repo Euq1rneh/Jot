@@ -13,7 +13,7 @@ Jot has three modes, and each has its own key, which works from the other two:
 	alt+e    edit: you type in the text
 	alt+c    command: you type in the command bar at the bottom. A command starts with ":", a search with "/" or "?"
 	alt+t    terminal: you type in the terminal below the text (the first time this starts one)
-The label at the bottom left says which one you are in. Esc does not switch modes, and the keys can be changed ([section 15](*shortcuts*)).
+The label at the bottom left says which one you are in. Esc does not switch modes, and the keys can be changed ([section 15.3](*mode-keys*)).
 The underlined words, like the entries of the index below, are links. Double-click one, or put the cursor
 on it and press Ctrl+Enter, to go there; :back comes back to where you were.
 
@@ -26,18 +26,51 @@ Index
 	6. [Color command](*color*)
 	7. [Syntax highlighting](*syntax*)
 	8. [Settings](*settings*)
+		8.1 [The options](*options*)
+		8.2 [Fonts](*fonts*)
+		8.3 [Ligatures](*ligatures*)
 	9. [Configuration files and :source](*config*)
+		9.1 [The files](*config-files*)
+		9.2 [What to write in them](*config-write*)
+		9.3 [Running a file and changing the theme](*config-source*)
+		9.4 [Coming from an older Jot](*config-old*)
 	10. [Files and buffers](*files*)
+		10.1 [Opening, saving and closing](*buffers*)
+		10.2 [Folders](*folders*)
+		10.3 [When another program changes a file](*changed-files*)
+		10.4 [How Jot saves](*saving*)
 	11. [Auto-pairs](*autopairs*)
 	12. [Matching brackets](*brackets*)
 	13. [Multiple cursors](*cursors*)
 	14. [Autosave and swap files](*autosave*)
 	15. [Keyboard shortcuts](*shortcuts*)
+		15.1 [Setting a shortcut](*shortcut-set*)
+		15.2 [Chords](*chords*)
+		15.3 [The keys of the modes](*mode-keys*)
 	16. [Command history](*history*)
 	17. [Large files](*large-files*)
 	18. [Running commands](*commands*)
+		18.1 [The terminal panel](*terminal-panel*)
+		18.2 [Keys in a terminal](*terminal-keys*)
+		18.3 [When a command has ended](*terminal-ended*)
+		18.4 [Changing the panel](*terminal-settings*)
 	19. [Language servers](*lsp*)
+		19.1 [Naming your servers](*lsp-servers*)
+		19.2 [Commands and problems](*lsp-commands*)
+		19.3 [Completion](*lsp-completion*)
 	20. [Plugins](*plugins*)
+		20.1 [Installing plugins](*plugin-install*)
+		20.2 [Writing a plugin](*plugin-write*)
+		20.3 [The functions of Jot](*plugin-functions*)
+		20.4 [Running programs and waiting](*plugin-run*)
+		20.5 [Reading and changing the text](*plugin-text*)
+		20.6 [Events](*plugin-events*)
+		20.7 [Windows](*plugin-windows*)
+		20.8 [Keys and the mouse in windows](*plugin-wait*)
+		20.9 [Windows that stay open](*plugin-keep*)
+		20.10 [The look of windows](*plugin-look*)
+		20.11 [Lists that are searched](*plugin-lists*)
+		20.12 [Writing a help page](*plugin-help*)
 	21. [Quitting](*quitting*)
 
 JUMPING COMMAND *jumping*
@@ -143,8 +176,8 @@ The allowed keywords for the element field are:
 		- splash (the start screen's text)
 		- error, warning, info, hint (the line under a problem a language server found, [section 19](*lsp*))
 		- link (the underlined links of this page)
-		- popup, popupselected, popupfont (the completion list, [section 19](*lsp*))
-		- windowbackground, windowfont, windowborder, windowtitle, windowselected (the windows of plugins, [section 20](*plugins*))
+		- popup, popupselected, popupfont (the completion list, [section 19.3](*lsp-completion*))
+		- windowbackground, windowfont, windowborder, windowtitle, windowselected (the windows of plugins, [section 20.10](*plugin-look*))
 
 It's also possible to customize colors for syntax highlighting ([section 7](*syntax*)), these are the keywords for that:
 		- keyword
@@ -187,6 +220,8 @@ over 4000 bytes are not colored. A pack that does not load is reported once and 
 A pack is a program that Jot runs, so only drop in packs from a source you trust.
 
 SETTINGS *settings*
+
+8.1 The options *options*
 :set <name> turns something on, :set no<name> turns it off, :set <name>? tells you what it is now.
 	syntax            colors code with the language packs ([section 7](*syntax*)); :set syntax python rust uses only those
 	lsp               follow files with language servers ([section 19](*lsp*)); :set nolsp turns them off. :set lsplog writes their messages to lsp.log
@@ -204,28 +239,32 @@ SETTINGS *settings*
 	                  every paragraph (up to a blank line) is centered,
 	                  color: :color splash
 					  there are a couple of keywords that can be used: {version}, {home}
-	font <file>       a font file from Jot's fonts folder (any font works, monospace fits best, see below); cfontsize / sfontsize set the bar sizes
-	ligatures         draw signs like -> and != as one, if the font can do it (on by default, see below)
+	font <file>       a font file from Jot's fonts folder (any font works, monospace fits best, [section 8.2](*fonts*)); cfontsize / sfontsize set the bar sizes
+	ligatures         draw signs like -> and != as one, if the font can do it (on by default, [section 8.3](*ligatures*))
 	number? wrap? rnu? syntax?             ask the state of an option
 
-About :set font: the font is a file in Jot's fonts folder, and it does not have to be monospace. The caret, clicks,
+Try :set number, then :set relativenumber and watch the numbers change as you move.
+Ctrl+Plus, Ctrl+Minus and Ctrl+0 (or Ctrl+scroll) change zoom level.
+
+8.2 Fonts *fonts*
+The font of :set font is a file in Jot's fonts folder, and it does not have to be monospace. The caret, clicks,
 selections and wrapping follow the real width of every letter. A monospace font is still the best choice for code. With
 a proportional font:
 	- text lined up with spaces, and ASCII art, does not line up. Use tabs: a tab goes to the next tab stop, in any font.
 	  There is one every 4 spaces
 	- the terminal gives every letter the same room, so its text looks unevenly spaced
 
-About ligatures: a font for code can have one drawing for two or more signs. Only the picture changes: the text stays the
+8.3 Ligatures *ligatures*
+A font for code can have one drawing for two or more signs. Only the picture changes: the text stays the
 same, and the caret still stops at every letter. The font has to have them. Hack, the font Jot starts with, has none, but JetBrains Mono
 and Fira Code do: put the font file in the fonts folder and use :set font. The setting counts for every font you choose.
 	:set noligatures  draw every sign by itself      jot.opt.ligatures = false in settings.lua does it at every start
 With such a font these change when you turn it on and off:   -> => != == >= <= ::
 A terminal gives every letter its own place, so it never shows ligatures.
 
-Try :set number, then :set relativenumber and watch the numbers change as you move.
-Ctrl+Plus, Ctrl+Minus and Ctrl+0 (or Ctrl+scroll) change zoom level.
-
 CONFIGURATION FILES AND :SOURCE *config*
+
+9.1 The files *config-files*
 The configuration files are written in Lua. Jot runs settings.lua every time it starts. It is in Jot's folder, a folder called Jot next to the executable (the system's config folder if that one cannot be created). The first time, Jot creates these files there:
 
 	settings.lua      run at startup: it sources the next two, then sets the options you like
@@ -236,7 +275,10 @@ The configuration files are written in Lua. Jot runs settings.lua every time it 
 	a fonts folder for :set font
 	and a grammars folder for the language packs ([section 7](*syntax*)), with a README.txt that explains them.
 
-Jot never overwrites them. What you set in the command bar lasts until you close Jot, put it in one of these files to keep it:
+Jot never overwrites them.
+
+9.2 What to write in them *config-write*
+What you set in the command bar lasts until you close Jot, put it in one of these files to keep it:
 
 	jot.opt.number = true                 :set number (false is :set nonumber)
 	jot.opt.cfontsize = 18                :set cfontsize 18
@@ -245,8 +287,8 @@ Jot never overwrites them. What you set in the command bar lasts until you close
 	jot.color["function"] = "#50fa7b"     in brackets, because function is a word of Lua
 	jot.map("ctrl+q", ":q<CR>")           :map ctrl+q :q<CR>
 	jot.unmap("ctrl+h")                   :unmap ctrl+h
-	jot.theme("light.lua")                :theme, for a file with colors (see below)
-	jot.plugin("git", { ... })            options for a plugin, if it has some ([section 20](*plugins*))
+	jot.theme("light.lua")                :theme, for a file with colors ([section 9.3](*config-source*))
+	jot.plugin("hello", { ... })          options for a plugin, if it has some ([section 20.1](*plugin-install*))
 	jot.source("more.lua")                :source, the path starts at the folder of the file it is written in
 	jot.cmd("cd ~/projects")              any other command
 
@@ -257,6 +299,7 @@ The rest is ordinary Lua: -- starts a comment, and there are variables, if and f
 Setting an option to what it was brings it back. syntax gives a table when only some languages are on, and font gives nil for the font that comes with Jot. servers.lua and languages.lua are different, they return a table. The first error stops a file, and the command bar says the file and line.
 The os, io, package and debug libraries of Lua are left out.
 
+9.3 Running a file and changing the theme *config-source*
 A file that you source can do whatever your settings can: give a key a program to run, or save a file. So source only what you wrote or have read. For a theme that you downloaded there is jot.theme: it can set colors and nothing else.
 
 	:source file    run a Lua file
@@ -264,7 +307,8 @@ A file that you source can do whatever your settings can: give a key a program t
 
 Open a configuration file with :e, edit it, and :source it to try the change without restarting. :theme is how to keep several themes: :theme ~/themes/light.lua. Files can source files. A cd in a file that you :source does not change your working folder, only the one in settings.lua does, when Jot starts.
 
-Coming from an older Jot: the configuration used to be in settings.jot, keybindings.jot, colors.jot, servers.jot and languages.jot, with one command per line. When Jot starts and one of the .lua files is missing, it looks for the .jot file of the same name:
+9.4 Coming from an older Jot *config-old*
+The configuration used to be in settings.jot, keybindings.jot, colors.jot, servers.jot and languages.jot, with one command per line. When Jot starts and one of the .lua files is missing, it looks for the .jot file of the same name:
 	there is one       Jot translates it and saves the result as the .lua file (settings.jot becomes settings.lua)
 	there is none      (or it has only comments) Jot writes a .lua file with the defaults
 From then on only the .lua file counts. Jot does not change or delete the .jot file, but what you edit in it has no effect: edit the .lua file. A .lua file that exists is never overwritten. To have a .jot file translated again, delete its .lua file and start Jot.
@@ -272,11 +316,13 @@ From then on only the .lua file counts. Jot does not change or delete the .jot f
 The manifest.jot files of the language packs are something else: they are still read, and stay as they are.
 
 FILES AND BUFFERS *files*
+
+10.1 Opening, saving and closing *buffers*
 	:e file     open a file in a buffer of its own (or go to it if it is already open)
-	:e folder   list what is in a folder (see below)
+	:e folder   list what is in a folder ([section 10.2](*folders*))
 	:e          reload the file from disk, :e! throws your changes away
 	:w          save, :w <name> saves under another name (not if there is a file with that name already)
-	:w!         save even if another program changed the file (see below), :w! <name> overwrites the file with that name
+	:w!         save even if another program changed the file ([section 10.3](*changed-files*)), :w! <name> overwrites the file with that name
 	:ls         list the buffers          :b 2 or :b name   go to one (Tab completes names)
 	:bn  :bp    next and previous buffer  (or Ctrl+Tab and Ctrl+Shift+Tab)
 	:bd         close the buffer (:bd! throws its changes away)
@@ -287,6 +333,7 @@ There is only one Jot window: a file opened from outside (Open with, a double cl
 while Jot is running opens as a new buffer in that window, which also keeps the swap files from clashing.
 When Jot starts, its window opens where it was when you closed it, with the same size (maximized, if it was).
 
+10.2 Folders *folders*
 :e with a folder lists it in a buffer: the folders first, then the files. :e . is the working folder, :e ~ your home folder.
 The status bar shows which folder it is, and its tab says [Explorer].
 	Enter        open the file or folder the cursor is on (so does a double click on its name)
@@ -296,6 +343,7 @@ The status bar shows which folder it is, and its tab says [Explorer].
 A file opens in a buffer of its own and the list stays open, so :q in the file comes back to it. A folder opens in place of
 the list you are in. The list cannot be edited, and there is nothing in it yet to create, rename or delete files.
 
+10.3 When another program changes a file *changed-files*
 When another program changes a file that is open here, Jot does not write over it. :w, :wq, :wa and :wqa stop, say
 "not saved, another program changed it" and leave both versions alone: the new one on disk, and your text in the buffer. Then choose:
 	:w!              keep yours: it overwrites what the other program wrote (:wq!, :wa! and :wqa! do the same)
@@ -304,6 +352,7 @@ When another program changes a file that is open here, Jot does not write over i
 Jot looks when it saves, not while you type. It goes by the time and size of the file, so a program that saves
 the same text again counts as a change too. A file that was deleted is simply written again.
 
+10.4 How Jot saves *saving*
 Saving keeps the file itself and changes only its text, so its icon stays where you put it on the desktop. While it writes,
 a complete copy of your text is in the swap folder of the settings folder: after a crash halfway, :recover opens it, and as
 the broken file is newer than the copy, it takes :w! to save it. A large file ([section 17](*large-files*)) is written to a
@@ -350,10 +399,11 @@ AUTOSAVE AND SWAP FILES *autosave*
 	:recover         after a crash opens what was left over as unsaved buffers, :recover! throws it away
 
 Neither works on large files, and autosave only saves a file that is already on disk (use :w <name> first).
-Autosave never overwrites a file that another program changed: it tells you, and waits until you choose :w! or :e! ([section 10](*files*)).
+Autosave never overwrites a file that another program changed: it tells you, and waits until you choose :w! or :e! ([section 10.3](*changed-files*)).
 
 KEYBOARD SHORTCUTS *shortcuts*
 
+15.1 Setting a shortcut *shortcut-set*
 	:map                  list the shortcuts          :map ctrl+s    show one
 	:map ctrl+s :w<CR>    set one (<CR> at the end runs the command, without it the text waits in the bar)
 	:unmap ctrl+s         remove one                  :mapclear      remove all
@@ -365,9 +415,11 @@ Keys are written like ctrl+s, alt+shift+f, f5 or ctrl+pagedown, and need ctrl or
 	ctrl+o :e     ctrl+pageup :bp    ctrl+pagedown :bn    ctrl+backslash :term
 	ctrl+7 :comment     alt+up :mu     alt+down :md
 	alt+e :mode edit     alt+c :mode command     alt+t :mode terminal
+	alt+w :mode window (the windows of plugins [that stay open](*plugin-keep*))
 
 The defaults are all changeable: :unmap one, or :map the same keys again. Put your jot.map and jot.unmap lines in keybindings.lua and they are applied after the defaults every time Jot starts ([section 9](*config*)).
 
+15.2 Chords *chords*
 A chord is a shortcut of two or more steps, with a space between them. The first step needs ctrl or alt (or is an F key), the next ones can be any key:
 	jot.map("ctrl+shift+g s", ":!git status<CR>")
 	jot.map("ctrl+shift+g l", ":!git log<CR>")
@@ -375,6 +427,7 @@ Press ctrl+shift+g, let go, then press s. After the first step the command bar s
 The first step cannot be a shortcut of its own: :unmap ctrl+k before you map ctrl+k a, and the other way around.
 In :map the text after a chord has to start with a ":", "/" or "?", and these keys are written as colon, slash and questionmark.
 
+15.3 The keys of the modes *mode-keys*
 The keys for the modes are changed the same way. This gives edit mode F2 instead of alt+e:
 	jot.map("f2", ":mode edit<CR>")
 	jot.unmap("alt+e")
@@ -391,6 +444,8 @@ autosave or swap file. The line count appears when the background scan finishes.
 valid UTF-8 are refused.
 
 RUNNING COMMANDS *commands*
+
+18.1 The terminal panel *terminal-panel*
 Jot has a panel with terminals below the text. Programs in it have colors, ask questions and can use the whole panel.
 	ctrl+backslash (:term)   hide the panel or bring it back; what runs in it goes on. The first time it starts a shell
 	:term new     one more shell, next to the others
@@ -405,6 +460,8 @@ Jot has a panel with terminals below the text. Programs in it have colors, ask q
 	:r !date      run it and insert the output under the cursor's line (Esc stops it)
 On Windows all of these use PowerShell: version 7 if it is installed (its dir has colors), else the one that comes with
 Windows. Elsewhere commands go to sh, and the shell is your own. Colors come from the shell and the programs themselves.
+
+18.2 Keys in a terminal *terminal-keys*
 A click moves the keyboard to a terminal or back to the text, and so do these:
 	alt+t                               to the terminal that had the keyboard last (it opens the panel if it is closed)
 	alt+e                               back to the text (from a terminal opened with :term full: to the last buffer before it with text)
@@ -415,17 +472,23 @@ What you type goes to the program, also Esc and your shortcuts, and ctrl+c stops
 	ctrl+pageup  ctrl+pagedown                the other buffers (in a terminal opened with :term full, ctrl+tab too)
 	ctrl+shift+c  ctrl+shift+v                copy and paste (Shift+mouse selects when the program uses the mouse)
 	shift+pageup  shift+pagedown              scroll; so do the mouse wheel and the bar at the right, which you can drag
+
+18.3 When a command has ended *terminal-ended*
 When a command like :!dir has ended its output stays, with the exit code if it failed. Nothing runs there any more, so
 typing does nothing, but you can go back to it at any time (alt+t). Then Enter starts a shell in the same place, below
 the output, to go on working there, and alt+e goes back to the text. The next :!
 takes the place of a command that has ended; one that is still running, or a shell, is left alone.
 While a terminal has the keyboard :q closes it like :kill, / and ? search what it has shown (the last 10000 lines), and
 :w name saves that as a file.
+
+18.4 Changing the panel *terminal-settings*
 Drag the upper edge of the panel to make it higher, or set its rows: :set termsize 20 (jot.opt.termsize = 20 in settings.lua).
 If your keyboard has no easy backslash, give the panel another key: jot.map("f4", ":term<CR>") in keybindings.lua.
-Settings files cannot run commands while Jot starts; :map a key to one if you want it at hand, or write a command of your own ([section 20](*plugins*)).
+Settings files cannot run commands while Jot starts; :map a key to one if you want it at hand, or write a command of your own ([section 20.2](*plugin-write*)).
 
 LANGUAGE SERVERS *lsp*
+
+19.1 Naming your servers *lsp-servers*
 A language server is a program (rust-analyzer, clangd, pyright...) that understands a language. Jot talks to it in the
 background, so typing never waits. Name your servers in servers.lua, one entry each: the extensions and the command.
 	return {
@@ -439,74 +502,92 @@ background, so typing never waits. Name your servers in servers.lua, one entry e
 A server starts when the first file it handles is opened, with the nearest folder above that file holding .git, Cargo.toml,
 package.json... as its root. :lsp reload reads servers.lua again. Problems are underlined (colors: [section 6](*color*)).
 The program itself is found by its name in the lsp folder next to servers.lua (or a folder inside it, one per server) before the system's PATH.
+
+19.2 Commands and problems *lsp-commands*
 	:def  (:gd)    go to the definition of the word at the cursor, in this file or another
 	:hover         what the server knows about it, in the command bar      :hover!   the whole text, in the [Output] buffer
 	:fmt           format the file (one Ctrl+Z undoes it)
+	:rename new    give the name at the cursor another one, everywhere it is used (:rn too)      :rename   alone puts the old name in the command bar, to change it
+	:action        list what the server can change at the cursor, or in the selection (:ca too): fixes for a problem, refactorings
 	:diag          list the problems of this file in the [Output] buffer   :dn  :dp   jump to the next / previous one
 	:lsp           say what the server of this file is doing               :lsp restart   stop them, they start again when needed   :lsp log   the last messages to and from it (:set lsplog keeps all of them in lsp.log)
+In the list of :action Up and Down choose, Enter does it, Esc closes it. The letter in front says what it is: q fixes a problem, r is a refactoring, s is for the whole file.
+Both can change several files. Files that were not open get a buffer. Nothing is saved: look at the changes, then :wa saves them all. Ctrl+Z undoes the change in the buffer you are in, so do it in each one.
+Only when a file gets another name (renaming a Rust module does that) it happens on the disk at once, and Ctrl+Z does not take it back.
+To have them on keys, put this in keybindings.lua: jot.map("f2", ":rename<CR>") and jot.map("ctrl+.", ":action<CR>")
+The status bar shows how many errors (E) and warnings (W) the file has.
+When the cursor, or the mouse, rests half a second on a problem, a box with the whole message opens under the line; moving or typing closes it.
+Large files ([section 17](*large-files*)) are never followed. A rust file with no Cargo.toml above it is analysed on its own. :set nolsp turns it all off. A language server is a program that Jot runs,
+so only name ones you trust. Not there yet: the completion list has no imports or documentation.
+
+19.3 Completion *lsp-completion*
 	Ctrl+Space     the completion list for the word at the cursor (it also opens by itself after two letters of a word, a "." or "::")
 	               Up and Down choose, Enter or Tab insert, Esc closes it; typing narrows it, any other character closes it
 	               A function is inserted with its parameters, the first one selected: type its value, Tab selects the next one, Shift+Tab the
 	               previous one, Esc or any move away stops (Tab after the last one leaves the cursor in its place; Ctrl+Z ends it as well)
-The status bar shows how many errors (E) and warnings (W) the file has.
-When the cursor, or the mouse, rests half a second on a problem, a box with the whole message opens under the line; moving or typing closes it.
-Large files ([section 17](*large-files*)) are never followed. A rust file with no Cargo.toml above it is analysed on its own. :set nolsp turns it all off. A language server is a program that Jot runs,
-so only name ones you trust. Not there yet: rename and code actions, and the list has no imports or documentation.
 
 PLUGINS *plugins*
-A plugin is a folder with a file init.lua in it. Put the folder in the plugins folder, next to settings.lua, and Jot loads it when it starts. A plugin can do anything you can: read and delete files, start programs. So only put plugins there that you trust.
-	:plugin               list the plugins, their commands and their last errors
-	:plugin git disable   turn one off, also for the next start
-	:plugin git enable    turn it on again
-	:plugin git reload    load one again, after you changed its code
-Jot keeps the names of the disabled ones in disabled-plugins.txt, next to settings.lua. If a plugin has options, settings.lua sets them:
-	jot.plugin("git", { program = [[C:\Git\bin\git.exe]] })
-Plugins that settings.lua names are loaded at that line, the others after it, in the order of their names.
+A plugin adds commands to Jot, or does something when a file is opened or saved. The first section is about using plugins, the others are for writing one.
 
-The plugin finder is not a part of Jot: like every plugin, it works once its folder is in the plugins folder. It adds :find, which opens a file of the project by a part of its name, also with letters left out ("vwrs" finds view.rs). It looks like Telescope: you type at the bottom, the best result is right above that, and the preview of the selected file is on the right (when Jot is at least 80 columns wide).
-	:find  :find view    the files below the working folder (:cd changes it), without hidden ones and those that .gitignore names
-	                     several words match in any order, a capital letter finds only a capital letter; ^src .rs$ !test: starts with, ends with, without
-	                     Up Down (or Ctrl+P Ctrl+N) PageUp PageDown or the wheel choose, Enter or a click opens the file
-	                     Esc or a click beside the window closes it
-Give it a key in keybindings.lua: jot.map("ctrl+p", ":find<CR>"). This in settings.lua shows the other files too: jot.plugin("finder", { hidden = true, ignored = true }).
+20.1 Installing plugins *plugin-install*
+A plugin is a folder with a file init.lua in it. Put the folder in the plugins folder, next to settings.lua, and name it in settings.lua. For a plugin called hello:
+	jot.plugin("hello")
+Jot runs it from the next start on. A folder that settings.lua does not name does nothing. A plugin can do anything you can: read and delete files, start programs. So only name plugins that you trust. These commands work while Jot runs, for the plugins that settings.lua names:
+	:help hello             its help page, if it has one: what it does, its commands and its options
+	:plugin                 list the plugins, their commands and their last errors, and the folders that settings.lua does not name
+	:plugin hello disable   turn it off, also for the next start
+	:plugin hello enable    turn it on again
+	:plugin hello reload    load it again, after you changed its code
+Jot keeps the names of the disabled ones in disabled-plugins.txt, next to settings.lua, so you can leave their lines in settings.lua as they are. If a plugin has options, they go into its line:
+	jot.plugin("hello", { greeting = "Good morning" })
+The plugins are loaded in the order of these lines.
+Which key runs a command of a plugin is up to you, in keybindings.lua: jot.map("ctrl+shift+h", ":hello<CR>").
 
-The plugin grep adds :grep, which finds text in all files of the project, like live_grep of Telescope. It is a folder of its own and uses the window of the plugin finder, so it needs both.
-	:grep  :grep word    lists the lines while you type, with the file at that line on the right; Enter goes to the match
-What you type is a pattern as in /word ([section 2](*find*)), also with ignorecase and smartcase: for a ( or a . itself type \( or \. The numbers next to it say how many lines were found and how many files were searched. It searches what is saved, and stops at 10000 lines. Left out are hidden files, those that .gitignore names, files over 10 MB and those that are not text. The key and the options are set like those of finder:
-	jot.map("ctrl+shift+f", ":grep<CR>")          in keybindings.lua
-	jot.plugin("grep", { hidden = true })         in settings.lua
-
-A plugin adds commands. Which key runs one is up to you, in keybindings.lua: jot.map("ctrl+shift+g c", ":git commit<CR>"). This is a whole plugin:
+20.2 Writing a plugin *plugin-write*
+This is a whole plugin. Save it as init.lua in a new folder hello in the plugins folder, add jot.plugin("hello") to settings.lua, start Jot again and type :hello
+	local opts = ...
 	jot.command("hello", function(arg)
 		local name = jot.ask("Your name: ", arg)
-		if name then jot.print("Hello " .. name) end
+		if name then jot.print((opts.greeting or "Hello") .. " " .. name) end
 	end)
+The three dots are the table with its options, from settings.lua. After a change, :plugin hello reload loads it again.
+A larger plugin can have more files: require("part") runs part.lua of the same folder and gives what it returns, or what the plugin named part returns when there is one. So a plugin can offer functions to other plugins: they get what its init.lua returns.
+Names without local belong to that plugin only. Code that runs for 2 seconds without waiting is stopped.
+
+20.3 The functions of Jot *plugin-functions*
 These work in a plugin and in your own files:
 	jot.command(name, fn)            a command of your own; fn gets what is typed after its name
 	jot.map(key, fn)                 a function in place of a command
 	jot.print(text)                  a message in the command bar
 	jot.show(title, text)            a longer text, in the [Output] buffer
-	jot.ask(question, text)          asks in the command bar, and gives the answer, or nil after Esc
-	jot.run({ "git", "status" })     runs a program and gives a table with its exit code, out and err (its output and its errors)
-	jot.run({ ... }, { cwd = "~/x" })    the same in another folder than the working folder
-	jot.run({ ... }, { wait = true })    the same, but all of Jot stands still until the program is done or you press Ctrl+C
-	jot.run({ ... }, { wait = 5 })   ... or until 5 seconds are over
-	jot.sleep(seconds)               waits
-	jot.buf()                        the buffer you are in, see below
+	jot.ask  jot.run  jot.sleep      a question, a program, a pause: [section 20.4](*plugin-run*)
+	jot.buf()                        the buffer you are in: [section 20.5](*plugin-text*)
 	jot.open(path, line, col)        opens a file like :e, at a place if you name one, and gives its buffer
-	jot.on(event, fn)                runs fn(buffer) after "open", "save", "enter" (you go to a buffer), "close", or before "quit"
+	jot.on(event, fn)                runs a function when a file is opened or saved, for example: [section 20.6](*plugin-events*)
+	jot.watch(path, fn)              runs a function when a folder or a file changes on the disk: [section 20.6](*plugin-events*)
 	jot.read(path)                   the text of a file, or nil and the reason
 	jot.write(path, text)            writes a file, without asking when there is one already
 	jot.list(path)                   a table with the names in a folder ("src/" is a folder), or nil and the reason
-	jot.window({ ... })              a window of its own, see below
-	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched, see below
-jot.ask, jot.run and jot.sleep wait, but Jot does not: you can go on typing. They only work in a command, a shortcut or jot.on, not while a file is loaded. jot.run starts the program itself and not a shell, so quotes and signs in its arguments are safe, but pipes and commands of the shell like dir need { "powershell", "-Command", "dir" }.
-In a plugin, ... is the table with its options, require("part") runs part.lua of the same folder and gives what it returns (without such a file, it gives what the plugin named part returns), and names without local belong to that plugin only.
-Code that runs for 2 seconds without waiting is stopped.
+	jot.window({ ... })              a window of its own: [section 20.7](*plugin-windows*)
+	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched: [section 20.11](*plugin-lists*)
+jot.opt and jot.color, for the settings and the colors, are in [section 9.2](*config-write*).
 
+20.4 Running programs and waiting *plugin-run*
+	jot.ask(question, text)          asks in the command bar, and gives the answer, or nil after Esc
+	jot.run({ "git", "status" })     runs a program and gives a table with its exit code, out and err (its output and its errors)
+	jot.run({ ... }, { cwd = "~/x" })    the same in another folder than the working folder
+	jot.run({ ... }, { stdin = "text" }) the same, and the program reads this text
+	jot.run({ ... }, { wait = true })    the same, but all of Jot stands still until the program is done or you press Ctrl+C
+	jot.run({ ... }, { wait = 5 })   ... or until 5 seconds are over
+	jot.sleep(seconds)               waits
+jot.ask, jot.run and jot.sleep wait, but Jot does not: you can go on typing. They only work in a command, a shortcut or jot.on, not while a file is loaded. jot.run starts the program itself and not a shell, so quotes and signs in its arguments are safe, but pipes and commands of the shell like dir need { "powershell", "-Command", "dir" }.
+With wait, Jot stands still for a program, as Neovim does for vim.system(...):wait(). What you type meanwhile comes afterwards. Ctrl+C stops the program: jot.run fails with the error "interrupted". A program whose time is over is stopped too, and its code is 124. Ctrl+C does not work while Jot loads its files, so give a number of seconds there.
+
+20.5 Reading and changing the text *plugin-text*
 With local buf = jot.buf() a plugin reads and changes the text. Lines and columns start at 1. A column counts bytes, like string.sub does, and a place is in front of its character.
 	buf.path                         its file, or nil
 	buf.id                           tells two buffers apart
+	buf:changed()                    true when something in it is not saved
 	buf:count()                      how many lines (a text that ends with a line ending has an empty last one)
 	buf:line(n)                      a line, or nil after the last one
 	buf:lines(from, to)              a table with lines; buf:lines() has them all
@@ -529,14 +610,48 @@ Each change is one Ctrl+Z. The buffer stays the same one while you go to another
 		buf:set_lines(from, to, lines)
 	end)
 
-With wait, Jot stands still for a program, as Neovim does for vim.system(...):wait(). What you type meanwhile comes afterwards. Ctrl+C stops the program: jot.run fails with the error "interrupted". A program whose time is over is stopped too, and its code is 124. Ctrl+C does not work while Jot loads its files, so give a number of seconds there.
+20.6 Events *plugin-events*
+jot.on(event, fn) runs fn when something happens. fn gets the buffer it is about, except for "dirchanged". Only buffers with a file count.
+	"open"           a file was opened, or read again with :e
+	"presave"        before a :w, :wq, :wa or :wqa writes the file: the text can still be changed
+	"save"           after that, and after an autosave
+	"enter"          you came to a buffer
+	"leave"          you go to another buffer, which is not shown yet: jot.buf() and jot.cmd("w") are still about the old one
+	"close"          a buffer is closed (it gets no "leave"); its text can still be read, but not changed
+	"dirchanged"     the working folder is another one; fn gets the new folder, a text
+	"quit"           Jot closes, after a "close" for each buffer; here buf.path can be nil
+What a function does is not reported to that function again: it can save without going round in circles. This saves a file when you leave it:
+	jot.on("leave", function(buf)
+		if buf:changed() then jot.cmd("w") end
+	end)
 
-When you close Jot, it does not wait for a plugin unless the plugin asks for it with wait: the code after a jot.run without wait, a jot.sleep or a jot.ask is not run any more. As in Neovim, "close" comes for each open buffer then, and after them "quit" (VimLeavePre) comes once. Neither comes when Jot stays open because of unsaved changes. A function for "close" can still read the text of the buffer, but not change it, and after a jot.sleep, a jot.ask or a jot.run without wait the text is gone. This saves a file in Git before Jot closes:
+At "presave", Jot waits for a program that is run with wait. This formats the text before each save:
+	jot.on("presave", function(buf)
+		if not buf.path:find("%.rs$") then return end
+		local r = jot.run({ "rustfmt" }, { stdin = buf:text(), wait = 10 })
+		if r.code ~= 0 then error(r.err, 0) end
+		local line, col = buf:caret()
+		buf:replace(1, 1, buf:count(), #buf:line(buf:count()) + 1, r.out)
+		buf:go(line, col)
+	end)
+When the function fails, the program takes too long or you press Ctrl+C, the text is saved as it is, and the command bar says why. What comes after a jot.sleep, a jot.ask or a jot.run without wait runs after the save. An autosave does not ask these functions, so the text never moves while you type. :w with another name, which saves a copy, does not either.
+
+When you close Jot, it does not wait for a plugin unless the plugin asks for it with wait: the code after a jot.run without wait, a jot.sleep or a jot.ask is not run any more. As in Neovim, "close" comes for each open buffer then, and after them "quit" (VimLeavePre) comes once. Neither comes when Jot stays open because of unsaved changes. At "close", after a jot.sleep, a jot.ask or a jot.run without wait the text is gone. This saves a file in Git before Jot closes:
 	jot.on("quit", function(buf)
 		if buf.path then jot.run({ "git", "commit", "-m", "work in progress", buf.path }, { wait = 5 }) end
 	end)
 
-A plugin can draw windows: boxes of text over the editor, measured in columns and rows. A window closes when the function that opened it ends. Shift+Esc closes it at any time, and ends that function.
+jot.watch(path, fn) is for what other programs do on the disk (vim.uv.new_fs_event in Neovim). It works in the background, and fn gets the path:
+	local watch = jot.watch("src", function(path)
+		jot.print("something is new, gone or renamed in " .. path)
+	end)
+	watch:stop()                     ends it; so does loading the plugin again or disabling it
+A folder counts as changed when something in it is added, removed or renamed, but not for what happens in the folders below it: each of those needs a jot.watch of its own. A file counts as changed when it is written. Deleting what you watch is a change too. Many changes at once are reported once, about a second after the last one, and when they do not stop, every few seconds. To miss nothing, call jot.watch before you read the folder. Some network drives do not tell when a folder has changed.
+A variable with <close> stops it together with the function that made it, also when that fails or Shift+Esc ends it:
+	local stop <close> = setmetatable({}, { __close = function() watch:stop() end })
+
+20.7 Windows *plugin-windows*
+A plugin can draw windows: boxes of text over the editor, measured in columns and rows. A window closes when the function that opened it ends, unless it is one [that stays open](*plugin-keep*). Shift+Esc closes it at any time, and ends that function.
 	local w = jot.window({ cols = 30, rows = 5, title = "Colors" })
 	                                 x and y are where its text starts, from the top left corner; without them it is in the middle
 	                                 rows = 1, input = "" makes a line to type in, input = "abc" starts with that text
@@ -559,15 +674,29 @@ A plugin can draw windows: boxes of text over the editor, measured in columns an
 	w:move({ x = 5, y = 3, cols = 40, rows = 8, margin = 0, padding = 1, title = "" })     what is left out stays as it is; border, title_pos and colors too
 	w:close()                        w.cols and w.rows are its size, it is never larger than Jot
 	jot.size()                       a table with cols and rows, how much fits in Jot
+This places its content instead of filling up with spaces:
+	jot.command("info", function()
+		local buf = jot.buf()
+		local w = jot.window({ cols = 40, rows = 5, gap = 1, padding = { 1, 3 } })
+		w:put(1, "center", "This buffer", "keyword")
+		w:put(2, 1, "Lines")
+		w:put(2, "right", buf:count())
+		w:put(3, 1, "Characters")
+		w:put(3, "right", utf8.len(buf:text()) or "?")
+		repeat local ev = jot.wait(w) until ev.key or ev.outside
+	end)
+
+20.8 Keys and the mouse in windows *plugin-wait*
 	jot.wait(w, ...)                 waits until something happens in these windows, and gives a table
 From the first jot.wait on, the windows have the keyboard. The table has one of these, and window, where it happened:
 	key = "down"                     a key, written as in jot.map
 	text = "abc"                     the text of a line with input, after it changed
-	click = 1                        a click (2: a double click) on line and col
+	click = 1                        a click (2: a double click) on line and col; line is nil below the last line
 	hover = true                     the pointer went to another line
 	wheel = 3                        the wheel turned, in lines; up is negative
 	size = true                      jot.size() has changed
 	outside = true                   a click beside the windows
+	closed = true                    another function has closed the window
 	results = true                   a list has found something else, or more; list says which one
 This is a menu:
 	jot.command("fruit", function()
@@ -586,9 +715,45 @@ This is a menu:
 		jot.buf():insert(names[at])
 	end)
 
+20.9 Windows that stay open *plugin-keep*
+	local w = jot.window({ keep = true, side = "left", cols = 24 })
+With keep = true a window stays when its function ends, and you can go on editing while it is open. It closes with w:close(), and when its plugin is loaded again or disabled. When its function fails, it closes too.
+side = "left" or "right" puts a window beside the text and not over it. It is as high as the text, so x, y, rows and margin do not count, and it takes 4 of 10 columns of Jot at most. side works without keep too, and keep without side.
+
+A kept window does not take the keyboard at jot.wait. It gets keys only when you are in it, and the status bar says WINDOW then:
+	alt+w (:mode window)             goes to the window, from there to the next one, and after the last one back to the text
+	alt+e (:mode edit)               goes back to the text
+	a click                          goes to what you click on
+	w:focus()                        a plugin goes to its window; jot.cmd("mode edit") goes back, and so does jot.open
+Your shortcuts still work in the window, and the plugin gets the other keys. Esc is one of them, Shift+Esc closes the window. The keys come to a function that waits for them with jot.wait. A window that no function waits for only shows something, which a jot.on can change: w:set works from every function of the plugin.
+	w:closed()                       true when the window is closed
+	closed = true                    is what jot.wait gives when another function has closed the window
+This shows the folder beside the text. F6 opens and closes it:
+	local w
+	jot.map("f6", function()
+		if w and not w:closed() then return w:close() end      -- the loop below gets closed
+		local names, at = jot.list("."), 1
+		w = jot.window({ keep = true, side = "left", cols = 24, title = "Folder" })
+		w:set(names)
+		w:focus()
+		while true do
+			w:select(at)
+			local ev = jot.wait(w)
+			if ev.closed then return end
+			if ev.key == "down" then at = math.min(at + 1, #names) end
+			if ev.key == "up" then at = math.max(at - 1, 1) end
+			if ev.line then at = ev.line end
+			if ev.key == "escape" then jot.cmd("mode edit") end
+			if (ev.key == "enter" or ev.click and ev.line) and names[at]:sub(-1) ~= "/" then
+				jot.open(names[at])                             -- the keyboard is in the text again
+			end
+		end
+	end)
+
+20.10 The look of windows *plugin-look*
 How all windows look that do not say it themselves is up to you: jot.opt.winborder = "single" in settings.lua (as in Neovim) and in colors.lua jot.color.windowbackground, windowfont, windowborder, windowtitle and windowselected.
 
-A plugin can read every setting and color too ([section 9](*config*)): jot.opt.cfontsize is a number, jot.color.background is a text like "#282a36". So its windows can fit the theme you use. This one has two windows inside a third. A frame takes one column or row on each side, so they start at 1 and not at 0:
+A plugin can read every setting and color too ([section 9.2](*config-write*)): jot.opt.cfontsize is a number, jot.color.background is a text like "#282a36". So its windows can fit the theme you use. This one has two windows inside a third. A frame takes one column or row on each side, so they start at 1 and not at 0:
 	jot.command("panes", function()
 		local back = jot.window({ cols = 50, rows = 8, colors = { background = jot.color.popup, border = jot.color.keyword } })
 		local left = jot.window({ parent = back, x = 1, y = 1, cols = 22, rows = 6, title = "Left", title_pos = "center" })
@@ -598,18 +763,7 @@ A plugin can read every setting and color too ([section 9](*config*)): jot.opt.c
 		repeat local ev = jot.wait(left, right) until ev.key or ev.outside
 	end)
 
-This places its content instead of filling up with spaces:
-	jot.command("info", function()
-		local buf = jot.buf()
-		local w = jot.window({ cols = 40, rows = 5, gap = 1, padding = { 1, 3 } })
-		w:put(1, "center", "This buffer", "keyword")
-		w:put(2, 1, "Lines")
-		w:put(2, "right", buf:count())
-		w:put(3, 1, "Characters")
-		w:put(3, "right", utf8.len(buf:text()) or "?")
-		repeat local ev = jot.wait(w) until ev.key or ev.outside
-	end)
-
+20.11 Lists that are searched *plugin-lists*
 A list is searched on another thread, so typing stays fast in a large project. It is gone when the function that made it ends.
 	local list = jot.files()         the files of the project; jot.files({ cwd = "~/x", hidden = true, ignored = true }) if you want others
 	local list = jot.grep()          the lines in these files that match the query, a pattern as in /word; it takes the same options as jot.files
@@ -630,24 +784,32 @@ This lists what is still to do in the project:
 			local ev = jot.wait(w, list)
 		until ev.key or ev.outside
 	end)
-With the plugin finder, its window works for any list:
-	jot.command("branch", function()
-		local r = jot.run({ "git", "branch", "--format=%(refname:short)" })
-		if r.code ~= 0 then error(r.err, 0) end
-		local item = require("finder").pick("Branches", jot.lines(r.out:gsub("\n$", "")))
-		if item then jot.run({ "git", "switch", item.text }) end
-	end)
 
-jot.on is about buffers with a file, only at "quit" buf.path can be nil. An autosave is a save too, and "open" also comes when :e reads the file again. It runs just after the event, so it cannot change what is being saved. What a function does is not reported to that function again: it can save without going round in circles. This runs a formatter after each save, and shows its result:
-	jot.on("save", function(buf)
-		if not buf.path:find("%.rs$") then return end
-		local r = jot.run({ "rustfmt", buf.path })
-		if r.code ~= 0 then error(r.err, 0) end
-		if jot.buf().id ~= buf.id then return end     -- you are in another buffer by now
-		local line, col = buf:caret()
-		jot.cmd("e")
-		buf:go(line, col)
-	end)
+20.12 Writing a help page *plugin-help*
+The help page of a plugin is a text file in its folder doc, with the name of the plugin, as in Neovim: plugins/hello/doc/hello.txt. Then :help hello opens it. It cannot be saved there, like this page. Open the file itself with :e to write it, and type :e in the help page to see what you changed.
+It is plain text, and it can have links like this page:
+	OPTIONS *options*          at the end of a line, a name between two stars is a place that a link can go to
+	[Options] (*options*)      a link to that place. Write it without the space, then only the word Options is shown
+	[Try it] (:hello)          a link that puts a command in the command bar, also without the space
+The names have letters, digits and "-", and are only for this page. A small page:
+	HELLO
+	Greets you by your name.
+
+	START IT
+	In settings.lua:
+	jot.plugin("hello")
+
+	COMMANDS
+	:hello          asks for your name
+	:hello Ann      starts with that name
+
+	OPTIONS
+	They go into the line in settings.lua:
+	jot.plugin("hello", { greeting = "Good morning" })     what it says, "Hello" if you leave it out
+
+	KEYS
+	jot.map("ctrl+shift+h", ":hello<CR>")
+What helps most is first what the plugin does, then the line that starts it in settings.lua, because it does not run without one, then its commands, its options and a line for keybindings.lua to copy.
 
 QUITTING *quitting*
 
@@ -655,6 +817,6 @@ QUITTING *quitting*
 	:q!       close and throw the changes away       :wq   save and close
 	:wa       save every buffer     :qa   quit when nothing is unsaved      :qa!   quit anyway
 	:wqa      save everything and quit
-	:w! :wq! :wa! :wqa!   the same, also over a file that Jot would leave alone ([section 10](*files*))
+	:w! :wq! :wa! :wqa!   the same, also over a file that Jot would leave alone ([section 10.3](*changed-files*))
 
 Jot refuses to throw away work: the status bar shows [+] on a buffer with changes.

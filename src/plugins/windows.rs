@@ -2,8 +2,9 @@
 // is here, how they are drawn and how keys and the mouse get to them is in view/window.rs.
 //
 // A window belongs to one call: a command, a shortcut, an event. When that call ends or fails its windows are closed
-// (`win end`, from the prelude). A call that waits for its windows (jot.wait) has the keyboard from then on until they are
-// closed. What happens while it is busy with something else is kept for its next jot.wait.
+// (`win end`, from the prelude), except for those with `keep`: they stay until they are closed or their plugin is loaded
+// again. A call that waits for its windows (jot.wait) has the keyboard from then on until they are
+// closed, or for kept windows only while the user is in one of them. What happens while it is busy with something else is kept for its next jot.wait.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -60,12 +61,22 @@ pub enum TitlePos {
 	Right,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+	Left,
+	Right,
+}
+
 // the colors of a window; a theme has them with "window" in front
 pub const COLORS: [&str; 5] = ["background", "font", "border", "title", "selected"];
 
 pub struct Win {
 	pub id: u64,
 	call: i64,                   // whose it is
+	owner: String,               // the plugin, for a window that is kept
+	pub keep: bool,
+	over: bool,                  // it is kept, and its call has ended: nobody waits for what happens in it
+	pub side: Option<Side>,      // beside the text and not over it
 	pub parent: Option<u64>,         // the window that it is in, or else it is in Jot
 	wish: Wish,
 	pub title: String,
@@ -129,14 +140,17 @@ struct Holder {
 pub struct Windows {
 	pub list: Vec<Win>,          // the last one is on top
 	pub lists: Vec<List>,
-	holders: Vec<Holder>,        // the last one has the keyboard
+	holders: Vec<Holder>,        // the last one has the keyboard, unless its windows are kept
+	closed: Vec<(i64, WinEvent)>,    // for the calls that waited for a window that another one has closed
+	pub focus: Option<i64>,      // the call with the kept windows that the user is in
 	pub border: Border,          // of the windows that do not say which one they want
 	size: (usize, usize),        // columns and rows of Jot, as of the last frame
+	side_rows: usize,            // how many rows there are beside the text
 }
 
 impl Default for Windows {
 	fn default() -> Self {
-		Self { list: Vec::new(), lists: Vec::new(), holders: Vec::new(), border: Border::Rounded, size: (80, 24) }
+		Self { list: Vec::new(), lists: Vec::new(), holders: Vec::new(), closed: Vec::new(), focus: None, border: Border::Rounded, size: (80, 24), side_rows: 24 }
 	}
 }
 
@@ -160,6 +174,23 @@ impl Win {
 		let (x, cols, left, right) = fit(w.x, w.cols, cols, 3, 1);
 		let (y, rows, top, bottom) = fit(w.y, w.rows, rows, 0, 2);
 		Place { x, y, cols, rows, padding: [top, right, bottom, left] }
+	}
+
+	// Beside the text, from the top left corner of its own strip: as many columns as it wants, and all rows. x, y, rows and
+	// margin do not count.
+	// ponytail: at most 4 of 10 columns for each, so a few on one side can leave no room for the text
+	fn place_beside(&self, cols: usize, rows: usize, border: Border) -> Place {
+		let frame = (border != Border::None) as i64;
+		let (cols, rows) = (cols as i64 * 4 / 10 - 2 * frame, rows as i64 - 2 * frame);
+		let or_none = |s: [i64; 4]| if s[1] + s[3] < cols && s[0] + s[2] < rows { s } else { [0; 4] };
+		let p = or_none(self.wish.padding);
+		Place {
+			x: (frame + p[3]) as usize,
+			y: (frame + p[0]) as usize,
+			cols: self.wish.cols.min(cols - p[1] - p[3]).max(1) as usize,
+			rows: (rows - p[0] - p[2]).max(1) as usize,
+			padding: p.map(|n| n as usize),
+		}
 	}
 
 	pub fn text(&self) -> String {
@@ -321,6 +352,9 @@ impl Plugins {
 	// In a parent the same rules hold as in Jot, with the text of the parent for the whole.
 	pub fn place(&self, w: &Win) -> Place {
 		let border = self.border(w);
+		if w.side.is_some() {
+			return w.place_beside(self.windows.size.0, self.windows.side_rows, border);
+		}
 		let Some(parent) = w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id)) else { return w.place(self.windows.size, border) };
 		let p = self.place(parent);
 		let own = w.place((p.cols, p.rows), border);
@@ -329,6 +363,14 @@ impl Plugins {
 
 	pub fn border(&self, w: &Win) -> Border {
 		w.border.unwrap_or(self.windows.border)
+	}
+
+	// the window beside the text that this one is, or is in
+	pub fn beside(&self, w: &Win) -> Option<u64> {
+		match w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id)) {
+			Some(parent) => self.beside(parent),
+			None => w.side.map(|_| w.id),
+		}
 	}
 
 	// a window goes with everything that is in it
@@ -340,11 +382,11 @@ impl Plugins {
 	}
 
 	// the size of Jot, from the frame that is being drawn
-	pub fn set_size(&mut self, size: (usize, usize)) -> bool {
-		if self.windows.size == size {
+	pub fn set_size(&mut self, size: (usize, usize), side_rows: usize) -> bool {
+		if self.windows.size == size && self.windows.side_rows == side_rows {
 			return false;
 		}
-		self.windows.size = size;
+		(self.windows.size, self.windows.side_rows) = (size, side_rows);
 		for h in &mut self.windows.holders {
 			h.events.retain(|e| e.what != "size");
 			h.events.push_back(WinEvent::new(0, "size"));
@@ -358,7 +400,7 @@ impl Plugins {
 
 	// something happened in a window, or beside all of them (win 0)
 	pub fn window_event(&mut self, e: WinEvent) {
-		let call = if e.win == 0 { self.windows.holders.last().map(|h| h.call) } else { self.window(e.win).map(|w| w.call) };
+		let call = if e.win == 0 { self.keyboard().map(|h| h.call) } else { self.window(e.win).map(|w| w.call) };
 		let Some(h) = self.windows.holders.iter_mut().find(|h| Some(h.call) == call) else { return };
 		// only where the pointer is now matters, and what is typed by now
 		if matches!(e.what, "hover" | "text") && h.events.back().is_some_and(|b| b.what == e.what && b.win == e.win) {
@@ -367,14 +409,57 @@ impl Plugins {
 		h.events.push_back(e);
 	}
 
-	fn end_windows(&mut self, call: i64) {
+	// `all`: also those that are kept. A call that has failed takes them along, so a mistake leaves nothing on the screen.
+	fn end_windows(&mut self, call: i64, all: bool) {
 		self.windows.lists.retain(|l| l.call != call);
-		self.windows.list.retain(|w| w.call != call);
 		self.windows.holders.retain(|h| h.call != call);
+		self.windows.list.retain(|w| w.call != call || w.keep && !all);
+		self.windows.list.iter_mut().filter(|w| w.call == call).for_each(|w| w.over = true);
+	}
+
+	// the kept windows of a plugin that is loaded again or disabled
+	pub fn close_kept(&mut self, owner: &str) {
+		let ids: Vec<u64> = self.windows.list.iter().filter(|w| w.keep && w.owner == owner).map(|w| w.id).collect();
+		for id in ids {
+			self.close_window(id);
+		}
+		self.tidy_holders();
+	}
+
+	// windows have been closed: a call without any has nothing to hold
+	fn tidy_holders(&mut self) {
+		let Windows { list, holders, .. } = &mut self.windows;
+		holders.retain_mut(|h| {
+			let mut own = list.iter().filter(|w| w.call == h.call);
+			let Some(first) = own.next() else { return false };
+			// another one of a kept call gets the keys, when the user comes there
+			if first.keep && !list.iter().any(|w| w.id == h.keyboard) {
+				h.keyboard = first.id;
+			}
+			true
+		});
+	}
+
+	pub fn is_kept(&self, id: u64) -> bool {
+		self.windows.list.iter().any(|w| w.id == id && w.keep)
+	}
+
+	// The call that has the keyboard: the last one with a window that is not kept, or the one that the user is in.
+	fn keyboard(&self) -> Option<&Holder> {
+		let holders = &self.windows.holders;
+		holders.iter().rev().find(|h| !self.is_kept(h.keyboard)).or_else(|| holders.iter().find(|h| Some(h.call) == self.windows.focus))
+	}
+
+	// the calls with kept windows, in the order that :mode window goes through them
+	fn kept_calls(&self) -> Vec<i64> {
+		self.windows.holders.iter().filter(|h| self.is_kept(h.keyboard)).map(|h| h.call).collect()
 	}
 
 	// a jot.wait that can go on: its number and what happened
 	fn next_window_event(&mut self) -> Option<(i64, WinEvent)> {
+		if let Some(c) = self.windows.closed.pop() {
+			return Some(c);
+		}
 		let Windows { lists, holders, .. } = &mut self.windows;
 		for l in lists {
 			if let Some(h) = holders.iter_mut().find(|h| h.call == l.call) && l.take_news() {
@@ -398,13 +483,44 @@ impl Plugins {
 impl Jot {
 	// The window that has the keyboard. The command bar goes first: it may be asking something for the same plugin.
 	pub fn window_keyboard(&self) -> Option<u64> {
-		self.plugins.windows.holders.last().filter(|_| self.mode == Mode::Edit).map(|h| h.keyboard)
+		let id = self.plugins.keyboard().filter(|_| self.mode == Mode::Edit)?.keyboard;
+		(self.panel.focused().is_none() || !self.plugins.is_kept(id)).then_some(id)
+	}
+
+	// The user goes to a kept window. False: nobody waits for what happens in it.
+	pub fn go_to_window(&mut self, id: u64) -> bool {
+		let Some(call) = self.plugins.windows.list.iter().find(|w| w.id == id && w.keep && !w.over).map(|w| w.call) else { return false };
+		if !self.plugins.windows.holders.iter().any(|h| h.call == call) {
+			self.plugins.windows.holders.push(Holder { call, keyboard: id, waits: None, events: VecDeque::new() });
+		}
+		self.panel.focus = false;
+		self.plugins.windows.focus = Some(call);
+		true
+	}
+
+	// :mode window: from the text to the first kept window, from one to the next, and from the last one to the text
+	pub fn next_window(&mut self) {
+		let calls = self.plugins.kept_calls();
+		if calls.is_empty() {
+			self.cmd = "no window of a plugin is open that takes keys".to_owned();
+			return;
+		}
+		let now = self.window_keyboard().and(self.plugins.windows.focus);
+		let next = now.map_or(0, |c| calls.iter().position(|x| *x == c).map_or(0, |i| i + 1));
+		self.panel.focus = false;
+		self.plugins.windows.focus = calls.get(next).copied();
+	}
+
+	// neither a terminal nor a kept window has the keyboard: the text is asked for
+	pub fn focus_text(&mut self) {
+		self.panel.focus = false;
+		self.plugins.windows.focus = None;
 	}
 
 	// Shift+Esc: the call that has the keyboard is ended, whatever it is doing
 	pub fn close_windows(&mut self) {
-		if let Some(call) = self.plugins.windows.holders.last().map(|h| h.call) {
-			self.plugins.end_windows(call);
+		if let Some(call) = self.plugins.keyboard().map(|h| h.call) {
+			self.plugins.end_windows(call, true);
 			self.call_lua(("stop", call));
 		}
 	}
@@ -421,6 +537,9 @@ impl Jot {
 	pub fn window_host(&mut self, what: &str, a: &str, b: &str) -> Result<String, String> {
 		let mut parts = a.split('\0');
 		let id = parts.next().unwrap_or("");
+		if what == "open?" {
+			return Ok(if self.plugins.windows.list.iter().any(|w| w.id.to_string() == id) { "yes" } else { "" }.to_owned());
+		}
 		let n: Vec<Option<i64>> = parts.next().unwrap_or("").split_whitespace().map(|d| d.parse().ok()).collect();
 		// four numbers from the one with index `i`, or what it was
 		let sides = |i: usize, old: [i64; 4]| std::array::from_fn(|k| n.get(i + k).copied().flatten().map_or(old[k], |v| v.clamp(0, 10_000)));
@@ -435,7 +554,8 @@ impl Jot {
 				let mut ed = Editor::new();
 				ed.boxed = true;
 				let wish = Wish { x: n[0], y: n[1], cols: n[2].unwrap_or(40), rows: if input.is_some() { 1 } else { n[3].unwrap_or(10) }, margin: sides(4, [0; 4]), padding: sides(8, [0; 4]) };
-				let mut w = Win { id: crate::new_id(), call: id.parse().unwrap_or(0), parent, wish, title: one_line(b), title_pos: TitlePos::Left, border: None, colors: [None; 5], input: input.is_some(), gap: n[12].unwrap_or(0).clamp(0, 100) as usize, ed, selected: None, file: None, stamp: None, coming: None, newest: Arc::default(), hover: None, wheel_rest: 0.0 };
+				let (owner, keep) = parent.and_then(|p| self.plugins.window(p)).map_or((String::new(), false), |p| (p.owner.clone(), p.keep));
+				let mut w = Win { id: crate::new_id(), call: id.parse().unwrap_or(0), owner, keep, over: false, side: None, parent, wish, title: one_line(b), title_pos: TitlePos::Left, border: None, colors: [None; 5], input: input.is_some(), gap: n[12].unwrap_or(0).clamp(0, 100) as usize, ed, selected: None, file: None, stamp: None, coming: None, newest: Arc::default(), hover: None, wheel_rest: 0.0 };
 				if let Some(text) = input {
 					w.set(&text);
 				}
@@ -444,7 +564,7 @@ impl Jot {
 				return Ok(id);
 			}
 			"end" => {
-				self.plugins.end_windows(id.parse().unwrap_or(0));
+				self.plugins.end_windows(id.parse().unwrap_or(0), b == "failed");
 				return Ok(String::new());
 			}
 			_ => {}
@@ -461,6 +581,18 @@ impl Jot {
 		let number = |i: usize| n[i].unwrap_or(1).max(1) as usize;
 		match what {
 			"size" => return Ok(format!("{} {}", p.cols, p.rows)),
+			"keep" => (w.keep, w.owner) = (true, b.to_owned()),
+			"focus" => {
+				if !w.keep {
+					return Err("only a window with keep = true: others have the keyboard already".to_owned());
+				}
+				if !self.go_to_window(id) {
+					return Err("the function that opened this window has ended, so nobody waits for its keys (jot.wait)".to_owned());
+				}
+				if let Some(h) = self.plugins.windows.holders.iter_mut().find(|h| Some(h.call) == self.plugins.windows.focus) {
+					h.keyboard = id;
+				}
+			}
 			"text" => return Ok(w.text()),
 			"set" => w.set(&if w.input { one_line(b) } else { b.to_owned() }),
 			"select" => {
@@ -509,6 +641,12 @@ impl Jot {
 				}
 			}
 			"look" => match parts.next().unwrap_or("") {
+				"side" if w.parent.is_some() => return Err("a window in another one has no side".to_owned()),
+				"side" => w.side = Some(match b {
+					"left" => Side::Left,
+					"right" => Side::Right,
+					_ => return Err(format!("side can be left or right, not '{b}'")),
+				}),
 				"border" => w.border = Some(Border::new(b).ok_or_else(|| format!("'{b}' is not a border: rounded, single, double, bold, solid or none"))?),
 				"title_pos" => w.title_pos = match b {
 					"left" => TitlePos::Left,
@@ -527,8 +665,16 @@ impl Jot {
 			},
 			"close" => {
 				self.plugins.close_window(id);
-				let open: Vec<(i64, u64)> = self.plugins.windows.list.iter().map(|w| (w.call, w.id)).collect();
-				self.plugins.windows.holders.retain(|h| open.iter().any(|o| o.0 == h.call));
+				// another call waits for it: it has to know
+				let Windows { list, holders, closed, .. } = &mut self.plugins.windows;
+				for h in holders {
+					let gone = |(_, ids): &(i64, Vec<u64>)| ids.contains(&id) && !list.iter().any(|w| w.id == id);
+					if let Some((n, _)) = h.waits.take_if(|w| gone(w)) {
+						closed.push((n, WinEvent::new(id, "closed")));
+					}
+				}
+				self.plugins.tidy_holders();
+				self.wake.now();
 			}
 			other => unreachable!("prelude.lua asked for win {other}"),
 		}
@@ -544,9 +690,14 @@ impl Jot {
 		}
 	}
 
-	// jot.wait: number `n`, for these windows and lists
-	pub fn wait_for_windows(&mut self, n: i64, ids: &str) -> Option<String> {
+	// jot.wait: number `n`, for these windows and lists; `a` starts with the call
+	pub fn wait_for_windows(&mut self, n: i64, a: &str) -> Option<String> {
+		let (own, ids) = a.split_once('\0').expect("the prelude sends the call");
 		let ids: Vec<u64> = ids.split(' ').filter_map(|i| i.parse().ok()).collect();
+		// kept windows whose own call has ended belong to the next one that waits for them
+		for w in self.plugins.windows.list.iter_mut().filter(|w| w.over && ids.contains(&w.id)) {
+			(w.call, w.over) = (own.parse().unwrap_or(0), false);
+		}
 		let list = &self.plugins.windows.list;
 		let wins: Vec<&Win> = ids.iter().filter_map(|i| list.iter().find(|w| w.id == *i)).collect();
 		if wins.is_empty() || wins.len() + self.plugins.windows.lists.iter().filter(|l| ids.contains(&l.id)).count() < ids.len() {
@@ -559,7 +710,11 @@ impl Jot {
 			self.pending.clear();
 		}
 		if let Some(h) = holders.iter_mut().find(|h| h.call == call) {
-			(h.keyboard, h.waits) = (keyboard, Some((n, ids)));
+			// the one that w:focus() has chosen keeps it
+			if !ids.contains(&h.keyboard) || !list.iter().any(|w| w.id == h.keyboard && w.keep) {
+				h.keyboard = keyboard;
+			}
+			h.waits = Some((n, ids));
 		}
 		self.wake.now();                 // what happened meanwhile
 		None

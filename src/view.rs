@@ -33,7 +33,7 @@ use gpui::{
 use crate::buffer::Buffer;
 use crate::editor::{self, Editor, EditorStyle, Event, Paint};
 use crate::wake::Wake;
-use crate::{Error, Jot, LANGUAGES_DIR_NAME, Message, Mode, TUTOR_NAME, WHEEL_GAIN, instance, key_label};
+use crate::{Error, Jot, LANGUAGES_DIR_NAME, Message, Mode, WHEEL_GAIN, instance, is_page, key_label};
 
 mod placement;
 mod terminal;
@@ -143,7 +143,7 @@ impl Jot {
 		if self.mode == Mode::Edit && let Some(e) = self.registry.errors.pop() {      // not over a command that is being typed
 			self.cmd = format!("E: syntax: {e}");
 		}
-		self.ed.conceal = self.filename == TUTOR_NAME;      // the tutor's links and anchors are drawn without their markup
+		self.ed.conceal = is_page(&self.filename);        // the links and anchors are drawn without their markup
 		self.ed.reveal_caret_line = self.mode == Mode::Command;
 		self.ed.link_color = self.theme.link;
 		self.ed.autoindent = self.autoindent;
@@ -166,6 +166,9 @@ impl Jot {
 		}
 		if let Some(manual) = self.ed.comp_request.take() {
 			self.lsp_complete(manual);
+		}
+		if let Some(i) = self.ed.picked.take() {
+			self.act(i);
 		}
 		if let Some(target) = self.ed.link_request.take() {
 			self.follow(&target);
@@ -356,8 +359,8 @@ impl JotView {
 		Placement::update(&mut self.placement.borrow_mut(), window, cx);
 		let j = &mut self.jot;
 		j.take_requests();              // before the tutor's flags are cleared: edits to it never count
-		if j.filename == TUTOR_NAME {
-			j.dirty = false;            // edits to the tutor are never worth a warning, a swap file or an autosave
+		if is_page(&j.filename) {
+			j.dirty = false;            // edits to a page are never worth a warning, a swap file or an autosave
 			j.swap_stale = false;
 		}
 		let frozen = j.frozen();             // then nothing but terminals goes on
@@ -508,6 +511,7 @@ impl JotView {
 		let j = &self.jot;
 		let (line, col) = j.ed.line_col_1based();
 		let (label, bg) = match j.mode {
+			Mode::Edit if j.window_keyboard().is_some_and(|id| j.plugins.is_kept(id)) => ("WINDOW", j.theme.modeedit),
 			Mode::Edit if j.term().is_some() => ("TERMINAL", j.theme.modeedit),
 			Mode::Edit => ("EDIT", j.theme.modeedit),
 			Mode::Command => ("COMMAND", j.theme.modecommand),
@@ -598,7 +602,9 @@ impl JotView {
 	}
 
 	fn key(&mut self, key: &str, m: Modifiers, cx: &mut Context<Self>) -> bool {
-		if let Some(id) = self.jot.window_keyboard() {
+		// In a window that is kept Jot goes on beside it, so its shortcuts work there too, before the plugin gets the key.
+		let window = self.jot.window_keyboard();
+		if let Some(id) = window && (key == "escape" || !self.jot.plugins.is_kept(id)) {
 			return self.window_key(id, key, m, cx);
 		}
 		// these go first: they work everywhere, on any key, also while a program runs
@@ -631,14 +637,17 @@ impl JotView {
 			return true;
 		}
 		// F3 repeats the search (n), Shift+F3 reverses it (N)
-		if key == "f3" && !m.control && !m.alt && !m.platform {
+		if key == "f3" && window.is_none() && !m.control && !m.alt && !m.platform {
 			j.search_again(!m.shift);
 			return true;
 		}
 		// the shortcuts of :map (they win over the built-in ones)
-		if let Some((_, text)) = j.shortcut(key, m) {
+		if let Some((_, text)) = j.shortcut(key, m) && (window.is_none() || !changes_lines(&text)) {
 			j.apply_key(&text);
 			return true;
+		}
+		if let Some(id) = window {
+			return self.window_key(id, key, m, cx);
 		}
 		if key == "escape" && !m.modified() {
 			j.escape();
@@ -749,6 +758,11 @@ impl JotView {
 	}
 }
 
+// Does this shortcut change the lines of the text at its caret? Not from a window beside it.
+fn changes_lines(text: &str) -> bool {
+	matches!(text.trim_end_matches("<CR>").trim(), ":comment" | ":gc" | ":mu" | ":moveup" | ":md" | ":movedown")
+}
+
 impl Render for JotView {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		self.begin_frame(window, cx);
@@ -764,7 +778,9 @@ impl Render for JotView {
 		let bottom = f32::from(window.viewport_size().height) - below;
 		self.measure_panel(width, bottom, status_h, (text_w, text_h));
 		let panel = self.jot.panel.is_visible().then(|| self.render_panel(bottom, status_h, text_h, cx));
-		let windows = self.render_windows(width, bottom, (text_w, text_h), cx);
+		let top = if self.jot.showtabs { status_h + 12.0 } else { 2.0 };
+		let beside = (top, bottom - self.panel_height(status_h, text_h) - 2.0);
+		let (windows, (left, right)) = self.render_windows(width, bottom, beside, (text_w, text_h), cx);
 		let (j, view) = (&self.jot, cx.entity());
 		let t = &j.theme;
 		div().relative().size_full().flex().flex_col().bg(t.border).font(font).text_color(t.font).whitespace_nowrap()
@@ -780,7 +796,7 @@ impl Render for JotView {
 				}))
 				.on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.resizing = None)))
 			.children(tabs)
-			.child(div().relative().flex_1().min_h_0().px(px(2.0)).pt(px(if j.showtabs { 0.0 } else { 2.0 })).pb(px(2.0))
+			.child(div().relative().flex_1().min_h_0().ml(px(left)).mr(px(right)).px(px(2.0)).pt(px(if j.showtabs { 0.0 } else { 2.0 })).pb(px(2.0))
 				.map(|d| match j.full {
 					Some(n) => d.child(TerminalArea { view: view.clone(), n }),
 					None => d.child(TextArea { view: view.clone(), bar: false }),
@@ -923,7 +939,7 @@ impl Element for TextArea {
 						this.bar.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
 					}
 				} else {
-					this.jot.panel.focus = false;
+					this.jot.focus_text();
 					if this.jot.mode == Mode::Command {
 						this.jot.inc_stay();                  // the click is on what the window shows now
 						this.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went

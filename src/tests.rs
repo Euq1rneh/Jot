@@ -201,11 +201,24 @@ fn the_tutor_index_points_at_its_headings_and_the_command_opens_it() {
 		assert_eq!(lines.iter().filter(|l| l.ends_with(&format!(" *{name}*")) && l.to_uppercase().starts_with(&title.to_uppercase())).count(), 1, "index entry {title}");
 	}
 	assert_eq!(count, 21);
+	// "\t\t8.2 [Fonts](*fonts*)" is the line "8.2 Fonts *fonts*", and they are in the order of the text
+	let mut at = 0;
+	let subs: Vec<String> = lines.iter().filter_map(|l| Some(l.strip_prefix("\t\t")?.strip_suffix("*)")?.split_once(" [")?)).filter(|(n, _)| n.contains('.')).map(|(n, r)| {
+		let (title, name) = r.split_once("](*").unwrap();
+		format!("{n} {title} *{name}*")
+	}).collect();
+	for s in &subs {
+		let i = lines.iter().position(|l| l == s).unwrap_or_else(|| panic!("no line {s}"));
+		assert!(i > at && lines[i - 1].is_empty(), "{s}");
+		at = i;
+	}
+	let headings = lines.iter().filter(|l| l.starts_with(|c: char| c.is_ascii_digit()) && links::scan(l).anchor.is_some()).count();
+	assert!(subs.len() > 20 && headings == subs.len(), "{} in the index, {headings} in the text", subs.len());
 	let mut j = new_jot();
 	j.run(":tutor");
 	assert!(j.docs.len() == 1 && j.ed.buf.slice_string(0, 1000).contains("playground") && !j.dirty);
 	assert_eq!(j.filename, TUTOR_NAME);
-	assert!(!j.write("") && j.cmd.starts_with("E: the tutor"));      // not even under another name
+	assert!(!j.write("") && j.cmd.starts_with("E: a help page"));      // not even under another name
 	assert!(!j.write("copy.txt") && !Path::new("copy.txt").exists());
 	j.ed.buf.edit(0, 5, "", 0, 0, buffer::EditKind::Other);
 	j.dirty = true;
@@ -1109,4 +1122,209 @@ fn typing_goes_on_while_autosave_writes() {
 	j.autosave_now();
 	j.run(":q");
 	assert!(j.docs.len() == 1 && read("a.txt").starts_with("five "), "{}", j.cmd);
+}
+
+// a Jot with a.rs on the screen, b.rs next to it on the disk, and a language server that says what the test wants
+fn with_server(name: &str) -> (Jot, std::path::PathBuf, std::sync::mpsc::Receiver<lsp::Out>, lsp::Fake) {
+	let dir = std::env::temp_dir().join(name);
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	fs::write(dir.join("a.rs"), "mod b;\nfn main() { b::old(); }\n").unwrap();
+	fs::write(dir.join("b.rs"), "pub fn old() {}\r\n// \u{1F600} old\r\n").unwrap();
+	let mut j = new_jot();
+	j.config_dir = dir.join("config");
+	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
+	j.edit(&dir.join("a.rs").to_string_lossy(), false);
+	j.poll_lsp(&Wake::default());
+	j.ed.jump_to(24);          // in old
+	(j, dir, out, input)
+}
+
+fn asked(out: &std::sync::mpsc::Receiver<lsp::Out>, method: &str) -> serde_json::Value {
+	out.try_iter().filter_map(|o| serde_json::from_str::<serde_json::Value>(&o.body()?).ok()).find(|m| m["method"] == method).unwrap_or_else(|| panic!("no {method}"))
+}
+
+fn uri(p: &Path) -> String {
+	url::Url::from_file_path(p).unwrap().to_string()
+}
+
+fn range(line: usize, from: usize, to: usize) -> serde_json::Value {
+	serde_json::json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}})
+}
+
+fn text(j: &Jot) -> String {
+	j.ed.buf.slice_string(0, j.ed.buf.len_chars())
+}
+
+#[test]
+fn rename_changes_every_file_and_saves_none() {
+	use serde_json::json;
+	let wake = Wake::default();
+	let (mut j, dir, out, input) = with_server("jot_rename");
+	j.run(":rename");
+	assert!(j.mode == Mode::Command && j.cmd == ":rename old", "{}", j.cmd);
+	j.run(":rename new_name");
+	let m = asked(&out, "textDocument/rename");
+	assert_eq!((&m["params"]["newName"], &m["params"]["position"]), (&json!("new_name"), &json!({"line": 1, "character": 17})));
+	let edits = json!({"changes": {
+		uri(&dir.join("a.rs")): [{"range": range(1, 15, 18), "newText": "new_name"}],
+		uri(&dir.join("b.rs")): [{"range": range(0, 7, 10), "newText": "new_name"}, {"range": range(1, 6, 9), "newText": "new_name"}],
+	}});
+	input.send(json!({"id": m["id"], "result": edits})).unwrap();
+	j.poll_lsp(&wake);
+	assert_eq!(j.cmd, "renamed to new_name: 3 changes in 2 files, :wa saves them");
+	assert!(j.filename.ends_with("a.rs") && j.docs.len() == 2 && j.doc_dirty(0) && j.doc_dirty(1));
+	assert_eq!(text(&j), "mod b;\nfn main() { b::new_name(); }\n");
+	assert!(fs::read_to_string(dir.join("b.rs")).unwrap().contains("fn old"), "nothing is saved yet");
+	j.run(":wa");
+	assert_eq!(fs::read_to_string(dir.join("b.rs")).unwrap(), "pub fn new_name() {}\r\n// \u{1F600} new_name\r\n");
+	j.switch_to(1);
+	assert!(!j.ed.changed && !j.any_dirty());
+	j.ed.undo();
+	assert!(text(&j).starts_with("pub fn old() {}\r\n// \u{1F600} old"), "one undo step in each file");
+
+	// the text changed after the question: the answer is for another text, and no file is touched
+	j.switch_to(0);
+	j.ed.jump_to(24);
+	j.run(":rename x");
+	let m = asked(&out, "textDocument/rename");
+	j.ed.jump_to(0);
+	j.ed.insert("// ");
+	let before = text(&j);
+	input.send(json!({"id": m["id"], "result": edits})).unwrap();
+	j.poll_lsp(&wake);
+	assert!(j.cmd.starts_with("E: lsp: a.rs changed since"), "{}", j.cmd);
+	assert_eq!(text(&j), before);
+
+	// not on a name, and a server without renames
+	j.ed.jump_to(0);
+	j.run(":rename x");
+	assert!(j.cmd.starts_with("E: put the cursor on"), "{}", j.cmd);
+	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_rename_can_move_files_and_does_nothing_when_a_part_is_impossible() {
+	use serde_json::json;
+	let wake = Wake::default();
+	let (mut j, dir, out, input) = with_server("jot_rename_file");
+	j.edit(&dir.join("b.rs").to_string_lossy(), false);
+	j.ed.insert("//");                       // unsaved work moves along
+	j.dirty = true;
+	j.switch_to(0);
+	j.poll_lsp(&wake);
+	let version = j.lsp.doc_version(&j.filename);
+	let steps = |to: &str| json!({"documentChanges": [
+		{"textDocument": {"uri": uri(&dir.join("a.rs")), "version": version}, "edits": [{"range": range(0, 4, 5), "newText": "c"}]},
+		{"kind": "rename", "oldUri": uri(&dir.join("b.rs")), "newUri": uri(&dir.join(to))},
+	]});
+	j.ed.jump_to(4);
+	j.run(":rename c");
+	let m = asked(&out, "textDocument/rename");
+	input.send(json!({"id": m["id"], "result": steps("a.rs")})).unwrap();       // taken
+	j.poll_lsp(&wake);
+	assert!(j.cmd.contains("exists already") && text(&j).starts_with("mod b;"), "{}", j.cmd);
+	j.run(":rename c");
+	let m = asked(&out, "textDocument/rename");
+	input.send(json!({"id": m["id"], "result": steps("sub/c.rs")})).unwrap();
+	j.poll_lsp(&wake);
+	assert_eq!(j.cmd, "renamed to c: 1 change in 1 file, :wa saves it, b.rs is now c.rs");
+	assert!(text(&j).starts_with("mod c;") && !dir.join("b.rs").exists() && dir.join("sub/c.rs").exists());
+	assert!(j.doc_path(1).ends_with("sub/c.rs") && j.doc_dirty(1));
+	j.run(":wa");
+	assert!(fs::read_to_string(dir.join("sub/c.rs")).unwrap().starts_with("//pub fn old"), "{}", j.cmd);
+	assert!(!dir.join("b.rs").exists());
+	// a step that Jot does not know
+	j.run(":rename d");
+	let m = asked(&out, "textDocument/rename");
+	input.send(json!({"id": m["id"], "result": {"documentChanges": [{"kind": "delete", "uri": uri(&dir.join("a.rs"))}]}})).unwrap();
+	j.poll_lsp(&wake);
+	assert!(j.cmd.contains("wants to delete a file") && dir.join("a.rs").exists(), "{}", j.cmd);
+	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn code_actions_are_listed_picked_completed_and_run() {
+	use serde_json::json;
+	use crate::editor::Event;
+	let wake = Wake::default();
+	let (mut j, dir, out, input) = with_server("jot_actions");
+	let a = uri(&dir.join("a.rs"));
+	let key = |j: &mut Jot, k: &str| {
+		j.ed.handle_event(&Event::Key(k.to_owned(), Modifiers::default()), &mut None);
+		if let Some(i) = j.ed.picked.take() {
+			j.act(i);
+		}
+	};
+	// the problem at the caret goes back to the server as it came, the one on another line does not
+	let near = json!({"range": range(1, 12, 13), "severity": 1, "code": "E1", "data": {"x": 1}, "message": "bad"});
+	input.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": a, "diagnostics": [near, {"range": range(0, 0, 3), "message": "far"}]}})).unwrap();
+	j.poll_lsp(&wake);
+	j.run(":action");
+	let m = asked(&out, "textDocument/codeAction");
+	assert_eq!(m["params"]["context"]["diagnostics"], json!([near]));
+	assert_eq!(m["params"]["range"], range(1, 17, 17));
+	let list = json!([
+		{"title": "with an edit", "kind": "quickfix", "edit": {"changes": {a.clone(): [{"range": range(0, 0, 0), "newText": "// 1\n"}]}}, "command": {"title": "c", "command": "then.this", "arguments": [7]}},
+		{"title": "not possible", "disabled": {"reason": "x"}},
+		{"title": "to be completed", "kind": "refactor.extract", "data": 5},
+		{"title": "only a command", "command": "do.it"},
+	]);
+	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	j.poll_lsp(&wake);
+	assert!(j.cmd.starts_with("code actions:"), "{}", j.cmd);
+	key(&mut j, "enter");
+	j.poll_lsp(&wake);
+	assert!(text(&j).starts_with("// 1\nmod b;"));
+	let sent: Vec<serde_json::Value> = out.try_iter().filter_map(|o| serde_json::from_str(&o.body()?).ok()).collect();
+	let methods: Vec<&str> = sent.iter().filter_map(|m| m["method"].as_str()).collect();
+	assert_eq!(methods, ["textDocument/didChange", "workspace/executeCommand"], "the command comes after the edit");
+	assert_eq!(sent[1]["params"], json!({"command": "then.this", "arguments": [7]}));
+
+	// the second one of the list: the server is asked for its edit
+	j.run(":ca");
+	let m = asked(&out, "textDocument/codeAction");
+	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	j.poll_lsp(&wake);
+	key(&mut j, "down");
+	key(&mut j, "enter");
+	let m = asked(&out, "codeAction/resolve");
+	assert_eq!(m["params"]["data"], 5);
+	input.send(json!({"id": m["id"], "result": {"title": "to be completed", "edit": {"documentChanges": [
+		{"kind": "create", "uri": uri(&dir.join("new/n.rs"))},
+		{"textDocument": {"uri": uri(&dir.join("new/n.rs")), "version": null}, "edits": [{"range": range(0, 0, 0), "newText": "fn n() {}\n"}]},
+	]}}})).unwrap();
+	j.poll_lsp(&wake);
+	assert_eq!(j.cmd, "to be completed: 1 change in 1 file, :wa saves it");
+	j.run(":wa");
+	assert_eq!(fs::read_to_string(dir.join("new/n.rs")).unwrap(), "fn n() {}\n");
+
+	// only a command: the change comes as a request of the server, which hears that it was made
+	j.run(":action");
+	let m = asked(&out, "textDocument/codeAction");
+	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	j.poll_lsp(&wake);
+	key(&mut j, "up");
+	key(&mut j, "enter");
+	j.poll_lsp(&wake);
+	assert_eq!(asked(&out, "workspace/executeCommand")["params"]["command"], "do.it");
+	input.send(json!({"id": "s1", "method": "workspace/applyEdit", "params": {"edit": {"changes": {a: [{"range": range(0, 3, 4), "newText": "2"}]}}}})).unwrap();
+	j.poll_lsp(&wake);
+	assert!(text(&j).starts_with("// 2\n"));
+	let answers: Vec<serde_json::Value> = out.try_iter().filter_map(|o| serde_json::from_str(&o.body()?).ok()).collect();
+	assert!(answers.iter().any(|m| m["id"] == "s1" && m["result"]["applied"] == true));
+
+	// any other key closes the list and does what it always does; none at all says so
+	j.run(":action");
+	let m = asked(&out, "textDocument/codeAction");
+	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	j.poll_lsp(&wake);
+	j.ed.handle_event(&Event::Text("x".to_owned()), &mut None);
+	assert!(!j.ed.close_completion());
+	j.run(":action");
+	let m = asked(&out, "textDocument/codeAction");
+	input.send(json!({"id": m["id"], "result": null})).unwrap();
+	j.poll_lsp(&wake);
+	assert_eq!(j.cmd, "no code actions here");
+	let _ = fs::remove_dir_all(dir);
 }
