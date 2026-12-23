@@ -969,6 +969,71 @@ fn tab_and_shift_tab_move_whole_lines() {
 	assert_eq!(doc(&e), "\tb\ncd");
 }
 
+// "|" is the caret; every key in `keys` is pressed, and the text comes back with the caret in it
+fn indented(o: &str, text: &str, keys: &[&str]) -> String {
+	let n: Vec<isize> = o.split(' ').map(|n| n.parse().unwrap()).collect();
+	let mut e = ed(&text.replacen('|', "", 1));
+	e.indent = Indent { tabstop: n[0] as usize, shiftwidth: n[1] as usize, softtabstop: n[2], expandtab: n[3] == 1 };
+	e.autoindent = true;
+	e.caret = text.find('|').unwrap();
+	e.anchor = e.caret;
+	for key in keys {
+		press(&mut e, key.trim_start_matches('^'), if key.starts_with('^') { SHIFT } else { NONE });
+	}
+	let mut s = doc(&e);
+	s.insert(e.caret, '|');
+	s
+}
+
+#[test]
+fn the_indent_options_work_as_in_neovim() {
+	// tabstop, shiftwidth, softtabstop, expandtab
+	for (o, text, keys, want) in [
+		("4 0 0 1", "|x", &["tab"][..], "    |x"),
+		("4 2 0 1", "|x", &["tab", "tab"], "    |x"),
+		("4 2 0 1", " |x", &["tab"], "  |x"),                       // to the next stop
+		("4 2 0 1", "ab|", &["tab"], "ab  |"),                      // behind text: tabstop
+		("8 2 3 1", "ab|", &["tab", "tab"], "ab    |"),             // ... or softtabstop
+		("8 2 -1 1", "abc|", &["tab"], "abc |"),                    // ... or shiftwidth
+		("4 0 0 0", "|x", &["tab"], "\t|x"),
+		("8 4 0 0", "|x", &["tab"], "    |x"),                      // two half tabs become a tab
+		("8 4 0 0", "|x", &["tab", "tab"], "\t|x"),
+		("8 4 0 0", "|x", &["tab", "tab", "tab"], "\t    |x"),
+		("4 0 0 1", "        |x", &["backspace"], "    |x"),
+		("4 0 0 1", "      |x", &["backspace"], "    |x"),
+		("8 4 0 0", "\t|x", &["backspace"], "    |x"),              // half of the tab is left
+		("4 0 0 0", "\t\t|x", &["backspace"], "\t|x"),
+		("4 0 0 1", "ab    |", &["backspace"], "ab   |"),           // behind text without softtabstop: one char
+		("4 0 4 1", "ab      |", &["backspace"], "ab  |"),
+		("4 0 4 1", "abcdef |", &["backspace"], "abcdef|"),         // never more than blanks
+		("4 0 0 1", "a\n|x", &["backspace"], "a|x"),
+		("4 2 0 1", "    x|", &["^tab"], "  x|"),
+		("4 2 0 1", "\tx|", &["^tab"], "  x|"),                     // the line gets longer
+		("4 2 0 1", " x|", &["^tab"], "x|"),
+		("4 0 0 1", "\tx|", &["enter"], "\tx\n    |"),
+		("4 0 0 0", "      x|", &["enter"], "      x\n\t  |"),
+	] {
+		assert_eq!(indented(o, text, keys), want, "{o}: {text:?} {keys:?}");
+	}
+	let on = Indent { tabstop: 4, shiftwidth: 2, softtabstop: 0, expandtab: true };
+	assert_eq!(shift_text("a\n\tb\r\n\r\n\n c", false, on), "  a\n      b\r\n\r\n\n   c");
+	// two cursors in the same blanks at the end of the text
+	let mut e = ed("        ");
+	(e.indent, e.caret, e.anchor, e.extra) = (Indent { shiftwidth: 8, ..on }, 8, 8, vec![(5, 5)]);
+	press(&mut e, "backspace", NONE);
+	assert_eq!(doc(&e), "");
+}
+
+#[test]
+fn tabs_are_as_wide_as_tabstop() {
+	let rows = |tabstop, text| {
+		let mut n = 0;
+		wrap_rows(text, 10, &Widths { tabstop, ..Widths::default() }, |_| n += 1);
+		n
+	};
+	assert_eq!((rows(2, "\t\t\tabcd"), rows(4, "\t\t\tabcd"), rows(8, "\t\tab")), (1, 2, 2));
+}
+
 #[test]
 fn relative_numbers_and_jumps() {
 	let g = |l, r, rng| gutter_label(l, 4, r, rng);

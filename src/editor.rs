@@ -24,7 +24,6 @@ use crate::syntax::{self, Grammar, Palette, Syntax};
 use crate::wake::Wake;
 
 const MATCH_LIMIT: usize = 50_000;   // how many chars to scan for a bracket's partner
-const TAB_WIDTH: usize = 4;           // tab stops are this many blanks apart
 const TOP_PAD: f32 = 5.0;             // space above the first line and below the last
 const LONG_LINE: usize = 4000;        // longer lines are only laid out around the visible part
 const LONG_MARGIN: usize = 200;       // extra columns laid out on each side of the visible part
@@ -38,6 +37,54 @@ const BAR: f32 = 10.0;                 // width of a scroll bar
 const BAR_MIN: f32 = 24.0;             // the shortest its thumb gets
 const DRAG_START: f32 = 4.0;           // pixels the pointer moves before a click becomes a selection
 const DRAG_SCROLL: Duration = Duration::from_millis(30);   // one step of scrolling while a selection is dragged outside the window
+
+// The options with Neovim's names. Columns count every char as one, a tab goes to the next tab stop.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Indent {
+	pub tabstop: usize,            // tab stops are this many blanks apart
+	pub shiftwidth: usize,         // one level of indentation; 0: tabstop
+	pub softtabstop: isize,        // what Tab and Backspace count as behind text; 0: off, negative: shiftwidth
+	pub expandtab: bool,           // indent with spaces, never with tabs
+}
+
+impl Default for Indent {
+	fn default() -> Self {
+		Self { tabstop: 4, shiftwidth: 0, softtabstop: 0, expandtab: false }
+	}
+}
+
+impl Indent {
+	pub fn level(&self) -> usize {
+		if self.shiftwidth == 0 { self.tabstop } else { self.shiftwidth }
+	}
+
+	// what Tab and Backspace count as: a level in front of the text (Neovim's smarttab), softtabstop behind it. None: it is off
+	fn soft(&self, in_indent: bool) -> Option<usize> {
+		match self.softtabstop {
+			_ if in_indent => Some(self.level()),
+			0 => None,
+			n => Some(usize::try_from(n).unwrap_or(self.level())),
+		}
+	}
+
+	fn width(&self, text: &str) -> usize {
+		text.chars().fold(0, |w, c| if c == '\t' { (w / self.tabstop + 1) * self.tabstop } else { w + 1 })
+	}
+
+	// the blanks from one column to another
+	fn blanks(&self, mut from: usize, to: usize) -> String {
+		let mut s = String::new();
+		while !self.expandtab && (from / self.tabstop + 1) * self.tabstop <= to {
+			from = (from / self.tabstop + 1) * self.tabstop;
+			s.push('\t');
+		}
+		s + &" ".repeat(to.saturating_sub(from))
+	}
+}
+
+fn is_blank(c: char) -> bool {
+	c == ' ' || c == '\t'
+}
 
 pub struct EditorStyle {
 	pub family: SharedString,      // the font
@@ -317,6 +364,7 @@ pub struct Editor {
 	pub changed: bool,             // the text was edited; the owner takes it
 	pairs: Vec<(char, char)>,      // auto-pairing, copied from the style each frame
 	pub autoindent: bool,          // Enter copies the indentation of the line it breaks
+	pub indent: Indent,            // what Tab, Shift+Tab, Backspace and Enter indent with
 	pub relative_range: Option<usize>, // relative numbers only within this many lines of the caret (None = all)
 	pub cursorline: Option<Rgba>, // paint the caret's line (all its rows) with this color
 	comp: Option<Completion>,       // the completion list, while it is open
@@ -403,6 +451,7 @@ fn match_spans(re: &Regex, text: &str, base: usize) -> Vec<(usize, usize)> {
 struct Widths {
 	font: Option<(Rc<WindowTextSystem>, FontId, f32)>,   // None before the first frame: every char is one column
 	col: usize,                   // the width of a column: an "M"
+	tabstop: usize,               // Indent::tabstop
 	chars: RefCell<Vec<u32>>,     // by char code, as long as the highest one seen needs; UNSEEN = not measured yet
 	marks: RefCell<HashMap<usize, Vec<usize>>>,   // long lines that do not wrap: where the chars 0, MARK, 2 * MARK... are, by line
 }
@@ -411,19 +460,19 @@ const UNSEEN: u32 = u32::MAX;
 
 impl Default for Widths {
 	fn default() -> Self {
-		Self { font: None, col: 1, chars: RefCell::default(), marks: RefCell::default() }
+		Self { font: None, col: 1, tabstop: Indent::default().tabstop, chars: RefCell::default(), marks: RefCell::default() }
 	}
 }
 
 impl Widths {
-	fn new(ts: &Rc<WindowTextSystem>, id: FontId, font_px: f32) -> Self {
-		let mut w = Self { font: Some((ts.clone(), id, font_px)), ..Self::default() };
+	fn new(ts: &Rc<WindowTextSystem>, id: FontId, font_px: f32, tabstop: usize) -> Self {
+		let mut w = Self { font: Some((ts.clone(), id, font_px)), tabstop, ..Self::default() };
 		w.col = w.measure('M').max(1) as usize;
 		w
 	}
 
-	fn is_for(&self, id: FontId, font_px: f32) -> bool {
-		self.font.as_ref().is_some_and(|f| f.1 == id && f.2 == font_px)
+	fn is_for(&self, id: FontId, font_px: f32, tabstop: usize) -> bool {
+		self.tabstop == tabstop && self.font.as_ref().is_some_and(|f| f.1 == id && f.2 == font_px)
 	}
 
 	fn measure(&self, c: char) -> u32 {
@@ -444,7 +493,7 @@ impl Widths {
 	// Where a tab at x ends: at the next tab stop, or the one after that when it is less than half a blank away.
 	fn tab_end(&self, chars: &mut Vec<u32>, x: usize) -> usize {
 		let blank = self.of(chars, ' ').max(1);
-		let tab = TAB_WIDTH * blank;
+		let tab = self.tabstop * blank;
 		((x + blank / 2) / tab + 1) * tab
 	}
 
@@ -478,8 +527,8 @@ impl Widths {
 // when one word is wider than the row. A row is `cols` columns wide, see Widths.
 fn wrap_rows(text: &str, cols: usize, widths: &Widths, mut row_start: impl FnMut(usize)) {
 	row_start(0);
-	if text.len() * TAB_WIDTH <= cols && text.is_ascii() {
-		return;                    // even all tabs would fit
+	if text.len() * widths.tabstop.max(4) <= cols && text.is_ascii() {
+		return;                    // even all tabs would fit, and letters wider than an M
 	}
 	let max = cols * widths.col;
 	let mut chars = widths.chars.borrow_mut();
@@ -689,19 +738,17 @@ fn toggle_comment(text: &str, tok: &str) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-// Indent every line by one tab (blank lines stay blank), or take one tab / up to 4 spaces off each.
-fn shift_text(text: &str, dedent: bool) -> String {
+// One level more or less in front of every line (empty lines stay empty). As in Neovim, the blanks that were there are
+// written again with the tabs or spaces of the options.
+fn shift_text(text: &str, dedent: bool, indent: Indent) -> String {
 	text.split('\n').map(|l| {
-		if dedent {
-			l.strip_prefix('\t').unwrap_or_else(|| {
-				let n = l.bytes().take(4).take_while(|&b| b == b' ').count();
-				&l[n..]
-			}).to_owned()
-		} else if l.is_empty() || l == "\r" {
-			l.to_owned()
-		} else {
-			format!("\t{l}")
+		if l.is_empty() || l == "\r" {
+			return l.to_owned();
 		}
+		let rest = l.trim_start_matches(is_blank);
+		let width = indent.width(&l[..l.len() - rest.len()]);
+		let width = if dedent { width.saturating_sub(indent.level()) } else { width + indent.level() };
+		indent.blanks(0, width) + rest
 	}).collect::<Vec<_>>().join("\n")
 }
 
@@ -792,6 +839,7 @@ impl Editor {
 			changed: false,
 			pairs: Vec::new(),
 			autoindent: false,
+			indent: Indent::default(),
 			relative: None,
 			cursorline: None,
 			comp: None,
@@ -1035,13 +1083,15 @@ impl Editor {
 		if self.autoindent {
 			// the blanks at the start of the line, as far as the caret (Enter inside the indent keeps only what is left of it)
 			let mut i = self.buf.line_to_char(self.buf.line_col(a).0);
+			let mut old = String::new();
 			while i < a {
 				match self.buf.char_at(i) {
-					Some(c @ (' ' | '\t')) => text.push(c),
+					Some(c) if is_blank(c) => old.push(c),
 					_ => break,
 				}
 				i = self.buf.next_idx(i);
 			}
+			text += &self.indent.blanks(0, self.indent.width(&old));
 		}
 		self.replace_range(a, b, &text, EditKind::Other);
 	}
@@ -1114,8 +1164,51 @@ impl Editor {
 	    true
 	}
 	
+	// the text of the line in front of a position
+	fn line_before(&self, idx: usize) -> String {
+		let (line, col) = self.buf.line_col(idx);
+		self.buf.line_slice(line, 0, col)
+	}
+
+	// Tab with no more than a part of a line selected: blanks up to the next stop
+	fn insert_tab(&mut self) {
+		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
+		let (head, indent) = (self.line_before(a), self.indent);
+		let step = indent.soft(head.chars().all(is_blank)).unwrap_or(indent.tabstop);
+		if !indent.expandtab && step == indent.tabstop {
+			return self.type_text("\t");
+		}
+		let to = (indent.width(&head) / step + 1) * step;
+		// with tabs, the blanks in front of the caret become tabs where they can
+		let keep = if indent.expandtab { &head } else { head.trim_end_matches(is_blank) };
+		let from = a - (head.len() - keep.len());          // blanks are one byte and one char
+		let kind = if from == b { EditKind::Typing } else { EditKind::Other };
+		self.replace_range(from, b, &indent.blanks(indent.width(keep), to), kind);
+	}
+
+	// Backspace behind a blank goes back to the stop before it. False when only one char has to go.
+	fn backspace_tab(&mut self) -> bool {
+		if !self.buf.char_before(self.caret).is_some_and(is_blank) {
+			return false;
+		}
+		let (head, indent) = (self.line_before(self.caret), self.indent);
+		let Some(step) = indent.soft(head.chars().all(is_blank)) else { return false };
+		let mut width = indent.width(&head);
+		let to = (width - 1) / step * step;
+		let mut keep = head.as_str();
+		while width > to && keep.ends_with(is_blank) {
+			let tab = keep.ends_with('\t');
+			keep = &keep[..keep.len() - 1];
+			width = if tab { indent.width(keep) } else { width - 1 };
+		}
+		let fill = " ".repeat(to.saturating_sub(width));    // a tab that was wider than the step
+		let kind = if fill.is_empty() { EditKind::Backspace } else { EditKind::Other };
+		self.replace_range(self.caret - (head.len() - keep.len()), self.caret, &fill, kind);
+		true
+	}
+
 	// Tab over several lines indents them all, Shift+Tab dedents the selected lines (or the caret's line).
-	// one tab per level, whatever the file uses; selections over 1 MB are ignored.
+	// Selections over 1 MB are ignored.
 	fn shift_lines(&mut self, dedent: bool) {
 		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
 		let (la, mut lb) = (self.buf.line_col(a).0, self.buf.line_col(b).0);
@@ -1127,7 +1220,7 @@ impl Editor {
 			return;
 		}
 		let old = self.buf.slice_string(start, end);
-		let new = shift_text(&old, dedent);
+		let new = shift_text(&old, dedent, self.indent);
 		if new == old {
 			return;
 		}
@@ -1136,7 +1229,7 @@ impl Editor {
 		if had_selection {
 			self.anchor = start;                     // the lines stay selected
 		} else {
-			self.caret = a.saturating_sub(self.buf.units(&old) - self.buf.units(&new)).max(start);
+			self.caret = (a + self.buf.units(&new)).saturating_sub(self.buf.units(&old)).max(start);
 			self.anchor = self.caret;
 		}
 	}
@@ -1261,6 +1354,9 @@ impl Editor {
 			self.replace_range(self.buf.prev_idx(self.caret), self.buf.next_idx(self.caret), "", EditKind::Other);
 			return;
 		}
+		if !word && self.backspace_tab() {
+			return;
+		}
 		// a word delete stays on its line (blanks and all); at the start of a line it only takes the line break
 		let line = self.buf.line_col(self.caret).0;
 		let start = self.buf.line_to_char(line);
@@ -1365,7 +1461,7 @@ impl Editor {
 		if !item.snippet {
 			return self.replace_range(c.start, caret, &item.insert.clone(), EditKind::Other);
 		}
-		let (text, stops, fin) = parse_snippet(&item.insert);
+		let (text, stops, fin) = parse_snippet(&if self.indent.expandtab { item.insert.replace('\t', &" ".repeat(self.indent.level())) } else { item.insert.clone() });
 		self.snippet = None;
 		self.replace_range(c.start, caret, &text, EditKind::Other);
 		let fin = c.start + fin.unwrap_or(text.chars().count());
@@ -1625,7 +1721,7 @@ impl Editor {
 		let mut all = merge_cursors(all);
 		self.buf.begin_step();
 		for i in (0..all.len()).rev() {
-			(self.caret, self.anchor) = (all[i].0, all[i].1);
+			(self.caret, self.anchor) = (self.buf.normalize(all[i].0), self.buf.normalize(all[i].1));    // the one behind it may have taken the blanks it was in
 			self.want_x = None;      // Up/Down do not remember the column with several cursors
 			let len = self.buf.len_chars() as isize;
 			f(self);
@@ -1904,7 +2000,7 @@ impl Editor {
 			"tab" if shift && !cmd => self.shift_lines(true),
 			"tab" if !cmd => match self.selection() {
 				Some((a, b)) if self.buf.line_col(a).0 != self.buf.line_col(b).0 => self.shift_lines(false),
-				_ => self.type_text("\t"),
+				_ => self.insert_tab(),
 			},
 			"a" if cmd => {
 				self.anchor = 0;
@@ -2217,8 +2313,8 @@ impl Editor {
 			self.reveal = Some(Reveal::Center);    // the same text is somewhere else now
 		}
 		let font_id = window.text_system().resolve_font(&v.font);
-		if !self.widths.is_for(font_id, v.font_px) {
-			self.widths = Widths::new(window.text_system(), font_id, v.font_px);
+		if !self.widths.is_for(font_id, v.font_px, self.indent.tabstop) {
+			self.widths = Widths::new(window.text_system(), font_id, v.font_px, self.indent.tabstop);
 			self.wrap.valid = false;
 			(self.want_x, self.widest) = (None, None);
 		}

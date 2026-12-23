@@ -145,7 +145,7 @@ pub enum Then {
 pub enum Req {
 	Definition,
 	Hover { full: bool },
-	Format,
+	Format { size: usize, spaces: bool },      // how wide one level is, and what it is made of
 	Completion { seq: u64 },     // seq: the owner's number for it, so that an old answer can be told from the new one
 	Rename(String),              // the new name
 	Actions { end: (usize, usize) },      // for the text from the position to `end`
@@ -979,8 +979,8 @@ impl Lsp {
 			}
 			Req::Definition => s.request("textDocument/definition", at, Pending::Definition),
 			Req::Hover { full } => s.request("textDocument/hover", at, Pending::Hover { full }),
-			Req::Format => {
-				let p = json!({"textDocument": td, "options": {"tabSize": 4, "insertSpaces": true}});
+			Req::Format { size, spaces } => {
+				let p = json!({"textDocument": td, "options": {"tabSize": size, "insertSpaces": spaces}});
 				s.request("textDocument/formatting", p, Pending::Format { path: path.to_owned(), version: d.version });
 			}
 			Req::Rename(name) => {

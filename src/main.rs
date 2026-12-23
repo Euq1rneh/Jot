@@ -446,6 +446,7 @@ struct Jot {
 	cursorline : bool,			// highlight the caret's line
 	relative : bool,				// line numbers show the distance from the caret line
 	autoindent : bool,			// Enter keeps the indentation of the line above
+	indent : editor::Indent,	// set tabstop, shiftwidth, softtabstop, expandtab
 	autopair : bool,				// typing an opening bracket or quote also types the closing one
 	pairs : Vec<(char, char)>,	// which chars pair up
 	close : bool,				// flag to indicate if the app should try to close
@@ -1156,7 +1157,11 @@ impl Jot {
 			"splash" => self.splash_on,
 			"lsp" => self.lsp_on,
 			"lsplog" => self.lsp_log,
-			"autoindent" => self.autoindent,
+			"autoindent" | "ai" => self.autoindent,
+			"expandtab" | "et" => self.indent.expandtab,
+			"tabstop" | "ts" => return Some(format!("n{}", self.indent.tabstop)),
+			"shiftwidth" | "sw" => return Some(format!("n{}", self.indent.shiftwidth)),
+			"softtabstop" | "sts" => return Some(format!("n{}", self.indent.softtabstop)),
 			"autopair" => self.autopair,
 			"ignorecase" => self.ignore_case,
 			"smartcase" => self.smart_case,
@@ -1430,7 +1435,21 @@ impl Jot {
 	
 	fn set(&mut self, arg : &str) {
 		let arg = arg.trim();
-		let (name, value) = arg.split_once(' ').unwrap_or((arg, ""));
+		// as in Neovim, `ts=4 sw=4 et` sets several. "font My Font.ttf" and "syntax python rust" are one option
+		let alone = |w: &str| {
+			let name = w.trim_end_matches('?');
+			w.split_once('=').is_some_and(|(n, _)| config::TAKES_VALUE.contains(&n)) || config::FLAGS.contains(&name) || config::FLAGS.contains(&name.strip_prefix("no").unwrap_or(name))
+		};
+		if arg.contains(' ') && arg.split_whitespace().all(alone) {
+			for one in arg.split_whitespace() {
+				self.set(one);
+				if self.cmd.starts_with("E:") {
+					return;
+				}
+			}
+			return;
+		}
+		let (name, value) = arg.split_once('=').filter(|(n, _)| config::TAKES_VALUE.contains(n)).or_else(|| arg.split_once(' ')).unwrap_or((arg, ""));
 	
 		// vim-style `pairs+=<>`, `pairs-=<>`, `pairs&` (no spaces around the operator)
 		if name == "pairs&" {
@@ -1510,9 +1529,24 @@ impl Jot {
 			"swap" => self.set_interval("swap", value, SWAP_DEFAULT, SWAP_RANGE),
 			"noswap" => self.swap = None,
 			"swap?" => self.message_log(Message::SwapState),
-			"autoindent" => self.autoindent = true,
-			"noautoindent" => self.autoindent = false,
-			"autoindent?" => self.message_log(Message::AutoindentState),
+			"tabstop" | "ts" | "shiftwidth" | "sw" | "softtabstop" | "sts" => {
+				let i = &mut self.indent;
+				match (name, value.trim().parse::<isize>()) {
+					("tabstop" | "ts", Ok(n @ 1..=99)) => i.tabstop = n as usize,
+					("shiftwidth" | "sw", Ok(n @ 0..=99)) => i.shiftwidth = n as usize,
+					("softtabstop" | "sts", Ok(n @ -1..=99)) => i.softtabstop = n,
+					_ => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: name.to_owned() }),
+				}
+			}
+			"tabstop?" | "ts?" => self.cmd = format!("tabstop {}", self.indent.tabstop),
+			"shiftwidth?" | "sw?" => self.cmd = format!("shiftwidth {}", self.indent.shiftwidth),
+			"softtabstop?" | "sts?" => self.cmd = format!("softtabstop {}", self.indent.softtabstop),
+			"expandtab" | "et" => self.indent.expandtab = true,
+			"noexpandtab" | "noet" => self.indent.expandtab = false,
+			"expandtab?" | "et?" => self.cmd = if self.indent.expandtab { "expandtab" } else { "noexpandtab" }.to_owned(),
+			"autoindent" | "ai" => self.autoindent = true,
+			"noautoindent" | "noai" => self.autoindent = false,
+			"autoindent?" | "ai?" => self.message_log(Message::AutoindentState),
 			"autopair" => self.autopair = true,
 			"noautopair" => self.autopair = false,
 			"autopair?" => self.message_log(Message::AutopairState),
@@ -2727,7 +2761,7 @@ impl Jot {
 		if !self.lsp_on {
 			return self.error_log(Error::Lsp("it is off (set lsp)".to_owned()));
 		}
-		if matches!(req, lsp::Req::Format) && (self.ed.readonly || self.ed.buf.read_only()) {
+		if matches!(req, lsp::Req::Format { .. }) && (self.ed.readonly || self.ed.buf.read_only()) {
 			return self.error_log(Error::NotEditable);
 		}
 		self.lsp_flush();
@@ -3205,7 +3239,7 @@ impl Jot {
 			"def" | "definition" | "gd" => self.lsp_ask(lsp::Req::Definition),
 			"hover" => self.lsp_ask(lsp::Req::Hover { full: false }),
 			"hover!" => self.lsp_ask(lsp::Req::Hover { full: true }),
-			"fmt" | "format" => self.lsp_ask(lsp::Req::Format),
+			"fmt" | "format" => self.lsp_ask(lsp::Req::Format { size: self.indent.level(), spaces: self.indent.expandtab }),
 			"rename" | "rn" => self.rename_cmd(arg.trim()),
 			"action" | "ca" => self.action_cmd(),
 			"diag" => self.diag_list(),
@@ -3423,6 +3457,7 @@ fn new_jot() -> Jot {
 		relative: false,
 		relative_range: None,
 		autoindent: false,
+		indent: editor::Indent::default(),
 		autopair: false,
 		pairs: parse_pairs(DEFAULT_PAIRS).unwrap_or_default(),
 		close: false,

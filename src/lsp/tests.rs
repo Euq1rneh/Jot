@@ -183,10 +183,11 @@ fn what_a_server_says_becomes_events() {
 	assert!(l.request(Req::Definition, "/w/none.rs", (0, 0)).is_err());
 	l.request(Req::Definition, P, (0, 4)).unwrap();
 	l.request(Req::Hover { full: false }, P, (0, 4)).unwrap();
-	l.request(Req::Format, P, (0, 0)).unwrap();
+	l.request(Req::Format { size: 2, spaces: false }, P, (0, 0)).unwrap();
 	let m = sent(&out);
 	assert_eq!(m.iter().map(|m| m["method"].as_str().unwrap()).collect::<Vec<_>>(), ["textDocument/definition", "textDocument/hover", "textDocument/formatting"]);
 	assert_eq!(m[0]["params"]["position"], json!({"line": 0, "character": 4}));
+	assert_eq!(m[2]["params"]["options"], json!({"tabSize": 2, "insertSpaces": false}));
 	let (d, h, f) = (m[0]["id"].clone(), m[1]["id"].clone(), m[2]["id"].clone());
 	input.send(json!({"id": d, "result": [{"targetUri": "file:///w/b.rs", "targetRange": range(3, 0, 9, 0), "targetSelectionRange": range(4, 7, 4, 9)}]})).unwrap();
 	input.send(json!({"id": h, "result": {"contents": [{"language": "rust", "value": "fn x()"}, "docs"]}})).unwrap();

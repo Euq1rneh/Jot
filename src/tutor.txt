@@ -115,8 +115,18 @@ the first line
 the second line
 the third line
 
-Tab with nothing selected (or inside one line) just types a tab. :set autoindent makes Enter copy the
-indentation of the line you were on.
+Tab with nothing selected (or inside one line) goes to the next stop. Backspace in front of the text takes a whole
+level away. :set autoindent makes Enter keep the indentation of the line you were on.
+
+How wide a level is, and whether it is made of tabs or spaces, is set with the options of Neovim:
+	tabstop <n>       how wide a tab looks (short: ts), 4 at first
+	shiftwidth <n>    how wide one level is (short: sw). 0, the default, is the same as tabstop
+	expandtab         indent with spaces (short: et). :set noexpandtab, the default, indents with tabs
+	softtabstop <n>   what Tab and Backspace count as behind text (short: sts). 0, the default: Tab goes to the next tabstop and
+	                  Backspace takes one space. -1 is the same as shiftwidth
+For 2 spaces:   :set ts=2 et      in settings.lua, for every start:   jot.opt.tabstop = 2   jot.opt.expandtab = true
+They count for all files. The text that is there stays as it is, but a line that you indent or de-indent gets the tabs or
+spaces of these options, and so does the new line after Enter. :fmt tells them to the language server.
 
 COMMENTING AND MOVING LINES *commenting*
 Both work on the line the cursor is on, or on every line the selection touches. A selection stays, so you can press
@@ -223,13 +233,15 @@ SETTINGS *settings*
 
 8.1 The options *options*
 :set <name> turns something on, :set no<name> turns it off, :set <name>? tells you what it is now.
+A value goes behind a space or a =, and :set ts=4 sw=2 et sets several at once (then only with =).
 	syntax            colors code with the language packs ([section 7](*syntax*)); :set syntax python rust uses only those
 	lsp               follow files with language servers ([section 19](*lsp*)); :set nolsp turns them off. :set lsplog writes their messages to lsp.log
 	number            line numbers
 	relativenumber    distances from the cursor line (short: rnu). :set rnu 5 only shows 5 lines each way
 	cursorline        highlight the cursor's line (short: cul), color: :color cursorline
 	wrap              break long lines into rows (not for large files)
-	autoindent        Enter keeps the indentation
+	autoindent        Enter keeps the indentation (short: ai)
+	tabstop, shiftwidth, softtabstop, expandtab   how wide the indentation is, and tabs or spaces ([section 3](*indenting*))
 	scrolloff <n>     keeps n lines in view above and below the cursor (short: so). 0 is off, the default. A big number like 999
 	                  keeps the cursor in the middle. The wheel can still scroll away from the cursor
 	incsearch         search while you type; hlcount <n> highlights only n matches ([section 2](*find*))
@@ -251,7 +263,7 @@ The font of :set font is a file in Jot's fonts folder, and it does not have to b
 selections and wrapping follow the real width of every letter. A monospace font is still the best choice for code. With
 a proportional font:
 	- text lined up with spaces, and ASCII art, does not line up. Use tabs: a tab goes to the next tab stop, in any font.
-	  There is one every 4 spaces
+	  :set tabstop says how far apart those are
 	- the terminal gives every letter the same room, so its text looks unevenly spaced
 
 8.3 Ligatures *ligatures*
@@ -506,7 +518,7 @@ The program itself is found by its name in the lsp folder next to servers.lua (o
 19.2 Commands and problems *lsp-commands*
 	:def  (:gd)    go to the definition of the word at the cursor, in this file or another
 	:hover         what the server knows about it, in the command bar      :hover!   the whole text, in the [Output] buffer
-	:fmt           format the file (one Ctrl+Z undoes it)
+	:fmt           format the file (one Ctrl+Z undoes it). The server is told your indentation ([section 3](*indenting*)), but some only read their own file, like rustfmt.toml
 	:rename new    give the name at the cursor another one, everywhere it is used (:rn too)      :rename   alone puts the old name in the command bar, to change it
 	:action        list what the server can change at the cursor, or in the selection (:ca too): fixes for a problem, refactorings
 	:diag          list the problems of this file in the [Output] buffer   :dn  :dp   jump to the next / previous one

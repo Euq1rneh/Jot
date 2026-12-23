@@ -678,6 +678,33 @@ fn search_and_scroll_settings_are_read_and_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn indent_settings_are_read_shown_and_used(cx: &mut TestAppContext) {
+	let (view, cx) = open_words(cx);
+	for (set, ask, says) in [
+		("", "ts?", "tabstop 4"), ("ts=8", "tabstop?", "tabstop 8"), ("tabstop 2", "ts?", "tabstop 2"), ("ts=0", "ts?", "tabstop 2"),
+		("", "sw?", "shiftwidth 0"), ("sw=3", "shiftwidth?", "shiftwidth 3"), ("sts=-1", "softtabstop?", "softtabstop -1"), ("sts=x", "sts?", "softtabstop -1"),
+		("", "et?", "noexpandtab"), ("et", "expandtab?", "expandtab"), ("noet", "et?", "noexpandtab"), ("ai", "autoindent?", "autoindent"),
+		("ts=8 sw=4 et noai", "ts?", "tabstop 8"), ("", "sw?", "shiftwidth 4"), ("", "et?", "expandtab"), ("", "ai?", "noautoindent"),
+		("ts=0 sw=2", "sw?", "shiftwidth 4"),                 // it stops at the wrong one
+		("scrolloff=5", "so?", "scrolloff 5"),
+	] {
+		if !set.is_empty() {
+			run(&view, cx, &format!(":set {set}"));
+			assert_eq!(cmd(&view, cx).starts_with("E: "), set.starts_with("ts=0") || set.ends_with('x'), "{set}");
+		}
+		run(&view, cx, &format!(":set {ask}"));
+		assert_eq!(cmd(&view, cx), says, "after {set}");
+	}
+	let dir = dir_with("jot_indent_settings", &[("s.lua", "jot.opt.tabstop = 4\njot.opt.sw = 2\njot.opt.softtabstop = -1\njot.opt.expandtab = false\njot.opt.et = jot.opt.tabstop == 4 and not jot.opt.expandtab")]);
+	view.update(cx, |v, _| v.jot.source(&dir.join("s.lua")));
+	view.read_with(cx, |v, _| assert!(v.jot.indent == crate::editor::Indent { tabstop: 4, shiftwidth: 2, softtabstop: -1, expandtab: true }, "{}", v.jot.cmd));
+	run(&view, cx, ":1");
+	let before = text(&view, cx);
+	cx.simulate_keystrokes("alt-e tab");
+	assert_eq!(text(&view, cx), format!("  {before}"));
+}
+
+#[gpui::test]
 fn a_folder_is_browsed_with_the_keys_and_the_mouse(cx: &mut TestAppContext) {
 	let dir = dir_with("jot_folder_view_test", &[("one.txt", "1"), ("two.txt", "2")]);
 	fs::create_dir_all(dir.join("sub")).unwrap();
