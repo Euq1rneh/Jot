@@ -894,3 +894,96 @@ fn a_plugin_hears_of_changes_in_a_folder() {
 	j.run(":plugin a disable");
 	assert_eq!(j.plugins.watches.len(), 0);
 }
+
+// code of a configuration file
+fn jot_lua(j: &mut Jot, code: &str) {
+	config::run(&j.lua.clone(), "t.lua", code, &mut |what, a, b| j.host(what, a, b)).unwrap();
+}
+
+#[test]
+fn shortcuts_can_be_read() {
+	let mut j = jot_go("keymap", "if arg == 'all' then\n\
+			local all = {}\n\
+			for _, m in ipairs(jot.keymap()) do all[#all + 1] = m.key .. (m.fn and ' fn' or ' ' .. m.text) end\n\
+			return jot.show('keys', table.concat(all, '\\n'))\n\
+		end\n\
+		local m = jot.keymap(arg)\n\
+		if m and m.fn then m.fn() else jot.print(m and m.key .. ' ' .. m.text) end", &[]);
+	j.run(":map ctrl+k a :wa<CR>");
+	jot_lua(&mut j, "jot.map('f6', function() jot.print('from f6') end)");
+	for (arg, want) in [("Ctrl+S", "ctrl+s :w<CR>"), ("ctrl+k  a", "ctrl+k a :wa<CR>"), ("f6", "from f6"), ("f7", "nil")] {
+		j.run(&format!(":go {arg}"));
+		assert_eq!(j.cmd, want);
+	}
+	for bad in ["nokey", ""] {                          // "" is no key either, and not all of them
+		j.run(&format!(":go {bad}"));
+		assert!(j.cmd.starts_with(&format!("E: a/init.lua:7: '{bad}' is not a key")), "{}", j.cmd);
+	}
+	j.run(":unmap ctrl+s");
+	j.run(":go ctrl+s");
+	assert_eq!(j.cmd, "nil");
+	let count = j.keymap.len();
+	j.run(":go all");
+	let all = text(&j);
+	assert!(all.contains("\nf6 fn\n") && all.contains("\nctrl+k a :wa<CR>\n") && !all.contains("ctrl+s "), "{all}");
+	assert_eq!(all.trim_end().lines().count(), count + 1);
+}
+
+#[test]
+fn a_plugin_lists_the_buffers_and_goes_to_one() {
+	let mut j = jot_go("bufs", "local all = jot.bufs()\n\
+		if arg ~= '' then all[tonumber(arg)]:switch() return jot.print('now ' .. jot.buf():name()) end\n\
+		local names = {}\n\
+		for _, b in ipairs(all) do names[#names + 1] = b:name() .. (b.path and '' or '-') .. (b:changed() and '+' or '') .. (b.id == jot.buf().id and '*' or '') end\n\
+		jot.print(table.concat(names, ' '))", &[("one.txt", "one"), ("two.txt", "two")]);
+	jot_lua(&mut j, "jot.on('leave', function(b) left = b:name() end)\njot.on('close', function(b) closed = b:name() end)\n\
+		jot.command('seen', function() jot.print(left, closed) end)\n\
+		jot.command('stale', function() local b = jot.buf() jot.cmd('bd!') b:switch() end)");
+	for c in [":e one.txt", ":e two.txt", ":tutor"] {
+		j.run(c);
+	}
+	j.run(":b two.txt");
+	j.ed.insert("x");
+	(j.dirty, j.ed.changed) = (true, false);
+	j.run(":go");
+	let before = j.cmd.clone();
+	assert!(before.starts_with("one.txt two.txt+* ") && before.ends_with('-'), "{before}");
+	j.poll_plugins();
+	j.run(":go 1");
+	assert_eq!((j.cmd.as_str(), text(&j).as_str(), j.any_dirty()), ("now one.txt", "one", true));
+	j.poll_plugins();
+	j.run(":go 3");                                      // one without a file
+	assert!(j.cmd.starts_with("now ") && is_page(&j.filename), "{}", j.cmd);
+	j.run(":go 2");
+	assert_eq!(text(&j), "xtwo");                        // with its changes
+	j.run(":go 1");
+	j.run(":stale");
+	assert!(j.cmd.ends_with("this buffer is closed"), "{}", j.cmd);
+	for _ in 0..5 {
+		j.poll_plugins();
+	}
+	j.run(":seen");
+	assert!(j.cmd.ends_with(" one.txt"), "{}", j.cmd);
+}
+
+// the example of the tutor, and a terminal that is a buffer
+#[test]
+fn the_unsaved_command_of_the_tutor_works() {
+	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let start = tutor.find("\tjot.command(\"unsaved\"").unwrap();
+	let end = start + tutor[start..].find("\n\tend)\n").unwrap() + 6;
+	let mut j = jot_go("unsaved", "jot.bufs()[1]:switch() jot.print(#jot.bufs(), jot.buf():name())", &[("one.txt", "one"), ("two.txt", "two")]);
+	jot_lua(&mut j, &tutor[start..end]);
+	j.run(":e one.txt");
+	j.run(":unsaved");
+	assert_eq!(j.cmd, "everything is saved");
+	j.ed.insert("x");
+	(j.dirty, j.ed.changed) = (true, false);
+	j.run(":e two.txt");
+	j.run(":unsaved");
+	assert_eq!(text(&j), "xone");
+	j.run(":bd!");
+	j.run(":term full");
+	j.run(":go");
+	assert_eq!((j.cmd.as_str(), text(&j).as_str()), ("2 two.txt", "two"));
+}

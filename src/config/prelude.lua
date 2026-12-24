@@ -117,6 +117,19 @@ function jot.unmap(key)
 	call("unmap", key)
 end
 
+-- The shortcuts, or only the one of `key` (nil when it has none). Each is a table: key = "ctrl+s", written as jot.map takes
+-- it, and text = ":w<CR>", or fn, the function that it runs (nvim_get_keymap and maparg in Neovim).
+function jot.keymap(key)
+	if key ~= nil and type(key) ~= "string" then error('usage: jot.keymap(), or jot.keymap("ctrl+q")', 2) end
+	local list = {}
+	for k, text in ask("keymap", key, key and "one"):gmatch("([^\0]*)\0([^\0]*)\0") do
+		local f = keys[math.tointeger(text:match("^<function (%d+)>$"))]
+		list[#list + 1] = { key = k, text = not f and text or nil, fn = f and f.fn }
+	end
+	if key then return list[1] end
+	return list
+end
+
 function jot.source(file)
 	if type(file) ~= "string" then error('usage: jot.source("colors.lua")', 2) end
 	call("source", file)
@@ -203,6 +216,14 @@ function Buf:changed()                    -- is there something in it that is no
 	return ask("buf changed", place("buf:changed()", self)) ~= ""
 end
 
+function Buf:name()                       -- as :ls and the tabs show it, also for a buffer without a file
+	return (ask("buf name", place("buf:name()", self)))
+end
+
+function Buf:switch()                     -- show it, like :b
+	ask("buf switch", place("buf:switch()", self), chain())
+end
+
 function Buf:lines(from, to)
 	from = from or 1
 	local at = place("buf:lines(from, to)", self, from, to or from)
@@ -261,6 +282,13 @@ end
 
 function jot.buf()
 	return buffer(ask("buf"):match("(%d+) (.*)"))
+end
+
+-- all of them, in the order of :ls
+function jot.bufs()
+	local list = {}
+	for id, path in ask("bufs"):gmatch("(%d+)\0([^\0]*)\0") do list[#list + 1] = buffer(id, path) end
+	return list
 end
 
 -- like :e, and gives the buffer

@@ -592,10 +592,13 @@ Names without local belong to that plugin only. Code that runs for 2 seconds wit
 These work in a plugin and in your own files:
 	jot.command(name, fn)            a command of your own; fn gets what is typed after its name
 	jot.map(key, fn)                 a function in place of a command
+	jot.keymap()                     the shortcuts, a table for each: key ("ctrl+s") and text (":w<CR>"), or fn when it runs a function
+	jot.keymap("ctrl+s")             only this one, or nil when the key has no shortcut
 	jot.print(text)                  a message in the command bar
 	jot.show(title, text)            a longer text, in the [Output] buffer
 	jot.ask  jot.run  jot.sleep      a question, a program, a pause: [section 20.4](*plugin-run*)
 	jot.buf()                        the buffer you are in: [section 20.5](*plugin-text*)
+	jot.bufs()                       a table with all buffers, in the order of :ls
 	jot.open(path, line, col)        opens a file like :e, at a place if you name one, and gives its buffer
 	jot.on(event, fn)                runs a function when a file is opened or saved, for example: [section 20.6](*plugin-events*)
 	jot.watch(path, fn)              runs a function when a folder or a file changes on the disk: [section 20.6](*plugin-events*)
@@ -627,6 +630,8 @@ With wait, Jot stands still for a program, as Neovim does for vim.system(...):wa
 With local buf = jot.buf() a plugin reads and changes the text. Lines and columns start at 1. A column counts bytes, like string.sub does, and a place is in front of its character.
 	buf.path                         its file, or nil
 	buf.id                           tells two buffers apart
+	buf:name()                       its name in :ls, also when it has no file, like a terminal
+	buf:switch()                     goes to this buffer, like :b
 	buf:changed()                    true when something in it is not saved
 	buf:count()                      how many lines (a text that ends with a line ending has an empty last one)
 	buf:line(n)                      a line, or nil after the last one
@@ -648,6 +653,13 @@ Each change is one Ctrl+Z. The buffer stays the same one while you go to another
 		local lines = buf:lines(from, to)
 		table.sort(lines)
 		buf:set_lines(from, to, lines)
+	end)
+jot.bufs() gives all buffers. This goes to the first one that is not saved:
+	jot.command("unsaved", function()
+		for _, buf in ipairs(jot.bufs()) do
+			if buf:changed() then return buf:switch() end
+		end
+		jot.print("everything is saved")
 	end)
 
 20.6 Events *plugin-events*

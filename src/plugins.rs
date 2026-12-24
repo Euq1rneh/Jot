@@ -17,7 +17,7 @@ use mlua::IntoLuaMulti;
 
 use crate::buffer::Buffer;
 use crate::disk::Disk;
-use crate::{Error, Jot, Message, Mode, NO_NAME, PLUGINS_DIR_NAME, SETTINGS_FILE, SHELL_MAX, config, file_name_of, is_page, path_key};
+use crate::{Error, Jot, Message, Mode, NO_NAME, PLUGINS_DIR_NAME, SETTINGS_FILE, SHELL_MAX, config, file_name_of, is_page, key_label, parse_key, path_key};
 
 mod frozen;
 mod fuzzy;
@@ -516,6 +516,10 @@ impl Jot {
 			if from <= to { Ok(from..to) } else { Err("the end is in front of the start".to_owned()) }
 		};
 		match what {
+			"name" => return Ok(match i {
+				Some(i) => self.doc_name(i),
+				None => self.plugins.closed.iter().find(|d| d.id.to_string() == id).map_or_else(String::new, |d| file_name_of(Path::new(&d.filename))),
+			}),
 			"changed" => return Ok(if i.is_some_and(|i| self.doc_dirty(i)) { "yes" } else { "" }.to_owned()),
 			"count" => return Ok(b.len_lines().to_string()),
 			"lines" => {
@@ -533,6 +537,10 @@ impl Jot {
 		}
 		let i = i.ok_or("this buffer is closed")?;           // from here on it is changed
 		match what {
+			"switch" => {
+				self.caused_by(text, |j| j.switch_to(i));
+				return Ok(String::new());
+			}
 			"go" => {
 				let idx = position(b, n[0], n[1]);
 				if i == self.cur { &mut self.ed } else { &mut self.docs[i].as_mut().expect("as above").ed }.jump_to(idx);
@@ -686,6 +694,15 @@ impl Jot {
 				return self.wait_for_windows(n, ids);
 			}
 			"buf" => return give(Ok(format!("{} {}", self.edit_id, self.doc_file(self.cur).unwrap_or_default()))),
+			"bufs" => return give(Ok((0..self.docs.len()).map(|i| format!("{}\0{}\0", self.doc_id(i), self.doc_file(i).unwrap_or_default())).collect())),
+			"keymap" => {
+				let key = parse_key(a);
+				if key.is_none() && !b.is_empty() {
+					return Some(format!("'{a}' is not a key, write it like ctrl+s, alt+shift+f, f5 or ctrl+k a"));
+				}
+				let wanted = self.keymap.iter().filter(|k| key.as_ref().is_none_or(|key| k.0 == *key));
+				return give(Ok(wanted.map(|(k, text)| format!("{}\0{text}\0", key_label(k))).collect()));
+			}
 			"read" => return give(self.read_file(a)),
 			"list" => return give(self.list_folder(a)),
 			"write" => {
