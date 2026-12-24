@@ -112,8 +112,10 @@ pub struct Plugins {
 	questions: VecDeque<Question>,           // not asked yet
 	asking: Option<Question>,                // in the command bar now
 	answers: Vec<(i64, Option<String>)>,
-	candidates: Option<(String, String)>,    // what `complete` has just given: "dir", "file", or "list" and the texts
-	note: Option<String>,                    // what a plugin had to say while a command was being typed
+	candidates: Option<(String, String)>,    // what `complete` has just given: "dir", "file", or "list" and the texts; "popup " in front: not in the status bar
+	in_popup: bool,                          // it had that
+	pub popup: Option<(String, Vec<String>)>,        // for the list over the text, which the window opens: what stays in front, and the texts
+	pub note: Option<String>,                    // what a plugin had to say while a command was being typed
 }
 
 impl Default for Plugins {
@@ -124,7 +126,7 @@ impl Default for Plugins {
 			reader: Disk::default(), shown_tx, shown_rx,
 			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
 			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), watches: Watches::default(), sleeping: Vec::new(),
-			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, note: None,
+			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, in_popup: false, popup: None, note: None,
 		}
 	}
 }
@@ -351,7 +353,9 @@ impl Jot {
 
 	fn run_lua(&mut self, args: impl IntoLuaMulti) {
 		if let Some((owner, e)) = self.lua_error(args) {
+			let typed = self.typed();
 			self.cmd = self.plugin_failed(&owner, &e);
+			self.keep_typed(typed);
 		}
 	}
 
@@ -669,10 +673,10 @@ impl Jot {
 		}
 	}
 
-	// Tab in an answer, or behind a command of a plugin: what stays in front, and all that can come after it. The list
-	// picks those that fit. A path is all that was typed, as in :e; other texts are its last word, but in an answer all of
+	// Tab in an answer, or behind a command of a plugin: what stays in front, and all that can come after it, also
+	// what does not fit. A path is all that was typed, as in :e; other texts are its last word, but in an answer all of
 	// it. None: something else is typed there.
-	pub fn plugin_completion(&mut self) -> Option<(String, Vec<String>)> {
+	fn plugin_completion(&mut self) -> Option<(String, Vec<String>)> {
 		let cmd = self.cmd.clone();
 		let at = if self.question().is_some() { 0 } else { cmd.find(' ')? + 1 };
 		let (head, line) = cmd.split_at(at);
@@ -682,16 +686,30 @@ impl Jot {
 		Some(self.ask_candidates(head, line).unwrap_or_default())
 	}
 
+	// the same as build_hits; false: it is not about a plugin
+	pub fn plugin_hits_here(&mut self) -> bool {
+		let Some((head, mut texts)) = self.plugin_completion() else { return false };
+		if self.plugins.in_popup {
+			self.plugins.popup = Some((head, texts));
+			return true;
+		}
+		let typed = self.cmd[head.len()..].to_lowercase();
+		texts.retain(|t| t.to_lowercase().starts_with(&typed));
+		(self.head, self.hits) = (head, texts);
+		true
+	}
+
 	// `head` is the command with its space, `line` what comes after it
 	fn ask_candidates(&mut self, head: &str, line: &str) -> Option<(String, Vec<String>)> {
 		let word_at = if head.is_empty() { 0 } else { line.trim_end_matches(|c: char| !c.is_whitespace()).len() };
 		let (before, word) = line.split_at(word_at);
-		self.plugins.candidates = None;
+		(self.plugins.candidates, self.plugins.in_popup) = (None, false);
 		match self.plugins.asking.as_ref().map(|q| q.n) {
 			Some(n) => self.run_behind_bar(("complete", n, word, line)),
 			None => self.run_behind_bar(("complete", head.trim_start_matches(':').trim_end(), word, line)),
 		}
 		let (kind, texts) = self.plugins.candidates.take()?;
+		let kind = kind.strip_prefix("popup ").inspect(|_| self.plugins.in_popup = true).unwrap_or(&kind);
 		if kind != "list" {
 			return self.path_hits(head, line, kind == "dir");
 		}
@@ -805,7 +823,11 @@ impl Jot {
 				}
 			}
 			"candidates" => self.plugins.candidates = Some((a.to_owned(), b.to_owned())),
-			"print" => self.cmd = a.to_owned(),
+			"print" => {
+				let typed = self.typed();
+				self.cmd = a.to_owned();
+				self.keep_typed(typed);
+			}
 			"show" => {
 				self.panel.focus = false;
 				self.open_output(a);

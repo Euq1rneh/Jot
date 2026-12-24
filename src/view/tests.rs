@@ -821,7 +821,7 @@ fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_list_completes_an_answer_and_a_command_of_a_plugin(cx: &mut TestAppContext) {
 	let mut j = new_jot();
-	let code = "local how = { complete = { 'one-a', 'One b', 'two' } } jot.map('f7', function() jot.print(jot.ask('Name: ', '', how)) end) jot.command('say', function(arg) jot.print('said ' .. arg) end, how)";
+	let code = "local how = { complete = { 'one-a', 'One b', 'two' }, popup = true } jot.map('f7', function() jot.print(jot.ask('Name: ', '', how)) end) jot.command('say', function(arg) jot.print('said ' .. arg) end, how)";
 	crate::config::run(&j.lua.clone(), "t.lua", code, &mut |what, a, b| j.host(what, a, b)).unwrap();
 	j.config_dir = dir_with("jot_ask_tab", &[("some.txt", "")]);
 	let (view, cx) = open_test(cx, j);
@@ -852,6 +852,36 @@ fn the_list_completes_an_answer_and_a_command_of_a_plugin(cx: &mut TestAppContex
 	assert!(open(cx));
 	cx.simulate_keystrokes("tab enter");
 	assert_eq!(cmd(&view, cx), "said x one-a");
+}
+
+#[gpui::test]
+fn the_status_bar_completes_an_answer_of_a_plugin(cx: &mut TestAppContext) {
+	let mut j = new_jot();
+	let code = "jot.map('f7', function() jot.print(jot.ask('Name: ', '', { complete = { 'one', 'Only', 'two' } })) end) jot.map('f8', function() jot.ask('Path: ', 'e so') end) jot.map('f6', function() jot.ask('Dir: ', 'fo', { complete = 'dir' }) end)";
+	crate::config::run(&j.lua.clone(), "t.lua", code, &mut |what, a, b| j.host(what, a, b)).unwrap();
+	j.config_dir = dir_with("jot_ask_status", &[("some.txt", "")]);
+	fs::create_dir_all(j.config_dir.join("folder/sub")).unwrap();
+	fs::create_dir_all(j.config_dir.join("folder/two")).unwrap();
+	j.work_dir = j.config_dir.to_string_lossy().into_owned();
+	let (view, cx) = open_test(cx, j);
+	let shown = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| (v.jot.show_hits, v.jot.hits.len(), v.bar.completing()));
+	cx.simulate_keystrokes("f7");
+	cx.simulate_input("o");
+	cx.simulate_keystrokes("tab tab");
+	assert_eq!((cmd(&view, cx).as_str(), shown(cx)), ("Only", (true, 2, false)));
+	cx.simulate_keystrokes("shift-tab");
+	assert_eq!(cmd(&view, cx), "one");
+	cx.simulate_keystrokes("backspace backspace backspace");
+	assert_eq!(shown(cx), (false, 0, false));
+	cx.simulate_input("t");
+	cx.simulate_keystrokes("tab enter");
+	assert_eq!(cmd(&view, cx), "two");
+	cx.simulate_keystrokes("f8 tab");                      // an answer is not a command
+	assert_eq!((cmd(&view, cx).as_str(), shown(cx)), ("e so", (false, 0, false)));
+	cx.simulate_keystrokes("escape f6 tab");               // the only folder: the next Tab goes on inside of it
+	assert_eq!((cmd(&view, cx).as_str(), shown(cx)), ("folder/", (true, 2, false)));
+	cx.simulate_keystrokes("tab");
+	assert_eq!(cmd(&view, cx), "folder/sub/");
 }
 
 // Jot with one plugin
@@ -1580,4 +1610,45 @@ fn the_note_of_the_tutor_works(cx: &mut TestAppContext) {
 	cx.simulate_input("!");
 	cx.simulate_keystrokes("ctrl-enter");
 	assert_eq!(text(&view, cx), "T!\n\na\nb\n");
+}
+
+#[gpui::test]
+fn a_message_is_never_text_to_edit(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, new_jot());
+	let mode = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.mode);
+	cx.simulate_keystrokes("alt-c");
+	cx.simulate_input("foo");
+	cx.simulate_keystrokes("enter");                                       // no ":", so the error comes from the bar itself
+	let error = cmd(&view, cx);
+	assert!(error.starts_with("E: ") && mode(cx) == Mode::Edit, "{error}");
+	cx.simulate_input("x");
+	cx.simulate_keystrokes("backspace");
+	assert_eq!((cmd(&view, cx), text(&view, cx).as_str()), (error, ""));
+	cx.simulate_keystrokes("alt-c");
+	assert_eq!(cmd(&view, cx), "");
+	// what comes while a command is typed waits until command mode is left, whoever says it
+	cx.simulate_input(":e so");
+	let (tx, rx) = std::sync::mpsc::channel();
+	let folder = dir_with("jot_view_message", &[("a.txt", "a")]);
+	view.update(cx, |v, cx| { v.jot.inbox = Some(rx); cx.notify(); });
+	tx.send(vec![folder.join("a.txt").display().to_string()]).unwrap();
+	view.update(cx, |_, cx| cx.notify());
+	cx.run_until_parked();
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), (":e so", "a"));
+	cx.simulate_keystrokes("alt-e");
+	assert!(cmd(&view, cx).contains("a.txt"), "{}", cmd(&view, cx));
+	cx.simulate_keystrokes("alt-c");
+	cx.simulate_input(":e");
+	for says in ["f3", "print", "fail"] {
+		match says {
+			"f3" => cx.simulate_keystrokes("f3"),                          // there is no pattern yet
+			"print" => view.update(cx, |v, _| assert_eq!(v.jot.plugin_host("print", "hello", ""), None)),
+			_ => view.update(cx, |v, _| v.jot.call_lua(("no such call", 1))),
+		}
+		assert_eq!((cmd(&view, cx).as_str(), mode(cx) == Mode::Command), (":e", true), "{says}");
+		cx.simulate_keystrokes("alt-e");
+		assert!(!cmd(&view, cx).is_empty(), "{says}");
+		cx.simulate_keystrokes("alt-c");
+		cx.simulate_input(":e");
+	}
 }

@@ -264,10 +264,14 @@ impl Jot {
 			self.cmd_edited();          // with nothing typed the text goes back to where it was
 		} else if self.search_job.is_some() {
 			self.cancel_search();
+			let typed = self.typed();
 			self.message_log(Message::SearchCancelled);
+			self.keep_typed(typed);
 		} else if self.shell_job.is_some() {
 			self.cancel_shell();
+			let typed = self.typed();
 			self.cmd = "command stopped".to_owned();
+			self.keep_typed(typed);
 		} else if in_text && (self.ed.close_completion() || self.ed.end_snippet()) {
 			// the first Esc closes the completion list, the next one gives up the placeholders
 		} else if in_text && !self.ed.extra.is_empty() {
@@ -330,6 +334,7 @@ impl JotView {
 				j.take_requests();
 				j.poll_save(true);
 				if j.any_dirty() && !j.close {
+					j.set_mode(Mode::Edit);          // the message must be seen now, also when a command is being typed
 					j.message_log(Message::UnsavedProgress);
 				} else {
 					j.close = true;
@@ -375,6 +380,7 @@ impl JotView {
 			j.dirty = false;            // edits to a page are never worth a warning, a swap file or an autosave
 			j.swap_stale = false;
 		}
+		let typed = j.typed();
 		let frozen = j.frozen();             // then nothing but terminals goes on
 		if !frozen {
 			j.open_incoming();
@@ -394,6 +400,7 @@ impl JotView {
 		if !frozen {
 			j.poll_lsp(&self.wake);
 		}
+		j.keep_typed(typed);
 		j.poll_plugins();
 		self.type_ahead(cx);
 		let j = &mut self.jot;
@@ -651,7 +658,9 @@ impl JotView {
 		}
 		// F3 repeats the search (n), Shift+F3 reverses it (N)
 		if key == "f3" && window.is_none() && !m.control && !m.alt && !m.platform {
+			let typed = j.typed();
 			j.search_again(!m.shift);
+			j.keep_typed(typed);
 			return true;
 		}
 		// the shortcuts of :map (they win over the built-in ones)
@@ -687,9 +696,7 @@ impl JotView {
 				"enter" => { j.enter(); return true; }
 				"up" | "down" if plain && j.question().is_some() => return true,
 				"tab" if plain => {
-					if !self.plugin_list() {
-						self.jot.complete(!m.shift);
-					}
+					self.complete(!m.shift);
 					return true;
 				}
 				"up" | "down" if plain => {
@@ -747,7 +754,7 @@ impl JotView {
 				self.jot.cmd_edited();
 			}
 			if asked {
-				self.plugin_list();
+				self.complete(true);
 			}
 		} else if let Some(t) = self.jot.term() {
 			match ev {
@@ -765,10 +772,10 @@ impl JotView {
 		}
 	}
 
-	// The list of the text, with what a plugin offers. False: no plugin has a say in what is typed. The answer to a question
-	// without completion has an empty list.
-	fn plugin_list(&mut self) -> bool {
-		let Some((head, texts)) = self.jot.plugin_completion() else { return false };
+	// Tab in the command bar: the next one of the status bar, or the list of the text when a plugin wants that
+	fn complete(&mut self, forward: bool) {
+		self.jot.complete(forward);
+		let Some((head, texts)) = self.jot.plugins.popup.take() else { return };
 		self.sync_bar();
 		self.bar.popup_colors = self.jot.theme.popup;
 		self.bar.open_texts(texts, head.chars().count());
@@ -777,7 +784,6 @@ impl JotView {
 			self.jot.hist_pos = None;
 			self.jot.cmd_edited();
 		}
-		true
 	}
 
 	fn after_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {

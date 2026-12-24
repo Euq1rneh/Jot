@@ -471,6 +471,8 @@ They work while a program runs in the terminal too, so the program does not get 
 COMMAND HISTORY *history*
 In the command bar the Up and Down arrows walk through the commands you ran before. Down past the
 newest brings back what you had typed. The history lasts until you close Jot.
+Errors and other messages are shown in the same place, but they cannot be edited: going to command
+mode clears them. One that comes while you type a command is shown when you leave command mode.
 
 LARGE FILES *large-files*
 Files of 64 MiB or more are not loaded: Jot maps them and reads what is on screen, so they open
@@ -641,9 +643,9 @@ With wait, Jot stands still for a program, as Neovim does for vim.system(...):wa
 
 20.5 Reading and changing the text *plugin-text*
 With local buf = jot.buf() a plugin reads and changes the text. Lines and columns start at 1. A column counts bytes, like string.sub does, and a place is in front of its character.
-	buf.path                         its file, or nil
+	buf.path                         the full path of its file, always with /, or nil
 	buf.id                           tells two buffers apart
-	buf:name()                       its name in :ls, also when it has no file, like a terminal
+	buf:name()                       its name in :ls: the file without its folder, or what a buffer without a file is called, like a terminal
 	buf:switch()                     goes to this buffer, like :b
 	buf:changed()                    true when something in it is not saved
 	buf:count()                      how many lines (a text that ends with a line ending has an empty last one)
@@ -676,15 +678,39 @@ jot.bufs() gives all buffers. This goes to the first one that is not saved:
 	end)
 
 20.6 Events *plugin-events*
-jot.on(event, fn) runs fn when something happens. fn gets the buffer it is about, except for "dirchanged". Only buffers with a file count.
-	"open"           a file was opened, or read again with :e
-	"presave"        before a :w, :wq, :wa or :wqa writes the file: the text can still be changed
-	"save"           after that, and after an autosave
-	"enter"          you came to a buffer
-	"leave"          you go to another buffer, which is not shown yet: jot.buf() and jot.cmd("w") are still about the old one
-	"close"          a buffer is closed (it gets no "leave"); its text can still be read, but not changed
-	"dirchanged"     the working folder is another one; fn gets the new folder, a text
-	"quit"           Jot closes, after a "close" for each buffer; here buf.path can be nil
+jot.on(event, fn) runs fn when something happens. fn gets one argument: the buffer it is about, or the new folder at "dirchanged". Only buffers with a file count: not the tutor, a terminal, a folder or a buffer without a name.
+What the buffer tells you, here for src/main.rs in C:/work:
+	buf.path                         "C:/work/src/main.rs", the full path, always with /
+	buf:name()                       "main.rs", only the name
+	buf:text(), buf:changed(), ...   everything in [section 20.5](*plugin-text*)
+In short:
+	event          when                                fn gets
+	"open"         a file was opened                   its buffer
+	"enter"        you came to a buffer                that buffer
+	"leave"        you go to another buffer            the old buffer
+	"presave"      a file is about to be saved         its buffer, the text can still be changed
+	"save"         a file was saved                    its buffer
+	"close"        a buffer was closed                 that buffer, only to read
+	"dirchanged"   the working folder is another one   the new folder, a text
+	"quit"         Jot closes                          the buffer you are in, its path can be nil
+
+"open": also when :e! reads the file again, when :recover brings it back, and for a new name that is not on the disk yet. Going to a file that is open already is only an "enter". jot.buf() is the new buffer.
+"enter": after "open", and each time you come back. Also when the buffer you are in gets another path: its first :w name, or a jot.rename.
+"leave": the other buffer is not shown yet, so jot.buf() and jot.cmd("w") are still about the old one.
+"presave": before :w, :wq, :wa or :wqa writes the file, with :wa once for each changed file. buf.path is the file it goes to, also at the first :w name. Not before an autosave.
+"save": after that, and after an autosave. :w with another name, which saves a copy, gives neither "presave" nor "save".
+"close": after :q, :bd or :wq, and once for each open buffer when Jot closes.
+	- buf.path, buf:name() and buf:text() still work. Changing the text is an error after :q or :bd, and too late when Jot closes.
+	- buf:changed() is false after :q! or :bd!, also when changes were thrown away.
+	- After :q or :bd the buffer is not in jot.bufs() any more, and jot.buf() is the next one. When Jot closes, all of them are still in jot.bufs().
+	- There is no "leave" before it. An "enter" for the next buffer follows, but not when that one has no file, as after the last file.
+"dirchanged": after :cd, for example. fn gets the full path, like "C:/work/src". Not for the folder that Jot starts in.
+"quit": once, after the "close" of each buffer. buf.path is nil when the buffer you are in has no file.
+This shows which file was closed:
+	jot.on("close", function(buf)
+		jot.print("closed " .. buf.path)
+	end)
+
 What a function does is not reported to that function again: it can save without going round in circles. This saves a file when you leave it:
 	jot.on("leave", function(buf)
 		if buf:changed() then jot.cmd("w") end
@@ -699,7 +725,7 @@ At "presave", Jot waits for a program that is run with wait. This formats the te
 		buf:replace(1, 1, buf:count(), #buf:line(buf:count()) + 1, r.out)
 		buf:go(line, col)
 	end)
-When the function fails, the program takes too long or you press Ctrl+C, the text is saved as it is, and the command bar says why. What comes after a jot.sleep, a jot.ask or a jot.run without wait runs after the save. An autosave does not ask these functions, so the text never moves while you type. :w with another name, which saves a copy, does not either.
+When the function fails, the program takes too long or you press Ctrl+C, the text is saved as it is, and the command bar says why. What comes after a jot.sleep, a jot.ask or a jot.run without wait runs after the save. An autosave does not ask these functions, so the text never moves while you type.
 
 When you close Jot, it does not wait for a plugin unless the plugin asks for it with wait: the code after a jot.run without wait, a jot.sleep or a jot.ask is not run any more. As in Neovim, "close" comes for each open buffer then, and after them "quit" (VimLeavePre) comes once. Neither comes when Jot stays open because of unsaved changes. At "close", after a jot.sleep, a jot.ask or a jot.run without wait the text is gone. This saves a file in Git before Jot closes:
 	jot.on("quit", function(buf)
@@ -876,7 +902,7 @@ This lists what is still to do in the project:
 	end)
 
 20.13 Completing with Tab *plugin-complete*
-A plugin can say what Tab fills in while you answer its question, and after its commands. Tab or Ctrl+Space opens the same list as in the text ([section 19.3](*lsp-completion*)): Up and Down choose, Enter or Tab insert, Esc closes it, and typing narrows it. When only one fits, it is filled in at once. After a folder, Tab again shows what is in it.
+A plugin can say what Tab fills in while you answer its question, and after its commands. It works as in :e and :cd: Tab goes to the next one, Shift+Tab to the previous one, and the status bar lists them.
 	jot.ask("Folder: ", jot.cwd(), { complete = "dir" })
 	jot.command("fruit", function(arg) jot.print(arg) end, { complete = { "apple", "pear" } })
 complete can be:
@@ -884,14 +910,17 @@ complete can be:
 	"file"                           folders and files
 	{ "apple", "pear" }              these texts
 	function(word, line) ... end     gives a table of texts. word is what is completed, line is all that is typed there
+With popup = true they are in the same list as in the text ([section 19.3](*lsp-completion*)), and not in the status bar:
+	jot.ask("Folder: ", jot.cwd(), { complete = "dir", popup = true })
+Tab or Ctrl+Space opens it, Up and Down choose, Enter or Tab insert, Esc closes it, and typing narrows it. When only one fits, it is filled in at once. After a folder, Tab again shows what is in it.
 Jot knows nothing about these texts: any plugin can put its own there. It shows only those that start with what is typed, in capitals or not. After a command a text of a table is one word, so :fruit apple p gives :fruit apple pear. In a question it is the whole answer, and so is a path in both.
-The function runs each time the list is opened, so it has to be quick, and it cannot wait: no jot.run without wait, jot.ask or jot.sleep. This completes the names of the open buffers:
+The function runs at each Tab that has to look again, so it has to be quick, and it cannot wait: no jot.run without wait, jot.ask or jot.sleep. This completes the names of the open buffers:
 	jot.command("go", function(name) jot.cmd("b " .. name) end, { complete = function()
 		local names = {}
 		for i, buf in ipairs(jot.bufs()) do names[i] = buf:name() end
 		return names
 	end })
-In Neovim these are completion in vim.ui.input and complete in nvim_create_user_command.
+In Neovim these are completion in vim.ui.input and complete in nvim_create_user_command. There the user chooses between the two places for all commands, with pum in wildoptions; here each plugin does.
 
 20.14 Writing a help page *plugin-help*
 The help page of a plugin is a text file in its folder doc, with the name of the plugin, as in Neovim: plugins/hello/doc/hello.txt. Then :help hello opens it. It cannot be saved there, like this page. Open the file itself with :e to write it, and type :e in the help page to see what you changed.

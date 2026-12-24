@@ -891,6 +891,9 @@ impl Jot {
 		self.hits.clear();
 		self.hit_i = None;
 		self.wild_start = 0;
+		if self.plugin_hits_here() {
+			return;
+		}
 
 		let cmd = self.cmd.clone();                     // a copy, so we don't fight the borrow checker
 		let Some(sp) = cmd.find(' ') else { return; };  // no space yet: still typing the command name
@@ -1355,6 +1358,22 @@ impl Jot {
 		self.show_ls = false;
 	}
 	
+	// The text of the command bar in command mode, for keep_typed. Ask for it before something that may show a message.
+	fn typed(&self) -> Option<String> {
+		(self.mode == Mode::Command).then(|| self.cmd.clone())
+	}
+
+	// In command mode the bar holds what the user types, never a message: that would be text to edit. What was typed comes
+	// back, and the message is shown when command mode is left (poll_plugins).
+	fn keep_typed(&mut self, typed: Option<String>) {
+		if let Some(typed) = typed.filter(|t| self.mode == Mode::Command && self.cmd != *t) {
+			let said = std::mem::replace(&mut self.cmd, typed);
+			if !said.is_empty() {
+				self.plugins.note = Some(said);
+			}
+		}
+	}
+
 	// Allows setting caret to block or the simple line
 	fn set_caret(&mut self, value : &str) {
 		match value.trim() {
@@ -3254,6 +3273,7 @@ impl Jot {
 		}
 
 		let Some(rest) = line.strip_prefix(':') else {
+			self.set_mode(Mode::Edit);             // else the error would be text to edit
 			self.error_log(Error::NotACommand);
 			return;
 		};
