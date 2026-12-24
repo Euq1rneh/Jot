@@ -61,6 +61,17 @@ pub enum TitlePos {
 	Right,
 }
 
+impl TitlePos {
+	fn new(name: &str) -> Option<Self> {
+		match name {
+			"left" => Some(Self::Left),
+			"center" => Some(Self::Center),
+			"right" => Some(Self::Right),
+			_ => None,
+		}
+	}
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
 	Left,
@@ -81,9 +92,13 @@ pub struct Win {
 	wish: Wish,
 	pub title: String,
 	pub title_pos: TitlePos,
+	pub footer: String,          // the same in the lower line of the frame
+	pub footer_pos: TitlePos,
 	pub border: Option<Border>,  // None: the one of :set winborder
 	pub colors: [Option<Rgba>; 5],       // in the order of COLORS; None: the one of the theme
-	pub input: bool,             // one line to type in
+	pub input: bool,             // a line to type in
+	pub multiline: bool,         // ... or a box for a longer text; `input` is set too
+	chosen: bool,                // of the windows of its call, this one was given the keyboard (w:focus, a click)
 	gap: usize,                  // empty rows between two lines, which the plugin does not have to count
 	pub ed: Editor,
 	pub selected: Option<usize>, // the highlighted line, from 0
@@ -231,6 +246,10 @@ impl Win {
 		self.replace(&text.replace('\n', &"\n".repeat(self.step())));
 	}
 
+	fn set_input(&mut self, text: &str) {
+		self.set(&if self.multiline { text.replace("\r\n", "\n") } else { one_line(text) });
+	}
+
 	fn replace(&mut self, text: &str) {
 		if self.all_text() == text {
 			return;
@@ -318,6 +337,10 @@ impl Win {
 	}
 }
 
+fn one_line(s: &str) -> String {
+	s.replace(['\n', '\r'], " ")
+}
+
 // Runs on a thread: a slow disk may not hold up typing.
 fn read_file(path: &std::path::Path, has: Option<Stamp>) -> (Option<Stamp>, Option<Result<Buffer, String>>) {
 	let stamp = buffer::stamp(path);
@@ -396,6 +419,23 @@ impl Plugins {
 
 	pub fn size(&self) -> (usize, usize) {
 		self.windows.size
+	}
+
+	// This one of the windows of its call gets the keys, now and at every jot.wait that names it.
+	fn choose_window(&mut self, id: u64) {
+		let Some(call) = self.window(id).map(|w| w.call) else { return };
+		self.windows.list.iter_mut().filter(|w| w.call == call).for_each(|w| w.chosen = w.id == id);
+		if let Some(h) = self.windows.holders.iter_mut().find(|h| h.call == call) {
+			h.keyboard = id;
+		}
+	}
+
+	// A click in a window to type in. Not when the plugin does not wait for that one: nobody would get its keys.
+	pub fn click_input(&mut self, id: u64) {
+		let Some(call) = self.window(id).map(|w| w.call) else { return };
+		if self.windows.holders.iter().any(|h| h.call == call && h.waits.as_ref().is_none_or(|(_, ids)| ids.contains(&id))) {
+			self.choose_window(id);
+		}
 	}
 
 	// something happened in a window, or beside all of them (win 0)
@@ -543,21 +583,22 @@ impl Jot {
 		let n: Vec<Option<i64>> = parts.next().unwrap_or("").split_whitespace().map(|d| d.parse().ok()).collect();
 		// four numbers from the one with index `i`, or what it was
 		let sides = |i: usize, old: [i64; 4]| std::array::from_fn(|k| n.get(i + k).copied().flatten().map_or(old[k], |v| v.clamp(0, 10_000)));
-		let one_line = |s: &str| s.replace(['\n', '\r'], " ");
 		match what {
 			"open" => {
 				let parent = parts.next().and_then(|p| p.parse().ok());
 				if parent.is_some_and(|p| self.plugins.window(p).is_none()) {
 					return Err("the parent window is closed".to_owned());
 				}
-				let input = parts.next().and_then(|t| t.strip_prefix('i')).map(one_line);
+				// "i" or "m" (more than one line) in front of its text
+				let input = parts.next();
+				let multiline = input.is_some_and(|t| t.starts_with('m'));
 				let mut ed = Editor::new();
 				ed.boxed = true;
-				let wish = Wish { x: n[0], y: n[1], cols: n[2].unwrap_or(40), rows: if input.is_some() { 1 } else { n[3].unwrap_or(10) }, margin: sides(4, [0; 4]), padding: sides(8, [0; 4]) };
+				let wish = Wish { x: n[0], y: n[1], cols: n[2].unwrap_or(40), rows: if input.is_some() && !multiline { 1 } else { n[3].unwrap_or(10) }, margin: sides(4, [0; 4]), padding: sides(8, [0; 4]) };
 				let (owner, keep) = parent.and_then(|p| self.plugins.window(p)).map_or((String::new(), false), |p| (p.owner.clone(), p.keep));
-				let mut w = Win { id: crate::new_id(), call: id.parse().unwrap_or(0), owner, keep, over: false, side: None, parent, wish, title: one_line(b), title_pos: TitlePos::Left, border: None, colors: [None; 5], input: input.is_some(), gap: n[12].unwrap_or(0).clamp(0, 100) as usize, ed, selected: None, file: None, stamp: None, coming: None, newest: Arc::default(), hover: None, wheel_rest: 0.0 };
+				let mut w = Win { id: crate::new_id(), call: id.parse().unwrap_or(0), owner, keep, over: false, side: None, parent, wish, title: one_line(b), title_pos: TitlePos::Left, footer: String::new(), footer_pos: TitlePos::Left, border: None, colors: [None; 5], input: input.is_some(), multiline, chosen: false, gap: if input.is_some() { 0 } else { n[12].unwrap_or(0).clamp(0, 100) as usize }, ed, selected: None, file: None, stamp: None, coming: None, newest: Arc::default(), hover: None, wheel_rest: 0.0 };
 				if let Some(text) = input {
-					w.set(&text);
+					w.set_input(&text[1..]);
 				}
 				let id = w.id.to_string();
 				self.plugins.windows.list.push(w);
@@ -583,18 +624,14 @@ impl Jot {
 			"size" => return Ok(format!("{} {}", p.cols, p.rows)),
 			"keep" => (w.keep, w.owner) = (true, b.to_owned()),
 			"focus" => {
-				if !w.keep {
-					return Err("only a window with keep = true: others have the keyboard already".to_owned());
-				}
-				if !self.go_to_window(id) {
+				if w.keep && !self.go_to_window(id) {
 					return Err("the function that opened this window has ended, so nobody waits for its keys (jot.wait)".to_owned());
 				}
-				if let Some(h) = self.plugins.windows.holders.iter_mut().find(|h| Some(h.call) == self.plugins.windows.focus) {
-					h.keyboard = id;
-				}
+				self.plugins.choose_window(id);
 			}
 			"text" => return Ok(w.text()),
-			"set" => w.set(&if w.input { one_line(b) } else { b.to_owned() }),
+			"set" if w.input => w.set_input(b),
+			"set" => w.set(b),
 			"select" => {
 				if let Some(c) = &mut w.coming {
 					c.1 = n[0].map(|l| l.max(1) as usize);
@@ -635,7 +672,7 @@ impl Jot {
 			}
 			"move" => {
 				let old = w.wish;
-				w.wish = Wish { x: n[0].or(old.x), y: n[1].or(old.y), cols: n[2].unwrap_or(old.cols), rows: if w.input { 1 } else { n[3].unwrap_or(old.rows) }, margin: sides(4, old.margin), padding: sides(8, old.padding) };
+				w.wish = Wish { x: n[0].or(old.x), y: n[1].or(old.y), cols: n[2].unwrap_or(old.cols), rows: if w.input && !w.multiline { 1 } else { n[3].unwrap_or(old.rows) }, margin: sides(4, old.margin), padding: sides(8, old.padding) };
 				if n[12].is_some() {
 					w.title = one_line(b);
 				}
@@ -648,12 +685,11 @@ impl Jot {
 					_ => return Err(format!("side can be left or right, not '{b}'")),
 				}),
 				"border" => w.border = Some(Border::new(b).ok_or_else(|| format!("'{b}' is not a border: rounded, single, double, bold, solid or none"))?),
-				"title_pos" => w.title_pos = match b {
-					"left" => TitlePos::Left,
-					"center" => TitlePos::Center,
-					"right" => TitlePos::Right,
-					_ => return Err(format!("title_pos can be left, center or right, not '{b}'")),
-				},
+				"footer" => w.footer = one_line(b),
+				part @ ("title_pos" | "footer_pos") => {
+					let pos = TitlePos::new(b).ok_or_else(|| format!("{part} can be left, center or right, not '{b}'"))?;
+					*(if part == "title_pos" { &mut w.title_pos } else { &mut w.footer_pos }) = pos;
+				}
 				part => {
 					let part = part.strip_prefix("color ").expect("the prelude sends nothing else");
 					let i = COLORS.iter().position(|c| *c == part).ok_or_else(|| format!("a window has no color '{part}', only {}", COLORS.join(", ")))?;
@@ -704,14 +740,16 @@ impl Jot {
 			return Some("jot.wait: this window is closed, or this list is gone".to_owned());
 		}
 		let (call, keyboard) = (wins[0].call, wins.iter().find(|w| w.input).unwrap_or(&wins[0]).id);
+		let chosen = wins.iter().find(|w| w.chosen).map(|w| w.id);
 		let holders = &mut self.plugins.windows.holders;
 		if !holders.iter().any(|h| h.call == call) {
 			holders.push(Holder { call, keyboard, waits: None, events: VecDeque::new() });
 			self.pending.clear();
 		}
 		if let Some(h) = holders.iter_mut().find(|h| h.call == call) {
-			// the one that w:focus() has chosen keeps it
-			if !ids.contains(&h.keyboard) || !list.iter().any(|w| w.id == h.keyboard && w.keep) {
+			if let Some(id) = chosen {
+				h.keyboard = id;
+			} else if !ids.contains(&h.keyboard) || !list.iter().any(|w| w.id == h.keyboard && w.keep) {
 				h.keyboard = keyboard;
 			}
 			h.waits = Some((n, ids));

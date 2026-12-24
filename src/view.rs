@@ -79,6 +79,7 @@ pub fn open(mut jot: Jot, server: Option<(TcpListener, String)>) {
 		let options = WindowOptions {
 			window_bounds: Some(window_bounds),
 			display_id,
+			window_min_size: Some(size(px(placement::MIN_SIZE.0), px(placement::MIN_SIZE.1))),
 			titlebar: Some(TitlebarOptions { title: Some("JoR".into()), ..Default::default() }),
 			app_id: Some("jot".to_owned()),
 			icon: icon(),
@@ -90,8 +91,18 @@ pub fn open(mut jot: Jot, server: Option<(TcpListener, String)>) {
 				if let Some((listener, token)) = server {
 					let (tx, rx) = std::sync::mpsc::channel();
 					let wake = wake.clone();
-					instance::serve(listener, token, tx, move || wake.now());
+					let (arrived, asked) = async_channel::unbounded();
+					instance::serve(listener, token, tx, move || {
+						wake.now();
+						let _ = arrived.try_send(());
+					});
 					jot.inbox = Some(rx);
+					// not left to the frame that opens the files: a minimized window draws none, so it would never come back
+					cx.spawn_in(window, async move |_, cx| {
+						while asked.recv().await.is_ok() {
+							let _ = cx.update(|window, _| window.activate_window());   //  Windows may only flash the taskbar button instead
+						}
+					}).detach();
 				}
 				let mut view = JotView::new(jot, wake, asked, window, cx);
 				view.placement = placement;
@@ -365,8 +376,8 @@ impl JotView {
 			j.swap_stale = false;
 		}
 		let frozen = j.frozen();             // then nothing but terminals goes on
-		if !frozen && j.open_incoming() {
-			window.activate_window();   //  Windows may only flash the taskbar button instead
+		if !frozen {
+			j.open_incoming();
 		}
 		j.load_font(cx);
 		if !frozen {

@@ -408,11 +408,11 @@ function Win.__index(w, k)
 	return methods[k]
 end
 
--- border, title_pos and colors; `new`: a window that is wrong is not opened
+-- border, title_pos, footer, footer_pos and colors; `new`: a window that is wrong is not opened
 local function look(usage, w, opts, new)
 	local colors = opts.colors or {}
 	if type(colors) ~= "table" then error("usage: " .. usage, 3) end
-	local all = { border = opts.border, title_pos = opts.title_pos, side = opts.side }
+	local all = { border = opts.border, title_pos = opts.title_pos, footer = opts.footer, footer_pos = opts.footer_pos, side = opts.side }
 	for name, color in pairs(colors) do all["color " .. tostring(name)] = color end
 	for name, value in pairs(all) do
 		local r = host("win look", w.id .. "\0\0" .. name, tostring(value))
@@ -424,11 +424,11 @@ local function look(usage, w, opts, new)
 end
 
 function jot.window(opts)
-	local usage = 'jot.window({ cols = 40, rows = 10 }), and x, y, parent, margin, padding, gap, border, title, title_pos, colors, side, keep and input ("" or a text to start with) if needed'
-	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.input ~= nil and type(opts.input) ~= "string" or opts.parent ~= nil and getmetatable(opts.parent) ~= Win then error("usage: " .. usage, 2) end
+	local usage = 'jot.window({ cols = 40, rows = 10 }), and x, y, parent, margin, padding, gap, border, title, title_pos, footer, footer_pos, colors, side, keep, input ("" or a text to start with) and multiline if needed'
+	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.footer ~= nil and type(opts.footer) ~= "string" or opts.input ~= nil and type(opts.input) ~= "string" or opts.parent ~= nil and getmetatable(opts.parent) ~= Win then error("usage: " .. usage, 2) end
 	local at = box(usage, opts, opts.gap)
 	local id = call_id("jot.window")
-	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.input and "\0i" .. opts.input or ""), opts.title) }, Win)
+	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.multiline and "\0m" .. (opts.input or "") or opts.input and "\0i" .. opts.input or ""), opts.title) }, Win)
 	windows[w.id] = w
 	if opts.keep then ask("win keep", w.id .. "\0", owner) end
 	look(usage, w, opts, true)
@@ -475,8 +475,8 @@ function methods:file(path, line)
 end
 
 function methods:move(opts)
-	local usage = "w:move({ x = 1, y = 1, cols = 40, rows = 10, margin = 0, padding = 0, border = \"single\", title = \"\", colors = {} }), what is left out stays as it is"
-	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" then error("usage: " .. usage, 2) end
+	local usage = "w:move({ x = 1, y = 1, cols = 40, rows = 10, margin = 0, padding = 0, border = \"single\", title = \"\", footer = \"\", colors = {} }), what is left out stays as it is"
+	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.footer ~= nil and type(opts.footer) ~= "string" then error("usage: " .. usage, 2) end
 	ask("win move", win(usage, self) .. box(usage, opts, opts.title and 1), opts.title)
 	look(usage, self, opts)
 end
@@ -489,7 +489,7 @@ function methods:closed()
 	return ask("win open?", win("w:closed()", self)) == ""
 end
 
-function methods:focus()                  -- the keyboard goes to this window, if it is one with keep = true
+function methods:focus()                  -- of the windows that jot.wait names, this one gets the keyboard from now on
 	ask("win focus", win("w:focus()", self))
 end
 
@@ -573,7 +573,7 @@ function List:items(from, to)
 end
 
 -- What happens next in one of these windows, as a table:
---   key = "down"          a key (in an input window only those that do not edit its text), written as in jot.map
+--   key = "down"          a key (in an input window only those that do not edit its text or move in it), written as in jot.map
 --   text = "abc"          the text of an input window, after it changed
 --   click = 1             a click (2: a double click) on `line` and `col`; no line below the last one
 --   hover = true          the pointer is on another `line`

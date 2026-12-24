@@ -68,10 +68,11 @@ Index
 		20.6 [Events](*plugin-events*)
 		20.7 [Windows](*plugin-windows*)
 		20.8 [Keys and the mouse in windows](*plugin-wait*)
-		20.9 [Windows that stay open](*plugin-keep*)
-		20.10 [The look of windows](*plugin-look*)
-		20.11 [Lists that are searched](*plugin-lists*)
-		20.12 [Writing a help page](*plugin-help*)
+		20.9 [Typing in windows](*plugin-input*)
+		20.10 [Windows that stay open](*plugin-keep*)
+		20.11 [The look of windows](*plugin-look*)
+		20.12 [Lists that are searched](*plugin-lists*)
+		20.13 [Writing a help page](*plugin-help*)
 	21. [Quitting](*quitting*)
 
 JUMPING COMMAND *jumping*
@@ -188,7 +189,7 @@ The allowed keywords for the element field are:
 		- error, warning, info, hint (the line under a problem a language server found, [section 19](*lsp*))
 		- link (the underlined links of this page)
 		- popup, popupselected, popupfont (the completion list, [section 19.3](*lsp-completion*))
-		- windowbackground, windowfont, windowborder, windowtitle, windowselected (the windows of plugins, [section 20.10](*plugin-look*))
+		- windowbackground, windowfont, windowborder, windowtitle, windowselected (the windows of plugins, [section 20.11](*plugin-look*))
 
 It's also possible to customize colors for syntax highlighting ([section 7](*syntax*)), these are the keywords for that:
 		- keyword
@@ -605,7 +606,7 @@ These work in a plugin and in your own files:
 	jot.delete(path)                 deletes a file, or a folder with everything in it. It does not ask: do that with jot.ask
 	jot.list(path)                   a table with the names in a folder ("src/" is a folder), or nil and the reason
 	jot.window({ ... })              a window of its own: [section 20.7](*plugin-windows*)
-	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched: [section 20.11](*plugin-lists*)
+	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched: [section 20.12](*plugin-lists*)
 jot.create, jot.rename and jot.delete fail with an error when it cannot be done, and the first two also when there is something with that name (vim.fn.rename in Neovim overwrites it). pcall catches the error:
 	local ok, err = pcall(jot.rename, "old.txt", "new.txt")
 	if not ok then jot.print(err) end
@@ -690,16 +691,18 @@ A variable with <close> stops it together with the function that made it, also w
 	local stop <close> = setmetatable({}, { __close = function() watch:stop() end })
 
 20.7 Windows *plugin-windows*
-A plugin can draw windows: boxes of text over the editor, measured in columns and rows. A window closes when the function that opened it ends, unless it is one [that stays open](*plugin-keep*). Shift+Esc closes it at any time, and ends that function.
+A plugin can draw windows: boxes of text over the editor, measured in columns and rows. A window closes when the whole command, shortcut or event that opened it has ended, unless it is one [that stays open](*plugin-keep*). When a smaller function inside of that returns, its windows stay: close them there with w:close(). Shift+Esc closes the windows at any time, and ends the command.
 	local w = jot.window({ cols = 30, rows = 5, title = "Colors" })
 	                                 x and y are where its text starts, from the top left corner; without them it is in the middle
-	                                 rows = 1, input = "" makes a line to type in, input = "abc" starts with that text
+	                                 input = "" makes a line to type in, input = "abc" starts with that text
+	                                 multiline = true makes a box for a longer text, as high as rows: [section 20.9](*plugin-input*)
 	                                 parent = other puts it in another window: x and y count from there, and it moves and closes with that one
 	                                 margin = 2 keeps space around it, padding = 1 keeps space between its frame and the text
 	                                 both can be { 1, 3 } (top and bottom, left and right) or { top = 1, left = 3 }
 	                                 border = "single" is its frame: rounded, single, double, bold, solid (room without a line) or none (no title either)
 	                                 the title stands in the upper line of the frame, which stops for it (solid has no line: there it is inside)
 	                                 title_pos = "center" puts it in the middle, or "left" or "right"; a title that is too long is cut
+	                                 footer = "Esc: close" is the same in the lower line, for example for the keys, and footer_pos = "right" its place (as in Neovim)
 	                                 colors = { background = "#21222c", font = "#f8f8f2", border = "keyword", title = "link", selected = "#44475a" }
 	                                 gives it colors of its own, one of jot.color or "#ff8800"; "default" is the one of the theme
 	                                 gap = 1 leaves an empty row between its lines; the lines still count 1, 2, 3
@@ -709,8 +712,8 @@ A plugin can draw windows: boxes of text over the editor, measured in columns an
 	w:select(2)                      highlights a line, w:select() none
 	w:color(1, from, to, "keyword")  colors a part of a line; from and to as string.find gives them, the color is one of jot.color or "#ff8800"
 	w:file(path, line)               shows a file, at a line if you name one; it is read in the background
-	w:text()                         what is in it, so what was typed in a line with input
-	w:move({ x = 5, y = 3, cols = 40, rows = 8, margin = 0, padding = 1, title = "" })     what is left out stays as it is; border, title_pos and colors too
+	w:text()                         what is in it, so what was typed in a window with input
+	w:move({ x = 5, y = 3, cols = 40, rows = 8, margin = 0, padding = 1, title = "" })     what is left out stays as it is; border, title_pos, footer, footer_pos and colors too
 	w:close()                        w.cols and w.rows are its size, it is never larger than Jot
 	jot.size()                       a table with cols and rows, how much fits in Jot
 This places its content instead of filling up with spaces:
@@ -729,7 +732,7 @@ This places its content instead of filling up with spaces:
 	jot.wait(w, ...)                 waits until something happens in these windows, and gives a table
 From the first jot.wait on, the windows have the keyboard. The table has one of these, and window, where it happened:
 	key = "down"                     a key, written as in jot.map
-	text = "abc"                     the text of a line with input, after it changed
+	text = "abc"                     the whole text of a window with input, after it changed
 	click = 1                        a click (2: a double click) on line and col; line is nil below the last line
 	hover = true                     the pointer went to another line
 	wheel = 3                        the wheel turned, in lines; up is negative
@@ -754,9 +757,32 @@ This is a menu:
 		jot.buf():insert(names[at])
 	end)
 
-20.9 Windows that stay open *plugin-keep*
+20.9 Typing in windows *plugin-input*
+	local w = jot.window({ cols = 50, rows = 8, input = "", multiline = true })
+A line with input keeps the keys that edit it, and the plugin gets the others, like enter and up. A box with multiline = true works like the text of Jot: Enter starts a new line, and the arrows, selecting, copy and paste, undo and the mouse work too. Long lines wrap, whatever :set wrap says. Its plugin still gets these keys, among others:
+	escape                           after Esc has removed the extra cursors, if there are any
+	tab  shift+tab                   to go to another window. So Tab does not indent here
+	ctrl+enter                       to say that the text is done; ctrl+s, for example, comes too
+w:text() gives all of its lines, with "\n" between them.
+Of the windows that jot.wait names, the first one with input has the keyboard. A click in another one with input moves it there, and so does a plugin:
+	w:focus()                        this window has the keyboard from now on (nvim_set_current_win in Neovim)
+ev.window tells which one had it. Here Tab goes from one to the other, and Ctrl+Enter puts both texts in the buffer:
+	jot.command("note", function()
+		local back = jot.window({ cols = 52, rows = 13 })
+		local title = jot.window({ parent = back, x = 1, y = 1, cols = 50, title = "Title", input = "" })
+		local body = jot.window({ parent = back, x = 1, y = 4, cols = 50, rows = 8, title = "Text", input = "", multiline = true, footer = "Tab: next   Ctrl+Enter: done", footer_pos = "right" })
+		while true do
+			local ev = jot.wait(title, body)
+			if ev.key == "escape" then return end
+			if ev.key == "tab" then (ev.window == title and body or title):focus() end
+			if ev.key == "ctrl+enter" then break end
+		end
+		jot.buf():insert(title:text() .. "\n\n" .. body:text() .. "\n")
+	end)
+
+20.10 Windows that stay open *plugin-keep*
 	local w = jot.window({ keep = true, side = "left", cols = 24 })
-With keep = true a window stays when its function ends, and you can go on editing while it is open. It closes with w:close(), and when its plugin is loaded again or disabled. When its function fails, it closes too.
+With keep = true a window stays when its command ends, and you can go on editing while it is open. It closes with w:close(), and when its plugin is loaded again or disabled. When its function fails, it closes too.
 side = "left" or "right" puts a window beside the text and not over it. It is as high as the text, so x, y, rows and margin do not count, and it takes 4 of 10 columns of Jot at most. side works without keep too, and keep without side.
 
 A kept window does not take the keyboard at jot.wait. It gets keys only when you are in it, and the status bar says WINDOW then:
@@ -789,7 +815,7 @@ This shows the folder beside the text. F6 opens and closes it:
 		end
 	end)
 
-20.10 The look of windows *plugin-look*
+20.11 The look of windows *plugin-look*
 How all windows look that do not say it themselves is up to you: jot.opt.winborder = "single" in settings.lua (as in Neovim) and in colors.lua jot.color.windowbackground, windowfont, windowborder, windowtitle and windowselected.
 
 A plugin can read every setting and color too ([section 9.2](*config-write*)): jot.opt.cfontsize is a number, jot.color.background is a text like "#282a36". So its windows can fit the theme you use. This one has two windows inside a third. A frame takes one column or row on each side, so they start at 1 and not at 0:
@@ -802,8 +828,8 @@ A plugin can read every setting and color too ([section 9.2](*config-write*)): j
 		repeat local ev = jot.wait(left, right) until ev.key or ev.outside
 	end)
 
-20.11 Lists that are searched *plugin-lists*
-A list is searched on another thread, so typing stays fast in a large project. It is gone when the function that made it ends.
+20.12 Lists that are searched *plugin-lists*
+A list is searched on another thread, so typing stays fast in a large project. It is gone when the command that made it has ended.
 	local list = jot.files()         the files of the project; jot.files({ cwd = "~/x", hidden = true, ignored = true }) if you want others
 	local list = jot.grep()          the lines in these files that match the query, a pattern as in /word; it takes the same options as jot.files
 	local list = jot.lines(lines)    a table of lines, or a text like the out of jot.run
@@ -824,7 +850,7 @@ This lists what is still to do in the project:
 		until ev.key or ev.outside
 	end)
 
-20.12 Writing a help page *plugin-help*
+20.13 Writing a help page *plugin-help*
 The help page of a plugin is a text file in its folder doc, with the name of the plugin, as in Neovim: plugins/hello/doc/hello.txt. Then :help hello opens it. It cannot be saved there, like this page. Open the file itself with :e to write it, and type :e in the help page to see what you changed.
 It is plain text, and it can have links like this page:
 	OPTIONS *options*          at the end of a line, a name between two stars is a place that a link can go to

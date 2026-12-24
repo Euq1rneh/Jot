@@ -1037,6 +1037,51 @@ fn a_window_has_a_border_and_colors_of_its_own(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_window_has_a_footer(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_footer", "
+		jot.command('foot', function()
+			local w = jot.window({ x = 5, y = 5, cols = 40, rows = 3, title = 'T', footer = 'Esc:\\nclose', footer_pos = 'right' })
+			jot.wait(w)
+			w:move({ border = 'solid', footer = 'other', footer_pos = 'left' })
+			jot.wait(w)
+			w:move({ x = 6 })
+			jot.wait(w)
+			w:move({ footer = '' })
+			jot.wait(w)
+			w:move({ footer = 'x', border = 'none' })
+			jot.wait(w)
+		end)
+		jot.command('bad1', function() jot.window({ footer_pos = 'top' }) end)
+		jot.command('bad2', function() jot.window({ footer = 3 }) end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":foot");
+	let id = view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].id);
+	let name = |s: &str| -> &'static str { format!("{s}{id}").leak() };
+	let (title, footer, text) = (name("title"), name("footer"), name("window"));
+	let of = |view: &Entity<JotView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].footer.clone());
+	assert_eq!(of(&view, cx), "Esc: close");
+	// as far below the text as the title is above it, at the other end
+	let (t, f, w) = (cx.debug_bounds(title).unwrap(), cx.debug_bounds(footer).unwrap(), cx.debug_bounds(text).unwrap());
+	let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 1.5;
+	assert!(near(f.top() - w.bottom(), w.top() - t.bottom()) && f.top() >= w.bottom() - px(1.0), "{t:?} {f:?} {w:?}");
+	assert!(near(f.right(), w.right()) && f.left() > t.right(), "{t:?} {f:?} {w:?}");
+	cx.simulate_keystrokes("x");
+	let (f, w) = (cx.debug_bounds(footer).unwrap(), cx.debug_bounds(text).unwrap());
+	assert!(near(f.top(), w.bottom()) && f.left() < w.center().x, "{f:?} {w:?}");
+	cx.simulate_keystrokes("x");
+	assert_eq!(of(&view, cx), "other");                                  // it stays when it is left out
+	cx.simulate_keystrokes("x");
+	assert!(cx.debug_bounds(footer).is_none() && cx.debug_bounds(title).is_some());
+	cx.simulate_keystrokes("x");
+	assert!(cx.debug_bounds(footer).is_none());                          // no frame, no line for it
+	cx.simulate_keystrokes("x");
+	for (c, want) in [("bad1", "footer_pos can be"), ("bad2", "usage: jot.window")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+}
+
+#[gpui::test]
 fn a_window_can_be_in_another_one(cx: &mut TestAppContext) {
 	let j = jot_with_plugin("jot_window_parent", "
 		jot.command('panes', function()
@@ -1391,4 +1436,112 @@ fn a_later_call_waits_for_a_kept_window(cx: &mut TestAppContext) {
 	run(&view, cx, ":adopt");
 	cx.simulate_keystrokes("alt-w shift-escape");
 	assert_eq!(windows(&view, cx).len(), 0);
+}
+
+#[gpui::test]
+fn a_box_with_several_lines_is_typed_in_like_the_text(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_multiline", "
+		jot.command('commit', function(first)
+			local back = jot.window({ cols = 50, rows = 16 })
+			local one = jot.window({ parent = back, x = 1, y = 1, cols = 40, input = 'sum' })
+			local more = jot.window({ parent = back, x = 1, y = 4, cols = 30, rows = 5, gap = 2, input = 'a\\r\\nb', multiline = true })
+			assert(one.rows == 1 and more.rows == 5 and more:text() == 'a\\nb')
+			if first == 'more' then more:focus() end
+			local texts = 0
+			while true do
+				local ev = jot.wait(back, one, more)
+				if ev.text then texts = texts + 1 end
+				if ev.key == 'tab' then (ev.window == one and more or one):focus() end
+				if ev.key == 'f2' then jot.wait(one) end
+				if ev.key == 'escape' then return jot.print('gave up') end
+				if ev.key == 'ctrl+enter' then
+					return jot.print(one:text() .. '|' .. more:text():gsub('\\n', '/') .. '|' .. texts)
+				end
+				if ev.key == 'enter' then jot.print('enter in ' .. (ev.window == one and 'one' or 'more')) end
+			end
+		end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":commit");
+	let texts = |cx: &mut VisualTestContext| windows(&view, cx)[1..].iter().map(|w| w.1.clone()).collect::<Vec<_>>();
+	// the first input has the keyboard, and is as it was: Enter and Up are for the plugin
+	cx.simulate_input("1");
+	cx.simulate_keystrokes("enter up");
+	assert_eq!((cmd(&view, cx).as_str(), texts(cx)), ("enter in one", vec!["sum1".to_owned(), "a\nb".to_owned()]));
+	// Tab goes to the box: Enter, the arrows, selecting, cut, paste and undo work in it
+	cx.simulate_keystrokes("tab");
+	cx.simulate_input("x");
+	cx.simulate_keystrokes("enter");
+	cx.simulate_input("cd");
+	cx.simulate_keystrokes("up up end");
+	cx.simulate_input("!");
+	assert_eq!(texts(cx)[1], "a!\nbx\ncd");
+	cx.simulate_keystrokes("shift-down ctrl-x ctrl-end ctrl-v");
+	assert_eq!(texts(cx)[1], "a!\ncd\nbx");
+	cx.simulate_keystrokes("ctrl-z ctrl-z");
+	assert_eq!(texts(cx)[1], "a!\nbx\ncd");
+	assert_eq!(texts(cx)[0], "sum1");
+	// more cursors: the first Esc is for them
+	cx.simulate_keystrokes("ctrl-home ctrl-alt-down");
+	cx.simulate_input("-");
+	assert_eq!(texts(cx)[1], "-a!\n-bx\ncd");
+	cx.simulate_keystrokes("escape");
+	cx.simulate_input("+");
+	assert_eq!(texts(cx)[1], "-a!\n-+bx\ncd");
+	// a long text wraps and scrolls
+	let scroll = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.plugins.windows.list[2].ed.scroll);
+	cx.simulate_keystrokes("ctrl-end");
+	assert_eq!(scroll(cx), Point::default());
+	cx.simulate_input(&" word".repeat(30));
+	let s = scroll(cx);
+	assert!(s.y > 0.0 && s.x == 0.0, "{s:?}");
+	// a click gives the keyboard, and puts the caret there
+	let (one, more) = (windows(&view, cx)[1].0, windows(&view, cx)[2].0);
+	let p = in_window(&view, cx, one, 0.0);
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_keystrokes("end");
+	cx.simulate_input("2");
+	assert_eq!(texts(cx)[0], "sum12");
+	// ... but not to a window that the plugin does not wait for now, or its keys would be lost
+	cx.simulate_keystrokes("f2");
+	let p = in_window(&view, cx, more, 0.0);
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_input("3");
+	cx.simulate_keystrokes("ctrl-a");
+	cx.simulate_input("s");
+	assert_eq!(texts(cx)[0], "s");
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_keystrokes("ctrl-a");
+	cx.simulate_input("m");
+	cx.simulate_keystrokes("enter");
+	cx.simulate_input("n");
+	cx.simulate_keystrokes("ctrl-enter");
+	assert!(cmd(&view, cx).starts_with("s|m/n|"), "{}", cmd(&view, cx));
+	assert!(windows(&view, cx).is_empty());
+
+	// w:focus() before the first jot.wait
+	run(&view, cx, ":commit more");
+	cx.simulate_input("c");
+	assert_eq!(texts(cx), ["sum", "a\nbc"]);
+	cx.simulate_keystrokes("escape");
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("gave up", ""));
+}
+
+// the example of the tutor
+#[gpui::test]
+fn the_note_of_the_tutor_works(cx: &mut TestAppContext) {
+	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let start = tutor.find("\tjot.command(\"note\"").unwrap();
+	let end = start + tutor[start..].find("\n\tend)\n").unwrap() + 6;
+	let j = jot_with_plugin("jot_note_tutor", &tutor[start..end], &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":note");
+	cx.simulate_input("T");
+	cx.simulate_keystrokes("tab");
+	cx.simulate_input("a");
+	cx.simulate_keystrokes("enter");
+	cx.simulate_input("b");
+	cx.simulate_keystrokes("tab");
+	cx.simulate_input("!");
+	cx.simulate_keystrokes("ctrl-enter");
+	assert_eq!(text(&view, cx), "T!\n\na\nb\n");
 }

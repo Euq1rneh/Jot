@@ -60,10 +60,11 @@ impl JotView {
 			let border = self.jot.plugins.border(w);
 			let [background, _, border_color, title_color, _] = t.window_colors(&w.colors);
 			let titled = !w.title.is_empty() && border != Border::None;
+			let footed = !w.footer.is_empty() && border != Border::None;
 			// between the text and the edge, and the line at the edge: the children start inside of that
 			let (side, above, below) = match border {
 				Border::None => (PAD, 0.0, 0.0),
-				Border::Solid if titled => ((cell.0 - 1.0).max(PAD + 1.0), cell.1, cell.1 / 2.0),
+				Border::Solid => ((cell.0 - 1.0).max(PAD + 1.0), if titled { cell.1 } else { cell.1 / 2.0 }, if footed { cell.1 } else { cell.1 / 2.0 }),
 				_ => ((cell.0 - 1.0).max(PAD + 1.0), cell.1 / 2.0, cell.1 / 2.0),
 			};
 			// `all`: with the second line of a double one
@@ -73,7 +74,7 @@ impl JotView {
 				Border::Double => (1.0, 3.0),
 				_ => (1.0, 1.0),
 			};
-			// The title interrupts the line. What is above the line is not in the window, so there it has the color of what
+			// The title and the footer interrupt the line. What is outside of the line is not in the window, so there it has the color of what
 			// is behind: the window that this one is in, or the text.
 			let behind = w.parent.and_then(|p| self.jot.plugins.windows.list.iter().find(|w| w.id == p)).map_or(t.background, |p| t.window_colors(&p.colors)[0]);
 			let over = if border == Border::Solid { 0.0 } else { (cell.1 - all) / 2.0 };
@@ -85,19 +86,23 @@ impl JotView {
 					.debug_selector(move || format!("window{id}"))
 					.child(WindowArea { view: cx.entity(), id }))
 				.into_any_element());
-			if titled {
-				// Beside the box and not in it: gpui draws a border after the children, so it would run through the title.
-				out.push(div().absolute().left(px(x - left)).top(px(y - top - above - over)).w(px(left + cols + right)).h(px(cell.1)).flex()
+			let title = titled.then(|| ("title", &w.title, w.title_pos, y - top - above - over, (0.0, over)));
+			let footer = footed.then(|| ("footer", &w.footer, w.footer_pos, y + rows + bottom + below + over - cell.1, (cell.1 - over, over)));
+			// `outer`: the part of the row that is outside of the line, from its top
+			for (name, text, pos, row, outer) in title.into_iter().chain(footer) {
+				// Beside the box and not in it: gpui draws a border after the children, so it would run through the text.
+				out.push(div().absolute().left(px(x - left)).top(px(row)).w(px(left + cols + right)).h(px(cell.1)).flex()
 					.text_size(px(self.jot.font_px)).line_height(px(cell.1))
-					.map(|d| match w.title_pos {
+					.map(|d| match pos {
 						TitlePos::Left => d.justify_start(),
 						TitlePos::Center => d.justify_center(),
 						TitlePos::Right => d.justify_end(),
 					})
 					.child(div().relative().max_w_full().h_full().px(px(cell.0 / 2.0)).overflow_hidden().whitespace_nowrap().text_color(title_color)
-						.child(div().absolute().left_0().right_0().top_0().h(px(over)).bg(behind))
-						.child(div().absolute().left_0().right_0().top(px(over)).bottom_0().bg(background))
-						.child(div().relative().child(w.title.clone())))
+						.debug_selector(move || format!("{name}{id}"))
+						.child(div().absolute().inset_0().bg(background))
+						.child(div().absolute().left_0().right_0().top(px(outer.0)).h(px(outer.1)).bg(behind))
+						.child(div().relative().child(text.clone())))
 					.into_any_element());
 			}
 		}
@@ -115,7 +120,12 @@ impl JotView {
 			return true;
 		}
 		let cmd = editor::command(&m) && !m.alt;
-		let typing = self.jot.plugins.window(id).is_some_and(|w| w.input);
+		let (typing, multiline) = self.jot.plugins.window(id).map_or((false, false), |w| (w.input, w.multiline));
+		// one Esc for the other cursors, as in the text: it would close the window of most plugins
+		if multiline && key == "escape" && !m.modified() && let Some(w) = self.jot.plugins.window(id) && !w.ed.extra.is_empty() {
+			w.ed.extra.clear();
+			return true;
+		}
 		if typing {
 			let ev = match key {
 				"copy" => Some(Event::Copy),
@@ -128,6 +138,10 @@ impl JotView {
 				"insert" if m.shift => return self.paste(cx),
 				"left" | "right" | "home" | "end" | "backspace" | "delete" => Some(Event::Key(key.to_owned(), m)),
 				"a" | "z" | "y" if cmd => Some(Event::Key(key.to_owned(), m)),
+				// Tab and Ctrl+Enter are left for the plugin: to go to its next window, and to say that the text is done
+				"up" | "down" | "pageup" | "pagedown" if multiline => Some(Event::Key(key.to_owned(), m)),
+				"enter" if multiline && (!m.modified() || m == Modifiers::shift()) => Some(Event::Key(key.to_owned(), m)),
+				"d" if multiline && cmd => Some(Event::Key(key.to_owned(), m)),
 				_ => None,
 			};
 			if let Some(ev) = ev {
@@ -156,7 +170,7 @@ impl JotView {
 			return;
 		}
 		let ev = match ev {
-			Event::Paste(t) => Event::Paste(t.trim_end_matches(['\n', '\r']).replace("\r\n", " ").replace(['\n', '\r'], " ")),
+			Event::Paste(t) if !w.multiline => Event::Paste(t.trim_end_matches(['\n', '\r']).replace("\r\n", " ").replace(['\n', '\r'], " ")),
 			ev => ev,
 		};
 		let mut copied = None;
@@ -204,14 +218,17 @@ impl Element for WindowArea {
 			let grammar = file.as_ref().and_then(|f| j.grammar_for(f));
 			let mut style = j.style(false);
 			(style.wrap, style.scrolloff, style.search_count, style.found) = (false, 0, None, None);
-			style.pairs.clear();
+			let (pairs, autoindent, indent) = (std::mem::take(&mut style.pairs), j.autoindent, j.indent);
 			style.line_numbers = file.is_some();
 			let palette = j.syntax_on.then_some(j.theme.syntax);
 			let colors = j.plugins.window(self.id).map(|w| w.colors).unwrap_or_default();
 			let selected;
 			[style.background, style.font, _, _, selected] = j.theme.window_colors(&colors);
 			let Some(w) = j.plugins.window(self.id) else { return Vec::new() };
-			style.one_line = w.input;
+			style.one_line = w.input && !w.multiline;
+			if w.multiline {
+				(style.wrap, style.pairs, w.ed.autoindent, w.ed.indent) = (true, pairs, autoindent, indent);
+			}
 			w.ed.set_grammar(grammar);
 			w.ed.syntax_palette = palette;
 			w.ed.cursorline = w.selected.map(|_| selected);
@@ -247,6 +264,7 @@ impl Element for WindowArea {
 				let Some(w) = this.jot.plugins.window(id) else { return };
 				if w.input {
 					w.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
+					this.jot.plugins.click_input(id);
 				} else if !w.ed.grab_bar(ev.position) {
 					let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at));
 					this.jot.plugins.window_event(WinEvent { n: Some(ev.click_count as i64), at, ..WinEvent::new(id, "click") });
