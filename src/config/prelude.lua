@@ -362,6 +362,13 @@ function Watch:stop()                    -- also when it has stopped already
 	call("unwatch", tostring(self.n))
 end
 
+-- the working folder, as "dirchanged" gives it (vim.fn.getcwd in Neovim)
+function jot.cwd() return (ask("cwd")) end
+
+-- The folder where this plugin can keep files, which is made if needed (stdpath("data") in Neovim, but each plugin has its
+-- own). In a configuration file it is the folder that those of the plugins are in.
+function jot.data() return (ask("data", owner)) end
+
 -- how many columns and rows fit in Jot, above the status bar
 function jot.size()
 	local cols, rows = numbers(ask("size"))

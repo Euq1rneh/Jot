@@ -608,11 +608,21 @@ These work in a plugin and in your own files:
 	jot.rename(from, to)             renames or moves a file or a folder; its open buffers go along
 	jot.delete(path)                 deletes a file, or a folder with everything in it. It does not ask: do that with jot.ask
 	jot.list(path)                   a table with the names in a folder ("src/" is a folder), or nil and the reason
+	jot.cwd()                        the working folder, a full path (vim.fn.getcwd in Neovim)
+	jot.data()                       the folder where your plugin can keep its files, see below
 	jot.window({ ... })              a window of its own: [section 20.7](*plugin-windows*)
 	jot.files()  jot.grep()  jot.lines({ ... })      a list that can be searched: [section 20.12](*plugin-lists*)
 jot.create, jot.rename and jot.delete fail with an error when it cannot be done, and the first two also when there is something with that name (vim.fn.rename in Neovim overwrites it). pcall catches the error:
 	local ok, err = pcall(jot.rename, "old.txt", "new.txt")
 	if not ok then jot.print(err) end
+jot.data() gives a full path without a "/" at the end, and makes the folder if it is not there yet. It is data/hello next to settings.lua for a plugin called hello, so nothing is lost when you replace the plugin's own folder with a newer one. In Neovim all plugins share the folder of stdpath("data"), here each has its own. In your own files it is the data folder itself. This counts how often you ran it, also after Jot was closed:
+	jot.command("count", function()
+		local file = jot.data() .. "/count.txt"
+		local n = tonumber(jot.read(file) or "0") + 1
+		jot.write(file, tostring(n))
+		jot.print("run " .. n .. " times, now in " .. jot.cwd())
+	end)
+Ask for jot.cwd() when you need it, not while the plugin is loaded: settings.lua can still change the folder after that.
 jot.opt and jot.color, for the settings and the colors, are in [section 9.2](*config-write*).
 
 20.4 Running programs and waiting *plugin-run*

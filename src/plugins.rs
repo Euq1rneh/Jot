@@ -37,6 +37,7 @@ use windows::{Shown, Windows};
 // what the prelude calls the init.lua of a plugin
 const INIT: &str = "init";
 
+const DATA_DIR: &str = "data";                                // in the config folder: what plugins keep, not in their own folders, which an update replaces
 const DISABLED_FILE: &str = "disabled-plugins.txt";          // in the config folder, a name on each line
 
 // The commands of Jot itself, which a plugin cannot take (the tests compare it with Jot::run).
@@ -702,6 +703,12 @@ impl Jot {
 				}
 				let wanted = self.keymap.iter().filter(|k| key.as_ref().is_none_or(|key| k.0 == *key));
 				return give(Ok(wanted.map(|(k, text)| format!("{}\0{text}\0", key_label(k))).collect()));
+			}
+			"cwd" => return give(Ok(self.work_dir.clone())),
+			"data" => {                          // `a` is the plugin, "" for a configuration file
+				let path = self.config_dir.join(DATA_DIR).join(a);
+				let made = std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()));
+				return give(made.map(|()| path.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned()));
 			}
 			"read" => return give(self.read_file(a)),
 			"list" => return give(self.list_folder(a)),

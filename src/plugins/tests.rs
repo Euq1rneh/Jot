@@ -987,3 +987,36 @@ fn the_unsaved_command_of_the_tutor_works() {
 	j.run(":go");
 	assert_eq!((j.cmd.as_str(), text(&j).as_str()), ("2 two.txt", "two"));
 }
+
+#[test]
+fn a_plugin_knows_the_working_folder_and_has_one_for_its_data() {
+	let example = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let example = &example[example.find("\tjot.command(\"count\"").unwrap()..];
+	let example = &example[..example.find("\n\tend)").unwrap() + 6];
+	let mut j = jot_with("data", "jot.plugin('a')\njot.command('mine', function() jot.print(jot.data()) end)", &[
+		("plugins/a/init.lua", &format!("at_start = jot.data()\n{example}\njot.command('where', function() jot.print(jot.cwd(), jot.data() == at_start, at_start) end)")),
+		("sub/x", ""),
+	]);
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	let dir = j.config_dir.to_string_lossy().replace('\\', "/");
+	j.run(":where");
+	assert_eq!(j.cmd, format!("{dir} true {dir}/data/a"));
+	j.run(":cd sub");
+	j.run(":where");
+	assert_eq!(j.cmd, format!("{dir}/sub true {dir}/data/a"));
+	j.run(":mine");
+	assert_eq!(j.cmd, format!("{dir}/data"));
+	// what is kept is there after the plugin was loaded again, and a folder that is gone is made again
+	j.run(":count");
+	j.run(":plugin a reload");
+	j.run(":count");
+	assert_eq!(j.cmd, format!("run 2 times, now in {dir}/sub"));
+	fs::remove_dir_all(j.config_dir.join("data")).unwrap();
+	j.run(":count");
+	assert_eq!(j.cmd, format!("run 1 times, now in {dir}/sub"));
+	// where no folder can be made, the error says so
+	fs::remove_dir_all(j.config_dir.join("data")).unwrap();
+	fs::write(j.config_dir.join("data"), "").unwrap();
+	j.run(":count");
+	assert!(j.cmd.starts_with("E: a/init.lua:3: cannot create "), "{}", j.cmd);
+}
