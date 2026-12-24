@@ -209,6 +209,7 @@ struct Completion {
 	shown: Vec<usize>,       // the items that match what is typed, in order
 	sel: usize,              // which of `shown` is selected
 	start: usize,            // where the word being completed starts
+	any: bool,               // the word can have any character in it: a path in the command bar
 	menu: bool,              // a list to pick from instead (code actions): nothing is typed into it, any other key closes it
 }
 
@@ -372,6 +373,7 @@ pub struct Editor {
 	pub picked: Option<usize>,      // the entry of open_menu that was chosen; the owner takes it
 	pub comp_request: Option<bool>, // the editor wants a list (true: asked for with Ctrl+Space); the owner takes it and asks the server
 	pub popup_colors: [Rgba; 3], // completion list: background, selected row, text
+	pub popup: Vec<Paint>,       // the list of the command bar, which is higher than the bar: the window paints it over the text
 	pub diag_float: bool,           // show the message of the problem under the caret in a box (after DIAG_DELAY)
 	still_since: Option<Instant>,   // when the caret or the text last changed
 	still_pos: (usize, usize),      // the caret and anchor at that time
@@ -628,9 +630,11 @@ impl View {
 		self.shape(window.text_system(), text, &[run])
 	}
 
-	// where a box of that size goes: under the row at `at`, above it when there is no room, inside the window
+	// where a box of that size goes: under the row at `at`, above it when there is no room, inside the window. From the
+	// command bar it reaches over the text.
 	fn place_box(&self, at: (f32, f32), w: f32, h: f32) -> (f32, f32) {
 		let (left, top, right, bottom) = (f32::from(self.area.left()), f32::from(self.area.top()), f32::from(self.area.right()), f32::from(self.area.bottom()));
+		let (left, top) = if self.one_line { (0.0, 0.0) } else { (left, top) };
 		let below = at.1 + self.row_h + 2.0;
 		(at.0.min(right - w).max(left), if below + h <= bottom { below } else { (at.1 - h - 2.0).max(top) })
 	}
@@ -847,6 +851,7 @@ impl Editor {
 			picked: None,
 			comp_request: None,
 			popup_colors: [rgb(68, 71, 90), rgb(98, 114, 164), rgb(248, 248, 242)],
+			popup: Vec::new(),
 			diag_float: false,
 			still_since: None,
 			still_pos: (0, 0),
@@ -1421,14 +1426,30 @@ impl Editor {
 	}
 
 	// what has been typed of the word that starts at `start` (None: the caret is not in that word any more)
-	fn comp_prefix(&self, start: usize) -> Option<String> {
-		(start <= self.caret).then(|| self.buf.slice_string(start, self.caret)).filter(|t| t.chars().all(is_word))
+	fn comp_prefix(&self, start: usize, any: bool) -> Option<String> {
+		(start <= self.caret).then(|| self.buf.slice_string(start, self.caret)).filter(|t| any || t.chars().all(is_word))
 	}
 
 	// Open the list for the word that starts at `start`; false when nothing in it matches what is typed.
 	pub fn open_completion(&mut self, items: Vec<CompItem>, start: usize) -> bool {
-		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, menu: false });
+		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, any: false, menu: false });
 		self.comp_refresh();
+		self.comp.is_some()
+	}
+
+	// The same in the command bar, for all that is typed there from `start` on.
+	pub fn open_texts(&mut self, texts: Vec<String>, start: usize) {
+		self.jump_to(self.buf.len_chars());
+		let items = texts.into_iter().map(|t| CompItem { lower: t.to_lowercase(), label: t.clone(), filter: t.clone(), insert: t, snippet: false, kind: ' ' }).collect();
+		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, any: true, menu: false });
+		self.comp_refresh();
+		// only one can be meant
+		if self.comp.as_ref().is_some_and(|c| c.shown.len() == 1) {
+			self.comp_accept();
+		}
+	}
+
+	pub fn completing(&self) -> bool {
 		self.comp.is_some()
 	}
 
@@ -1436,7 +1457,7 @@ impl Editor {
 	pub fn open_menu(&mut self, entries: impl Iterator<Item = (char, String)>) {
 		let items: Vec<CompItem> = entries.map(|(kind, label)| CompItem { label, insert: String::new(), filter: String::new(), lower: String::new(), snippet: false, kind }).collect();
 		self.picked = None;
-		self.comp = (!items.is_empty()).then(|| Completion { shown: (0..items.len()).collect(), items, sel: 0, start: self.caret, menu: true });
+		self.comp = (!items.is_empty()).then(|| Completion { shown: (0..items.len()).collect(), items, sel: 0, start: self.caret, any: false, menu: true });
 	}
 
 	pub fn close_completion(&mut self) -> bool {
@@ -1445,9 +1466,9 @@ impl Editor {
 
 	// the typing went on (or the caret moved): keep the items that still match, or close the list
 	fn comp_refresh(&mut self) {
-		let Some((start, menu)) = self.comp.as_ref().map(|c| (c.start, c.menu)) else { return };
+		let Some((start, any, menu)) = self.comp.as_ref().map(|c| (c.start, c.any, c.menu)) else { return };
 		let usable = !menu && self.extra.is_empty() && self.caret == self.anchor && self.buf.rope().is_some();
-		let Some(prefix) = usable.then(|| self.comp_prefix(start)).flatten() else {
+		let Some(prefix) = usable.then(|| self.comp_prefix(start, any)).flatten() else {
 			self.comp = None;
 			return;
 		};
@@ -1580,7 +1601,8 @@ impl Editor {
 		let [bg, selected, text] = self.popup_colors;
 		let labels: Vec<ShapedLine> = (first..first + rows).map(|k| {
 			let it = &c.items[c.shown[k]];
-			v.label(window, format!("{} {}", it.kind, it.label).chars().take(if c.menu { MENU_WIDTH } else { COMP_WIDTH }).collect::<String>().replace(['\n', '\t'], " "), text)
+			let kind = if it.kind == ' ' { String::new() } else { format!("{} ", it.kind) };
+			v.label(window, format!("{kind}{}", it.label).chars().take(if c.menu { MENU_WIDTH } else { COMP_WIDTH }).collect::<String>().replace(['\n', '\t'], " "), text)
 		}).collect();
 		let (w, h) = (widest(&labels) + 12.0, rows as f32 * v.row_h + 4.0);
 		let typed = f32::from(v.label(window, self.buf.slice_string(c.start, self.caret), text).width);
@@ -2603,12 +2625,15 @@ impl Editor {
 		}
 
 		// the completion list: gone when the editor lost the keyboard or the caret left the word (a click, for one)
-		if let Some((start, menu)) = self.comp.as_ref().map(|c| (c.start, c.menu)) {
-			let left = if menu { self.caret != start } else { self.comp_prefix(start).is_none() || !self.extra.is_empty() || self.caret != self.anchor };
+		self.popup.clear();
+		if let Some((start, any, menu)) = self.comp.as_ref().map(|c| (c.start, c.any, c.menu)) {
+			let left = if menu { self.caret != start } else { self.comp_prefix(start, any).is_none() || !self.extra.is_empty() || self.caret != self.anchor };
 			if !focused || left {
 				self.comp = None;
 			} else {
-				self.paint_completion(&mut out, caret_at, &v, window);
+				let mut list = Vec::new();
+				self.paint_completion(&mut list, caret_at, &v, window);
+				if st.one_line { self.popup = list } else { out.extend(list) }
 			}
 		}
 		let waited = |since: Option<Instant>| now.saturating_duration_since(since.unwrap_or(now));

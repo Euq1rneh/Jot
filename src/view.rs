@@ -277,12 +277,12 @@ impl Jot {
 
 	// the text of the command bar is not what it was
 	fn cmd_edited(&mut self) {
-		if self.question().is_some() {
-			return;               // it is an answer, not a command
-		}
 		self.hits.clear();        // looked up again at the next Tab
 		self.hit_i = None;
 		self.show_hits = false;
+		if self.question().is_some() {
+			return;               // it is an answer, not a command
+		}
 		// typing /pattern or ?pattern: compile it for the live highlight (errors are only shown on Enter)
 		self.preview_re = self.cmd.strip_prefix(['/', '?'])
 			.filter(|p| !p.is_empty())
@@ -428,6 +428,7 @@ impl JotView {
 		};
 		if self.bar.buf.slice_string(0, self.bar.buf.len_chars()) != shown {
 			self.bar.load(Buffer::from_text(&shown));
+			self.bar.close_completion();
 			if self.jot.mode == Mode::Command {
 				self.bar.jump_to(self.bar.buf.len_chars());
 			}
@@ -661,6 +662,14 @@ impl JotView {
 		if let Some(id) = window {
 			return self.window_key(id, key, m, cx);
 		}
+		if j.mode == Mode::Command && !m.modified() && self.bar.completing() {
+			match key {
+				"escape" => { self.bar.close_completion(); return true; }
+				"up" | "down" | "enter" | "tab" => { self.send(Event::Key(key.to_owned(), m), cx); return true; }
+				_ => {}
+			}
+		}
+		let j = &mut self.jot;
 		if key == "escape" && !m.modified() {
 			j.escape();
 			return true;
@@ -676,8 +685,13 @@ impl JotView {
 			let plain = !m.control && !m.alt && !m.platform;
 			match key {
 				"enter" => { j.enter(); return true; }
-				"tab" | "up" | "down" if plain && j.question().is_some() => return true,
-				"tab" if plain => { j.complete(!m.shift); return true; }
+				"up" | "down" if plain && j.question().is_some() => return true,
+				"tab" if plain => {
+					if !self.plugin_list() {
+						self.jot.complete(!m.shift);
+					}
+					return true;
+				}
 				"up" | "down" if plain => {
 					if j.recall(key == "up") {
 						j.cmd_edited();
@@ -725,12 +739,15 @@ impl JotView {
 				ev => ev,
 			};
 			self.bar.handle_event(&ev, &mut copied);
-			self.bar.comp_request = None;        // nothing is completed here with a language server
+			let asked = self.bar.comp_request.take() == Some(true);        // Ctrl+Space
 			let text = self.bar.buf.slice_string(0, self.bar.buf.len_chars());
 			if std::mem::take(&mut self.bar.changed) {
 				self.jot.cmd = text;
 				self.jot.hist_pos = None;        // typing makes the text the user's own again
 				self.jot.cmd_edited();
+			}
+			if asked {
+				self.plugin_list();
 			}
 		} else if let Some(t) = self.jot.term() {
 			match ev {
@@ -746,6 +763,21 @@ impl JotView {
 		if let Some(text) = copied {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
 		}
+	}
+
+	// The list of the text, with what a plugin offers. False: no plugin has a say in what is typed. The answer to a question
+	// without completion has an empty list.
+	fn plugin_list(&mut self) -> bool {
+		let Some((head, texts)) = self.jot.plugin_completion() else { return false };
+		self.sync_bar();
+		self.bar.popup_colors = self.jot.theme.popup;
+		self.bar.open_texts(texts, head.chars().count());
+		if std::mem::take(&mut self.bar.changed) {
+			self.jot.cmd = self.bar.buf.slice_string(0, self.bar.buf.len_chars());
+			self.jot.hist_pos = None;
+			self.jot.cmd_edited();
+		}
+		true
 	}
 
 	fn after_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -822,8 +854,9 @@ impl Render for JotView {
 				.child(div().h(px(cmd_h + 4.0)).flex().flex_row()
 					.children(j.question().map(|q| div().flex_none().max_w(relative(0.6)).overflow_hidden().h_full().px(px(4.0)).bg(t.cbackground)
 						.text_size(px(j.cmd_font_px)).line_height(px(cmd_h + 4.0)).child(q.to_owned())))
-					.child(div().flex_1().min_w_0().h_full().child(TextArea { view, bar: true }))))
+					.child(div().flex_1().min_w_0().h_full().child(TextArea { view: view.clone(), bar: true }))))
 			.children(windows)
+			.child(gpui::canvas(|_, _, _| (), move |_, _, window, cx| view.update(cx, |this, cx| paint_all(&mut this.bar.popup, window, cx))).absolute().size_full())
 			.children(j.frozen().then(|| div().absolute().inset_0().occlude()))      // no mouse either
 	}
 }

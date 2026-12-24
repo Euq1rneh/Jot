@@ -112,6 +112,7 @@ pub struct Plugins {
 	questions: VecDeque<Question>,           // not asked yet
 	asking: Option<Question>,                // in the command bar now
 	answers: Vec<(i64, Option<String>)>,
+	candidates: Option<(String, String)>,    // what `complete` has just given: "dir", "file", or "list" and the texts
 	note: Option<String>,                    // what a plugin had to say while a command was being typed
 }
 
@@ -123,7 +124,7 @@ impl Default for Plugins {
 			reader: Disk::default(), shown_tx, shown_rx,
 			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
 			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), watches: Watches::default(), sleeping: Vec::new(),
-			questions: VecDeque::new(), asking: None, answers: Vec::new(), note: None,
+			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, note: None,
 		}
 	}
 }
@@ -369,11 +370,17 @@ impl Jot {
 		if self.mode != Mode::Command {
 			return self.call_lua(args);
 		}
+		self.run_behind_bar(args);
+	}
+
+	// what is in the command bar stays there
+	fn run_behind_bar(&mut self, args: impl IntoLuaMulti) {
+		let mode = self.mode;
 		let (typed, asking, inc, preview) = (std::mem::take(&mut self.cmd), self.plugins.asking.take(), self.inc.take(), self.preview_re.take());
 		self.run_lua(args);
 		// a question that it asked waits for its turn (next_question), so what is in the bar now is a message
 		let said = std::mem::replace(&mut self.cmd, typed);
-		(self.mode, self.plugins.asking, self.inc, self.preview_re) = (Mode::Command, asking, inc, preview);
+		(self.mode, self.plugins.asking, self.inc, self.preview_re) = (mode, asking, inc, preview);
 		if !said.is_empty() {
 			self.plugins.note = Some(said);
 		}
@@ -662,6 +669,37 @@ impl Jot {
 		}
 	}
 
+	// Tab in an answer, or behind a command of a plugin: what stays in front, and all that can come after it. The list
+	// picks those that fit. A path is all that was typed, as in :e; other texts are its last word, but in an answer all of
+	// it. None: something else is typed there.
+	pub fn plugin_completion(&mut self) -> Option<(String, Vec<String>)> {
+		let cmd = self.cmd.clone();
+		let at = if self.question().is_some() { 0 } else { cmd.find(' ')? + 1 };
+		let (head, line) = cmd.split_at(at);
+		if at > 0 && !self.plugins.has_command(head.trim_start_matches(':').trim_end()) {
+			return None;
+		}
+		Some(self.ask_candidates(head, line).unwrap_or_default())
+	}
+
+	// `head` is the command with its space, `line` what comes after it
+	fn ask_candidates(&mut self, head: &str, line: &str) -> Option<(String, Vec<String>)> {
+		let word_at = if head.is_empty() { 0 } else { line.trim_end_matches(|c: char| !c.is_whitespace()).len() };
+		let (before, word) = line.split_at(word_at);
+		self.plugins.candidates = None;
+		match self.plugins.asking.as_ref().map(|q| q.n) {
+			Some(n) => self.run_behind_bar(("complete", n, word, line)),
+			None => self.run_behind_bar(("complete", head.trim_start_matches(':').trim_end(), word, line)),
+		}
+		let (kind, texts) = self.plugins.candidates.take()?;
+		if kind != "list" {
+			return self.path_hits(head, line, kind == "dir");
+		}
+		let one_line = texts.replace(['\n', '\r'], " ");
+		let hits = one_line.split('\0').filter(|t| !t.is_empty()).map(str::to_owned).collect();
+		Some((format!("{head}{before}"), hits))
+	}
+
 	// one at a time, and never over a command that is being typed
 	fn next_question(&mut self) {
 		if self.mode == Mode::Edit && let Some(q) = self.plugins.questions.pop_front() {
@@ -766,6 +804,7 @@ impl Jot {
 					None => self.plugins.commands.push((a.to_owned(), b.to_owned())),
 				}
 			}
+			"candidates" => self.plugins.candidates = Some((a.to_owned(), b.to_owned())),
 			"print" => self.cmd = a.to_owned(),
 			"show" => {
 				self.panel.focus = false;

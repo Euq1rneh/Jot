@@ -148,7 +148,7 @@ impl Buffer {
 			return Ok(b);
 		}
 		let Some((text, format)) = encoding::decode(fs::read(path)?) else {
-			return Err(io::Error::new(io::ErrorKind::InvalidData, "this is not a text, or its encoding is not one of utf-8, utf-16le, utf-16be and cp1252"));
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "this is not a text, or its encoding is not one of utf-8, utf-16le, utf-16be and ansi (cp1252)"));
 		};
 		let mut b = Self::from_text(&text);
 		b.disk = disk;

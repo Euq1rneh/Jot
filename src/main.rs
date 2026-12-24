@@ -832,7 +832,7 @@ impl Jot {
 			Message::Sourced(path) => format!("Sourced {path} successfully"),
 			Message::Written { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B written"),
 			Message::Opened { path, lines, bytes, encoding: Encoding::Utf8 } => format!("\"{path}\" {lines}L, {bytes}B"),
-			Message::Opened { path, lines, bytes, encoding } => format!("\"{path}\" {lines}L, {bytes}B [{}]", encoding.name()),
+			Message::Opened { path, lines, bytes, encoding } => format!("\"{path}\" {lines}L, {bytes}B [{}]", encoding.label()),
 			Message::NewFile(path) => format!("\"{path}\" [New File]"),
 			Message::Folder { path, folders, files } => format!("\"{path}\" {folders} folder{}, {files} file{} (Enter opens, Backspace goes up, % d R D: new file, new folder, rename, delete)", if folders == 1 {""} else {"s"}, if files == 1 {""} else {"s"}),
 			Message::LoadedLarge { path, lines, bytes } => format!("\"{path}\" {lines}L, {bytes}B (large file: ready)"),
@@ -917,34 +917,33 @@ impl Jot {
 		if !["e", "e!", "w", "w!", "wq", "wq!", "cd", "source", "theme"].contains(&command) {
 			return;                                      // this command takes no path
 		}
+		(self.head, self.hits) = self.path_hits(&cmd[..=sp], &cmd[sp + 1..], command == "cd").unwrap_or_default();
+		self.hits.retain(|h| h.starts_with(&cmd[self.head.len()..]));
+	}
 
-		let arg = &cmd[sp + 1..];
-		// Split the argument at the last slash: "Jot/col" -> folder "Jot/", prefix "col".
+	// What is in the folder that `arg` names up to its last slash, and what stays in front of it; `before` is the command.
+	fn path_hits(&self, before: &str, arg: &str, only_folders: bool) -> Option<(String, Vec<String>)> {
+		// Split the argument at the last slash: "Jot/col" -> folder "Jot/", and "col" is the prefix.
 		let slash = arg.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
-		let (dir, prefix) = arg.split_at(slash);
-		let head = format!("{}{}", &cmd[..=sp], dir);   // everything before the prefix, kept when completing
+		let dir = &arg[..slash];
+		let head = format!("{before}{dir}");            // everything before the prefix, kept when completing
 
-		let Ok(entries) = std::fs::read_dir(self.resolve(dir)) else { return; };
+		let entries = std::fs::read_dir(self.resolve(dir)).ok()?;
 
 		let mut folders = Vec::new();
 		let mut files = Vec::new();
 		for entry in entries.flatten() {                 // flatten() skips entries that failed to read
 			let name = entry.file_name().to_string_lossy().into_owned();
-			if !name.starts_with(prefix) {
-				continue;
-			}
 			if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
 				folders.push(format!("{name}/"));
-			} else if command != "cd" {                  // cd only lists folders
+			} else if !only_folders {
 				files.push(name);
 			}
 		}
 		folders.sort_by_key(|n| n.to_lowercase());
 		files.sort_by_key(|n| n.to_lowercase());
 		folders.extend(files);                           // folders first, then files
-
-		self.hits = folders;
-		self.head = head;
+		Some((head, folders))
 	}
 
 	// :syntax lists the language packs and the one this file uses; :syntax reload looks at the folder at once;
@@ -1472,7 +1471,7 @@ impl Jot {
 				// without a BOM nobody can be sure that a file is UTF-16, and with one some programs do not take it for UTF-8
 				Some(e) if e != old.encoding => new = Format { encoding: e, bom: matches!(e, Encoding::Utf16Le | Encoding::Utf16Be) },
 				Some(_) => {}
-				None => self.cmd = "E: fileencoding is utf-8, utf-16le, utf-16be or cp1252".to_owned(),
+				None => self.cmd = "E: fileencoding is utf-8, utf-16le, utf-16be or ansi (the same as cp1252)".to_owned(),
 			},
 		}
 		if new != old {
@@ -1600,7 +1599,7 @@ impl Jot {
 			"fileformat" | "ff" | "fileencoding" | "fenc" | "bomb" | "nobomb" => self.set_file_option(name, value.trim()),
 			"fileformat?" | "ff?" => self.cmd = format!("fileformat {}", self.file_format()),
 			"fileencoding?" | "fenc?" | "bomb?" if self.ed.buf.large() => self.cmd = LARGE_FORMAT.to_owned(),
-			"fileencoding?" | "fenc?" => self.cmd = format!("fileencoding {}", self.ed.buf.format.encoding.name()),
+			"fileencoding?" | "fenc?" => self.cmd = format!("fileencoding {}", self.ed.buf.format.encoding.label()),
 			"bomb?" => self.cmd = if self.ed.buf.format.bom { "bomb" } else { "nobomb" }.to_owned(),
 			"autopair" => self.autopair = true,
 			"noautopair" => self.autopair = false,

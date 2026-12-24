@@ -146,6 +146,61 @@ fn a_question_is_answered_in_the_command_bar() {
 }
 
 #[test]
+fn a_plugin_says_what_completes_an_answer() {
+	let code = "jot.command('where', function(arg) local how = { complete = arg } if arg == 'fn' then how.complete = function(word, line) return { word .. '!', 'no', line .. '?' } end end jot.print(tostring(jot.ask('Path: ', 'projects/pro', how))) end)
+jot.command('bad', function() jot.ask('A: ', '', { complete = 'x' }) end)
+jot.command('oops', function() jot.ask('B: ', 'typed', { complete = function() jot.cmd('set wrap') error('broken') end }) end)
+jot.command('plain', function() jot.ask('C: ', 'pro') end)";
+	let mut j = jot_with("ask_complete", code, &[("projects/jot one/a.txt", ""), ("projects/b.txt", "")]);
+	let mut offer = |command: &str| {
+		j.run(command);
+		let typed = j.cmd.clone();
+		let (head, mut texts) = j.plugin_completion().unwrap();
+		assert_eq!(j.cmd, typed);
+		texts.sort();
+		j.escape();
+		j.poll_plugins();
+		(head, texts.join("|"))
+	};
+	assert_eq!(offer(":where dir"), ("projects/".to_owned(), "jot one/".to_owned()));
+	assert_eq!(offer(":where file"), ("projects/".to_owned(), "b.txt|jot one/".to_owned()));
+	assert_eq!(offer(":where fn"), (String::new(), "no|projects/pro!|projects/pro?".to_owned()));
+	assert_eq!(offer(":plain"), Default::default());
+	j.run(":bad");
+	assert!(j.cmd.contains("usage: jot.ask"), "{}", j.cmd);
+	// a function that fails leaves the question and what is typed alone, and is reported afterwards
+	j.run(":oops");
+	assert_eq!(j.plugin_completion(), Some(Default::default()));
+	assert_eq!((j.question(), j.cmd.as_str(), j.wrap), (Some("B: "), "typed", true));
+	j.escape();
+	j.poll_plugins();
+	assert!(j.cmd.contains("broken"), "{}", j.cmd);
+}
+
+#[test]
+fn a_plugin_says_what_can_come_after_its_command() {
+	let code = "jot.command('warp', function() end, { complete = { 'show', 'add' } })
+jot.command('go', function() end, { complete = 'dir' })
+jot.command('two', function() end, { complete = function(word, line) if line:find(' ') then return { word .. 'x' } end return 5 end })
+jot.command('none', function() end)";
+	let mut j = jot_with("command_complete", code, &[("my folder/a.txt", ""), ("file.txt", "")]);
+	j.set_mode(Mode::Command);
+	let mut offer = |typed: &str| {
+		j.cmd = typed.to_owned();
+		j.plugin_completion().map(|(head, texts)| format!("{head}<{}", texts.join("|")))
+	};
+	assert_eq!(offer(":warp 1  a").as_deref(), Some(":warp 1  <show|add"));          // the last word
+	assert!(offer(":go my fo").unwrap().contains("my folder/"));                    // a path is all of it
+	assert_eq!(offer(":two a b").as_deref(), Some(":two a <bx"));
+	assert_eq!(offer(":two a").as_deref(), Some("<"));
+	assert_eq!(offer(":none a").as_deref(), Some("<"));
+	assert_eq!((offer(":e a"), offer(":warp")), (None, None));
+	j.set_mode(Mode::Edit);
+	j.poll_plugins();
+	assert!(j.cmd.contains("only texts"), "{}", j.cmd);
+}
+
+#[test]
 fn what_is_being_typed_stays() {
 	let mut j = jot_with("typing", "jot.command('late', function() jot.sleep(0.02) jot.cmd('set wrap') jot.print('done') jot.ask('And? ') end)", &[]);
 	j.run(":late");

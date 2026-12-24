@@ -800,7 +800,7 @@ fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
 	assert!(after.origin.x > before.origin.x + px(20.0) && after.right() == before.right(), "{before:?} {after:?}");
 	assert_eq!((after.origin.y, after.size.height), (before.origin.y, before.size.height));
 	cx.simulate_input("e /x");
-	cx.simulate_keystrokes("tab up down");                 // nothing to complete or recall in an answer
+	cx.simulate_keystrokes("tab up down");                 // nothing to complete (it does not say with what) or recall in an answer
 	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("Je /x", "text"));
 	assert!(view.read_with(cx, |v, _| v.jot.question() == Some("Name: ") && v.jot.preview_re.is_none()));
 	cx.simulate_keystrokes("enter");
@@ -816,6 +816,42 @@ fn a_plugin_asks_in_the_command_bar(cx: &mut TestAppContext) {
 	cx.executor().advance_clock(Duration::from_millis(50));
 	cx.run_until_parked();
 	assert!(view.read_with(cx, |v, _| v.jot.close));
+}
+
+#[gpui::test]
+fn the_list_completes_an_answer_and_a_command_of_a_plugin(cx: &mut TestAppContext) {
+	let mut j = new_jot();
+	let code = "local how = { complete = { 'one-a', 'One b', 'two' } } jot.map('f7', function() jot.print(jot.ask('Name: ', '', how)) end) jot.command('say', function(arg) jot.print('said ' .. arg) end, how)";
+	crate::config::run(&j.lua.clone(), "t.lua", code, &mut |what, a, b| j.host(what, a, b)).unwrap();
+	j.config_dir = dir_with("jot_ask_tab", &[("some.txt", "")]);
+	let (view, cx) = open_test(cx, j);
+	let open = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.bar.completing());
+	cx.simulate_keystrokes("f7");
+	cx.simulate_input("o");
+	assert!(!open(cx), "not before Tab");
+	cx.simulate_keystrokes("tab");
+	assert!(open(cx) && cmd(&view, cx) == "o" && view.read_with(cx, |v, _| !v.jot.show_hits));
+	cx.simulate_input("ne ");                              // typing narrows it, also with what is not a letter
+	assert!(open(cx));
+	cx.simulate_keystrokes("backspace down enter");
+	assert_eq!((cmd(&view, cx).as_str(), open(cx)), ("One b", false));
+	assert!(view.read_with(cx, |v, _| v.jot.question().is_some()), "Enter took the entry, not the answer");
+	cx.simulate_keystrokes("enter");
+	assert_eq!(cmd(&view, cx), "One b");
+	// Esc closes the list first, then the question
+	cx.simulate_keystrokes("f7 ctrl-space escape");
+	assert!(!open(cx) && view.read_with(cx, |v, _| v.jot.question().is_some()));
+	cx.simulate_input("T");
+	cx.simulate_keystrokes("tab");
+	assert_eq!((cmd(&view, cx).as_str(), open(cx)), ("two", false), "the only one is filled in at once");
+	cx.simulate_keystrokes("tab escape");
+	assert!(view.read_with(cx, |v, _| v.jot.question().is_none()));
+	view.update(cx, |v, _| { v.jot.set_mode(Mode::Command); v.jot.cmd = ":say x o".to_owned(); });
+	cx.run_until_parked();
+	cx.simulate_keystrokes("tab");
+	assert!(open(cx));
+	cx.simulate_keystrokes("tab enter");
+	assert_eq!(cmd(&view, cx), "said x one-a");
 }
 
 // Jot with one plugin

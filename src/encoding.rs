@@ -49,12 +49,17 @@ impl Encoding {
 		}
 	}
 
+	// for the command bar: Notepad and other Windows programs call it ANSI
+	pub fn label(self) -> &'static str {
+		if self == Cp1252 { "cp1252 (ANSI)" } else { self.name() }
+	}
+
 	pub fn parse(name: &str) -> Option<Self> {
 		match name.to_lowercase().as_str() {
 			"utf-8" | "utf8" => Some(Utf8),
 			"utf-16le" => Some(Utf16Le),
 			"utf-16be" => Some(Utf16Be),
-			"cp1252" | "windows-1252" => Some(Cp1252),
+			"cp1252" | "windows-1252" | "ansi" => Some(Cp1252),
 			_ => None,
 		}
 	}

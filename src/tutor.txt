@@ -72,7 +72,8 @@ Index
 		20.10 [Windows that stay open](*plugin-keep*)
 		20.11 [The look of windows](*plugin-look*)
 		20.12 [Lists that are searched](*plugin-lists*)
-		20.13 [Writing a help page](*plugin-help*)
+		20.13 [Completing with Tab](*plugin-complete*)
+		20.14 [Writing a help page](*plugin-help*)
 	21. [Quitting](*quitting*)
 
 JUMPING COMMAND *jumping*
@@ -381,9 +382,9 @@ the broken file is newer than the copy, it takes :w! to save it. A large file ([
 new file that takes the place of the old one, so its icon can still move.
 
 10.5 Encodings and line endings *encoding*
-Jot opens files in UTF-8, UTF-16 and Windows-1252 (cp1252, common in older Windows files) and saves each one the way it was, with its
+Jot opens files in UTF-8, UTF-16 and ANSI (Windows-1252 or cp1252, common in older Windows files) and saves each one the way it was, with its
 line endings and its BOM, the invisible marker that some files start with. As in Neovim, options say how the file is written:
-	fileencoding      utf-8, utf-16le, utf-16be or cp1252 (short: fenc)
+	fileencoding      utf-8, utf-16le, utf-16be or ansi (short: fenc). ansi and cp1252 are two names for the same
 	fileformat        the line endings: unix is LF, dos is CRLF (short: ff)
 	bomb              start the file with a BOM; :set nobomb leaves it out
 Set one to convert the file, and save it with :w. :set fenc=utf-8 ff=unix does both, and :set ff? tells you what it is now.
@@ -591,6 +592,7 @@ Names without local belong to that plugin only. Code that runs for 2 seconds wit
 20.3 The functions of Jot *plugin-functions*
 These work in a plugin and in your own files:
 	jot.command(name, fn)            a command of your own; fn gets what is typed after its name
+	jot.command(name, fn, { complete = ... })    the same, and Tab completes what is typed there: [section 20.13](*plugin-complete*)
 	jot.map(key, fn)                 a function in place of a command
 	jot.keymap()                     the shortcuts, a table for each: key ("ctrl+s") and text (":w<CR>"), or fn when it runs a function
 	jot.keymap("ctrl+s")             only this one, or nil when the key has no shortcut
@@ -627,6 +629,7 @@ jot.opt and jot.color, for the settings and the colors, are in [section 9.2](*co
 
 20.4 Running programs and waiting *plugin-run*
 	jot.ask(question, text)          asks in the command bar, and gives the answer, or nil after Esc
+	jot.ask(question, text, { complete = "dir" })    the same, and Tab completes the answer: [section 20.13](*plugin-complete*)
 	jot.run({ "git", "status" })     runs a program and gives a table with its exit code, out and err (its output and its errors)
 	jot.run({ ... }, { cwd = "~/x" })    the same in another folder than the working folder
 	jot.run({ ... }, { stdin = "text" }) the same, and the program reads this text
@@ -872,7 +875,25 @@ This lists what is still to do in the project:
 		until ev.key or ev.outside
 	end)
 
-20.13 Writing a help page *plugin-help*
+20.13 Completing with Tab *plugin-complete*
+A plugin can say what Tab fills in while you answer its question, and after its commands. Tab or Ctrl+Space opens the same list as in the text ([section 19.3](*lsp-completion*)): Up and Down choose, Enter or Tab insert, Esc closes it, and typing narrows it. When only one fits, it is filled in at once. After a folder, Tab again shows what is in it.
+	jot.ask("Folder: ", jot.cwd(), { complete = "dir" })
+	jot.command("fruit", function(arg) jot.print(arg) end, { complete = { "apple", "pear" } })
+complete can be:
+	"dir"                            folders
+	"file"                           folders and files
+	{ "apple", "pear" }              these texts
+	function(word, line) ... end     gives a table of texts. word is what is completed, line is all that is typed there
+Jot knows nothing about these texts: any plugin can put its own there. It shows only those that start with what is typed, in capitals or not. After a command a text of a table is one word, so :fruit apple p gives :fruit apple pear. In a question it is the whole answer, and so is a path in both.
+The function runs each time the list is opened, so it has to be quick, and it cannot wait: no jot.run without wait, jot.ask or jot.sleep. This completes the names of the open buffers:
+	jot.command("go", function(name) jot.cmd("b " .. name) end, { complete = function()
+		local names = {}
+		for i, buf in ipairs(jot.bufs()) do names[i] = buf:name() end
+		return names
+	end })
+In Neovim these are completion in vim.ui.input and complete in nvim_create_user_command.
+
+20.14 Writing a help page *plugin-help*
 The help page of a plugin is a text file in its folder doc, with the name of the plugin, as in Neovim: plugins/hello/doc/hello.txt. Then :help hello opens it. It cannot be saved there, like this page. Open the file itself with :e to write it, and type :e in the help page to see what you changed.
 It is plain text, and it can have links like this page:
 	OPTIONS *options*          at the end of a line, a name between two stars is a place that a link can go to

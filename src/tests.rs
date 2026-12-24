@@ -1343,8 +1343,8 @@ fn files_keep_their_encoding_until_it_is_set() {
 	let asks = |j: &mut Jot, what: &str| { j.run(&format!(":set {what}?")); j.cmd.clone() };
 	let types = |j: &mut Jot, s: &str| { j.ed.buf.edit(0, 0, s, 0, 0, buffer::EditKind::Other); j.text_changed(); };
 	j.run(":e a.txt");
-	assert!(j.cmd.ends_with("1L, 5B [cp1252]"), "{}", j.cmd);
-	assert_eq!((asks(&mut j, "fenc"), asks(&mut j, "ff"), asks(&mut j, "bomb")), ("fileencoding cp1252".to_owned(), "fileformat dos".to_owned(), "nobomb".to_owned()));
+	assert!(j.cmd.ends_with("1L, 5B [cp1252 (ANSI)]"), "{}", j.cmd);
+	assert_eq!((asks(&mut j, "fenc"), asks(&mut j, "ff"), asks(&mut j, "bomb")), ("fileencoding cp1252 (ANSI)".to_owned(), "fileformat dos".to_owned(), "nobomb".to_owned()));
 	types(&mut j, "€");
 	j.run(":w");
 	assert!(j.cmd.ends_with("1L, 6B written"), "{}", j.cmd);
@@ -1412,6 +1412,7 @@ fn fileformat_changes_every_line_ending_in_one_step() {
 	assert_eq!(state(&j).0, "one\ntwo\nthree");
 	// without a line ending nothing changes but what Enter makes
 	let mut j = new_jot();
-	j.run(":set ff=dos fenc=cp1252");
+	j.run(":set ff=dos fenc=ANSI");
+	assert_eq!(j.option("fenc"), Some("scp1252".to_owned()));
 	assert_eq!((j.ed.buf.newline(), j.dirty, j.option("ff")), ("\r\n", false, Some("sdos".to_owned())));
 }

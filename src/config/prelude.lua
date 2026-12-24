@@ -65,14 +65,14 @@ jot.color = setmetatable({}, {
 })
 
 local owner = ""         -- the plugin whose code runs now; "" is a configuration file
-local task               -- the call that runs now: { co, owner, waits, chain }
+local task               -- the call that runs now: { co, owner, waits, chain, complete }
                          -- chain: the functions of jot.on that led to it, ",3,8,". What it does is not reported to them,
                          -- or a function that saves would run at its own save, for ever.
 local function chain() return task and task.chain end
 
 local handlers = {}      -- the functions of jot.on: number -> { fn, owner }
 local keys = {}          -- the functions of jot.map: number -> { fn, owner }
-local commands = {}      -- the functions of jot.command: name -> { fn, owner }
+local commands = {}      -- the functions of jot.command: name -> { fn, owner, complete }
 local watches = {}       -- the functions of jot.watch: number -> { fn, owner, path }
 local waiting = {}       -- the calls that wait: number -> task
 local options = {}       -- plugin -> what jot.plugin said about it
@@ -154,10 +154,23 @@ function jot.plugin(name, opts)
 	call("plugin", name, owner)
 end
 
-function jot.command(name, fn)
-	if type(name) ~= "string" or type(fn) ~= "function" then error('usage: jot.command("hello", function(arg) ... end)', 2) end
+-- What Tab fills in, from { complete = ... }: "dir" (folders), "file" (folders and files), a table of texts, or a function
+-- that gives one. The names are those of vim.ui.input and nvim_create_user_command.
+local function completion(usage, opts)
+	if opts == nil then return end
+	local c = type(opts) == "table" and opts.complete
+	if type(opts) ~= "table" or c and c ~= "dir" and c ~= "file" and type(c) ~= "table" and type(c) ~= "function" then
+		error("usage: " .. usage .. ', where complete is "dir", "file", a table of texts or a function that gives one', 3)
+	end
+	return c
+end
+
+function jot.command(name, fn, opts)
+	local usage = 'jot.command("hello", function(arg) ... end), and { complete = { "one", "two" } } after it if needed'
+	if type(name) ~= "string" or type(fn) ~= "function" then error("usage: " .. usage, 2) end
+	local complete = completion(usage, opts)
 	call("command", name, owner)
-	commands[name] = { fn = fn, owner = owner }
+	commands[name] = { fn = fn, owner = owner, complete = complete }
 end
 
 -- event: "open", "presave" (its text can still be changed), "save", "enter", "leave", "close", "dirchanged", or "quit": Jot is
@@ -668,8 +681,11 @@ function jot.run(args, opts)
 end
 
 -- the answer, or nil after Esc
-function jot.ask(question, text)
-	if type(question) ~= "string" or text ~= nil and type(text) ~= "string" then error('usage: jot.ask("Name: "), and the text to start with after it if needed', 2) end
+function jot.ask(question, text, opts)
+	local usage = 'jot.ask("Name: "), and the text to start with and { complete = "dir" } after it if needed'
+	if type(question) ~= "string" or text ~= nil and type(text) ~= "string" then error("usage: " .. usage, 2) end
+	local complete = completion(usage, opts)
+	if task then task.complete = complete end           -- for as long as it waits, see dispatch.complete
 	return wait("jot.ask", "ask", question, text)
 end
 
@@ -824,6 +840,28 @@ end
 function dispatch.command(name, arg)
 	local c = commands[name]
 	if c then return go({ co = create(c.fn), owner = c.owner, chain = chain() }, arg) end
+end
+
+-- Tab after the command `name`, or in the answer to the question with the number `name`. `line` is what is typed there and
+-- `word` the part that is completed (Neovim's ArgLead). The host picks those that fit.
+function dispatch.complete(name, word, line)
+	local c = commands[name] or waiting[name]
+	local from = c and c.complete
+	if not from then return end
+	if type(from) == "string" then
+		host("candidates", from)
+		return
+	end
+	local ok, list = true, from
+	if type(from) == "function" then ok, list = pcall(as, c.owner, from, word, line) end
+	if not ok then return c.owner, list end
+	local texts = {}
+	for i, text in ipairs(type(list) == "table" and list or {}) do
+		if type(text) ~= "string" and type(text) ~= "number" then list = false break end
+		texts[i] = text
+	end
+	if list ~= nil and type(list) ~= "table" then return c.owner, "complete needs a table with only texts" end
+	host("candidates", "list", table.concat(texts, "\0"))
 end
 
 function dispatch.key(n)
