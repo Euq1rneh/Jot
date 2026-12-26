@@ -635,7 +635,6 @@ impl Jot {
 		}
 		self.ed.changed = false;                 // noted here, and a :w may follow before the next frame
 		if i != cur {
-			// ponytail: the whole text for each edit, which only a plugin that makes hundreds in another buffer will feel
 			if self.swap_stale && !is_page(&self.filename) {
 				self.write_swap();
 			}

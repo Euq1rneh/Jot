@@ -215,7 +215,6 @@ impl Buffer {
 	// of the old one is a new icon to the Windows desktop, which puts it in the first free spot.
 	// A crash halfway would leave a broken file, so the text first goes to `copy`: a complete recovery file (`head` is how
 	// one starts), which :recover opens. It is deleted once the file is written.
-	// ponytail: a large file still goes through save, in place it would have to be written twice.
 	pub fn save_in_place(&mut self, path: &Path, copy: &Path, head: &str) -> io::Result<()> {
 		if self.mapped.is_some() {
 			return self.save(path);
@@ -885,7 +884,6 @@ impl Buffer {
 
 	// Up to `n` matches as (start, end): the one at the caret, then the next ones in the direction of the search, going
 	// round at the end like F3 does.
-	// ponytail: gives up after NEAR_MAX bytes of text; a thread (like find_until) would find the ones further away.
 	pub fn matches_near(&self, re: &Regex, caret: usize, forward: bool, n: usize) -> Vec<(usize, usize)> {
 		let line = self.line_col(caret).0;
 		let start = self.line_to_char(line);

@@ -317,7 +317,6 @@ impl Win {
 
 	// Beside the text, from the top left corner of its own strip: as many columns as it wants, and all rows. x, y, rows and
 	// margin do not count.
-	// ponytail: at most 4 of 10 columns for each, so a few on one side can leave no room for the text
 	fn place_beside(&self, cols: usize, rows: usize, border: Border) -> Place {
 		let frame = (border != Border::None) as i64;
 		let all = cols as i64;
@@ -430,7 +429,6 @@ impl Win {
 	}
 
 	// w:put: `text` over what is there, from the line `line` (from 0). `col` counts cells from 0, or is "center" or "right".
-	// ponytail: a character is taken for one cell, so wide ones (Chinese, emoji) push what comes after them to the right
 	fn put(&mut self, line: usize, col: &str, cols: usize, text: &str, color: Option<Rgba>) {
 		if self.file.is_some() || self.coming.is_some() {
 			self.set("");

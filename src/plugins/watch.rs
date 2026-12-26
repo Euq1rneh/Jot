@@ -2,8 +2,6 @@
 //
 // One thread looks at the time of the last change of each of them, twice a second. A folder gets a new time when something in
 // it is added, removed or renamed. No handle stays open, so other programs can delete or rename what is watched.
-// ponytail: no notifications of the system, which need a crate or code for each system. A network drive or a FAT disk that
-// does not keep the time of a folder reports nothing.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

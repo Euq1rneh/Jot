@@ -19,9 +19,6 @@
 //   - `sync` is called every frame with every buffer: it opens new files, sends the edits a Buffer recorded
 //     (Buffer::track / take_changes, incremental sync), closes what is gone, and starts the server when it is needed
 // Positions are converted by Buffer (chars <-> UTF-16 columns); Events carry the server's own numbers.
-// ponytail: one server per entry of servers.lua with one root (the first file's); a server that died stays dead
-// until :lsp restart; diagnostics are not moved by edits made after they
-// arrived (the server sends new ones a moment later).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -340,7 +337,6 @@ impl Log {
 }
 
 fn free_port() -> io::Result<u16> {
-	// ponytail: the port is free when asked for, and could be taken before the server binds it; Jot then reports it
 	Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
@@ -1105,15 +1101,15 @@ impl Lsp {
 				}
 				if let Some(words) = gone {
 					let note = s.exit_note();
-					died = Some(format!("{} stopped{note}{words}", s.name));
+					died = Some((format!("{} stopped{note}", s.name), words));
 				}
 			}
-			if let Some(why) = died {
-				*slot = Slot::Failed(why.clone());
+			if let Some((why, words)) = died {
+				*slot = Slot::Failed(format!("{why}{words}"));
 				for d in docs.values_mut().filter(|d| d.slot == i) {
 					d.open = false;
 				}
-				out.push(Event::Died(why));
+				out.push(Event::Died(format!("{why}, :lsp restart starts it again{words}")));
 			}
 		}
 		out

@@ -37,7 +37,6 @@ pub type Host<'a> = &'a mut dyn FnMut(&str, &str, &str) -> Option<String>;
 // When the Lua code that runs now has to be done. Time that Jot itself takes for it does not count.
 //  A call that can wait is paused, and never goes on: unlike an error, no pcall can catch that. Other code (a
 // configuration file, a table.sort) gets an error the next time.
-// ponytail: one slow string.find is not seen, and a pcall in a loop inside table.sort goes on; only a second thread could end those
 #[derive(Default)]
 struct Limit {
 	until: Cell<Option<Instant>>,    // None: no Lua runs

@@ -89,6 +89,34 @@ fn a_plugin_adds_commands_and_gets_its_options() {
 }
 
 #[test]
+fn options_are_merged_over_the_defaults() {
+	let mut j = jot_go("merge", "local defaults = { on = true, name = 'a', list = { 1, 2, 3 }, none = { 1 }, color = { add = 'x', del = 'y' }, deep = { a = { b = 1, c = 2 } } }\n\
+		local opts = { on = false, list = { 9 }, none = {}, color = { add = 'z' }, deep = { a = { c = 3 } }, new = 5 }\n\
+		local m = jot.merge(defaults, opts)\n\
+		if arg == 'bad' then jot.merge(defaults) end\n\
+		jot.print(m.on, m.name, #m.list, m.list[1], #m.none, m.color.add, m.color.del, m.deep.a.b, m.deep.a.c, m.new)\n\
+		if arg == 'inputs' then jot.print(defaults.on, defaults.color.add, defaults.deep.a.c, defaults.new, opts.name, opts.color.del) end", &[]);
+	j.run(":go");
+	assert_eq!(j.cmd, "false a 1 9 0 z y 1 3 5");
+	j.run(":go inputs");
+	assert_eq!(j.cmd, "true x 2 nil nil nil");
+	j.run(":go bad");
+	assert!(j.cmd.starts_with("E: a/init.lua:") && j.cmd.contains("usage: jot.merge("), "{}", j.cmd);
+}
+
+// the example of the tutor, with and without options
+#[test]
+fn the_merge_example_of_the_tutor_works() {
+	let example = crate::TUTOR.split("*jot-merge*\n").nth(1).unwrap();
+	let code = &example[example.find("\tlocal config").unwrap()..example.find("Now :hello").unwrap()];
+	for (opts, want) in [("", "Hello <Ann, Bob>"), (", { marks = { after = '!' }, names = { 'Eve' } }", "Hello <Eve!")] {
+		let mut j = jot_with("merge-tutor", &format!("jot.plugin('hello'{opts})"), &[("plugins/hello/init.lua", code)]);
+		j.run(":hello");
+		assert_eq!(j.cmd, want);
+	}
+}
+
+#[test]
 fn a_plugin_that_cannot_be_loaded_is_reported_and_the_rest_goes_on() {
 	let mut j = jot_with("broken", "jot.plugin('bad')\njot.plugin('gone')\njot.plugin('good')\njot.opt.wrap = true", &[
 		("plugins/bad/init.lua", "jot.command('half', function() end)\njot.map('f5', function() end)\nerror('no luck')"),

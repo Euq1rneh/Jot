@@ -855,6 +855,9 @@ The program itself is found by its name in the lsp folder next to servers.lua (o
 	:lsp restart         stop them, they start again when needed
 	:lsp log             the last messages to and from it (:set lsplog keeps all of them in lsp.log)
 
+When a server crashes, the command bar says so.
+Jot does not start it again by itself: :lsp restart does.
+
 In the list of :action Up and Down choose, Enter does it, Esc closes it.
 The letter in front says what it is: q fixes a problem, r is a refactoring, s is for the whole file.
 
@@ -952,6 +955,7 @@ Save it as init.lua in a new folder hello in the plugins folder, add jot.plugin(
 	end)
 
 The three dots are the table with its options, from settings.lua.
+With more than one or two options, put the defaults in one place with [jot.merge](*jot-merge*).
 After a change, :plugin hello reload loads it again.
 
 A larger plugin can have more files: require("part") runs part.lua of the same folder and gives what it returns, or what the plugin named part returns when there is one.
@@ -987,6 +991,9 @@ Files and folders
 	[jot.list](*jot-list*)       what is in a folder
 	[jot.cwd](*jot-cwd*)        the working folder
 	[jot.data](*jot-data*)       a folder for what your plugin keeps
+
+Options
+	[jot.merge](*jot-merge*)      the options over your defaults
 
 The other functions are in the sections after this one:
 
@@ -1226,6 +1233,35 @@ This counts how often you ran it, also after Jot was closed:
 		jot.write(file, tostring(n))
 		jot.print("run " .. n .. " times, now in " .. jot.cwd())
 	end)
+
+
+== jot.merge(defaults, opts) == *jot-merge*
+
+Puts the options that somebody gave to your plugin over your defaults, and gives the result as a new table.
+Both tables stay as they are.
+
+What is in opts wins, also when it is false.
+A table with names is merged in the same way, so one color can be changed and the others keep their default.
+A list, like { "a", "b" }, is replaced as a whole.
+
+Example, as init.lua of a plugin called hello:
+
+	local config = jot.merge({
+		greeting = "Hello",
+		marks = { before = "<", after = ">" },
+		names = { "Ann", "Bob" },
+	}, ...)
+	jot.command("hello", function()
+		local names = table.concat(config.names, ", ")
+		jot.print(config.greeting .. " " .. config.marks.before .. names .. config.marks.after)
+	end)
+
+Now :hello says Hello <Ann, Bob>.
+With this line in settings.lua it says Hello <Eve!, because only after and names are replaced:
+
+	jot.plugin("hello", { marks = { after = "!" }, names = { "Eve" } })
+
+In Neovim this is vim.tbl_deep_extend("force", defaults, opts).
 
 
 20.4 Running programs and waiting *plugin-run*

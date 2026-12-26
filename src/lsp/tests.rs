@@ -220,7 +220,7 @@ fn requests_are_answered_with_events() {
 	assert!(matches!(&ev[1], Event::Message(m) if m == "no definition found"));
 	drop(input);
 	let ev = l.poll();
-	assert!(matches!(&ev[0], Event::Died(m) if m.starts_with("fake stopped")));
+	assert!(matches!(&ev[0], Event::Died(m) if m == "fake stopped, :lsp restart starts it again"));
 	assert!(l.status(P).contains("stopped"));
 	assert!(l.request(Req::Hover { full: false }, P, (0, 0)).is_err());
 	l.sync(true, &mut [(P.to_owned(), &mut a)]);

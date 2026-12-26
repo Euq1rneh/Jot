@@ -51,7 +51,6 @@ impl Jot {
 	}
 
 	// A buffer with the file stays open, as in Neovim, so :w brings it back.
-	// ponytail: Jot stands still meanwhile, which a folder with very many files will show. A thread if that hurts
 	fn delete(&mut self, path: &Path) -> Result<(), String> {
 		self.not_above_work_dir(path)?;
 		self.poll_save(true);                          // an autosave on its thread would write it again

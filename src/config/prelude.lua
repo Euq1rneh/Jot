@@ -98,6 +98,12 @@ local function wait(name, what, a, b)
 	return yield()
 end
 
+local function copy(t)
+	local new = {}
+	for k, v in pairs(t) do new[k] = v end
+	return new
+end
+
 function jot.map(key, text)
 	if type(key) ~= "string" or type(text) ~= "string" and type(text) ~= "function" then
 		error('usage: jot.map("ctrl+q", ":q<CR>"), or a function in place of the text', 2)
@@ -152,6 +158,20 @@ function jot.plugin(name, opts)
 	if type(name) ~= "string" or opts ~= nil and type(opts) ~= "table" then error('usage: jot.plugin("git"), or jot.plugin("git", { program = "git" })', 2) end
 	options[name] = opts or {}
 	call("plugin", name, owner)
+end
+
+-- a table with names in it, or an empty one, and not a list
+local function named(v) return type(v) == "table" and v[1] == nil end
+
+-- A new table: the defaults, with opts over them. Tables with names are merged too, a list is replaced as a whole
+-- (vim.tbl_deep_extend("force", defaults, opts) in Neovim).
+function jot.merge(defaults, opts)
+	if type(defaults) ~= "table" or type(opts) ~= "table" then error('usage: jot.merge({ program = "git" }, opts)', 2) end
+	local all = copy(defaults)
+	for k, v in pairs(opts) do
+		all[k] = named(v) and named(all[k]) and jot.merge(all[k], v) or v
+	end
+	return all
 end
 
 -- What Tab fills in, from { complete = ... }: "dir" (folders), "file" (folders and files), a table of texts, or a function
@@ -732,12 +752,6 @@ end
 
 -- These read any file, and take compiled Lua, which can crash Jot. jot.source is the way to run another file.
 _G.dofile, _G.loadfile, _G.load = nil, nil, nil
-
-local function copy(t)
-	local new = {}
-	for k, v in pairs(t) do new[k] = v end
-	return new
-end
 
 local shared = _G
 
