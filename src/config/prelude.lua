@@ -65,14 +65,14 @@ jot.color = setmetatable({}, {
 })
 
 local owner = ""         -- the plugin whose code runs now; "" is a configuration file
-local task               -- the call that runs now: { co, owner, waits, chain, complete }
+local task               -- the call that runs now: { co, owner, waits, chain, complete, where }
                          -- chain: the functions of jot.on that led to it, ",3,8,". What it does is not reported to them,
                          -- or a function that saves would run at its own save, for ever.
 local function chain() return task and task.chain end
 
 local handlers = {}      -- the functions of jot.on: number -> { fn, owner }
 local keys = {}          -- the functions of jot.map: number -> { fn, owner }
-local commands = {}      -- the functions of jot.command: name -> { fn, owner, complete }
+local commands = {}      -- the functions of jot.command: name -> { fn, owner, complete, where }
 local watches = {}       -- the functions of jot.watch: number -> { fn, owner, path }
 local waiting = {}       -- the calls that wait: number -> task
 local options = {}       -- plugin -> what jot.plugin said about it
@@ -155,31 +155,32 @@ function jot.plugin(name, opts)
 end
 
 -- What Tab fills in, from { complete = ... }: "dir" (folders), "file" (folders and files), a table of texts, or a function
--- that gives one. The names are those of vim.ui.input and nvim_create_user_command.
+-- that gives one. The names are those of vim.ui.input and nvim_create_user_command. With popup = true they are in the list
+-- that completes code, and not in the status bar.
 local function completion(usage, opts)
 	if opts == nil then return end
 	local c = type(opts) == "table" and opts.complete
 	if type(opts) ~= "table" or c and c ~= "dir" and c ~= "file" and type(c) ~= "table" and type(c) ~= "function" then
 		error("usage: " .. usage .. ', where complete is "dir", "file", a table of texts or a function that gives one', 3)
 	end
-	return c
+	return c, opts.popup and "popup " or ""
 end
 
 function jot.command(name, fn, opts)
 	local usage = 'jot.command("hello", function(arg) ... end), and { complete = { "one", "two" } } after it if needed'
 	if type(name) ~= "string" or type(fn) ~= "function" then error("usage: " .. usage, 2) end
-	local complete = completion(usage, opts)
+	local complete, where = completion(usage, opts)
 	call("command", name, owner)
-	commands[name] = { fn = fn, owner = owner, complete = complete }
+	commands[name] = { fn = fn, owner = owner, complete = complete, where = where }
 end
 
--- event: "open", "presave" (its text can still be changed), "save", "enter", "leave", "close", "dirchanged", or "quit": Jot is
--- about to close. fn gets the buffer, at "dirchanged" the new working folder.
+-- event: "open", "presave" (its text can still be changed), "save", "enter", "leave", "close", "dirchanged", "resize", or "quit":
+-- Jot is about to close. fn gets the buffer, at "dirchanged" the new working folder, at "resize" what jot.size() gives.
 function jot.on(event, fn)
 	if type(event) ~= "string" or type(fn) ~= "function" then error('usage: jot.on("save", function(buf) ... end)', 2) end
 	last = last + 1
 	call("on", last .. "\0" .. event, owner)
-	handlers[last] = { fn = fn, owner = owner }
+	handlers[last] = { fn = fn, owner = owner, event = event }
 end
 
 function jot.print(...)
@@ -433,7 +434,13 @@ end
 local function box(usage, o, last)
 	local mt, mr, mb, ml = sides(usage, o.margin)
 	local pt, pr, pb, pl = sides(usage, o.padding)
-	return (places(usage, 3, o.x, o.y, o.cols, o.rows, mt, mr, mb, ml, pt, pr, pb, pl, last))         -- the brackets keep the level right
+	local all = {}
+	for i, k in ipairs({ "x", "y", "cols", "rows" }) do
+		local v = o[k]                        -- "50%" goes as it is
+		all[i] = type(v) == "string" and v:match("^%d+%.?%d*%%$") or places(usage, 3, v)
+	end
+	all[5] = places(usage, 3, mt, mr, mb, ml, pt, pr, pb, pl, last)
+	return table.concat(all, " ")
 end
 
 -- a table of lines, or a text
@@ -456,11 +463,11 @@ function Win.__index(w, k)
 	return methods[k]
 end
 
--- border, title_pos, footer, footer_pos and colors; `new`: a window that is wrong is not opened
+-- border, title_pos, title_size, footer, footer_pos, footer_size and colors; `new`: a window that is wrong is not opened
 local function look(usage, w, opts, new)
 	local colors = opts.colors or {}
 	if type(colors) ~= "table" then error("usage: " .. usage, 3) end
-	local all = { border = opts.border, title_pos = opts.title_pos, footer = opts.footer, footer_pos = opts.footer_pos, side = opts.side }
+	local all = { border = opts.border, title_pos = opts.title_pos, title_size = opts.title_size, footer = opts.footer, footer_pos = opts.footer_pos, footer_size = opts.footer_size, side = opts.side, movable = opts.movable, resizable = opts.resizable }
 	for name, color in pairs(colors) do all["color " .. tostring(name)] = color end
 	for name, value in pairs(all) do
 		local r = host("win look", w.id .. "\0\0" .. name, tostring(value))
@@ -472,13 +479,15 @@ local function look(usage, w, opts, new)
 end
 
 function jot.window(opts)
-	local usage = 'jot.window({ cols = 40, rows = 10 }), and x, y, parent, margin, padding, gap, border, title, title_pos, footer, footer_pos, colors, side, keep, input ("" or a text to start with) and multiline if needed'
+	local usage = 'jot.window({ cols = 40, rows = "50%" }), and x, y, parent, margin, padding, gap, border, title, title_pos, title_size, footer, footer_pos, footer_size, colors, side, keep, external, movable, resizable, input ("" or a text to start with) and multiline if needed'
 	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.footer ~= nil and type(opts.footer) ~= "string" or opts.input ~= nil and type(opts.input) ~= "string" or opts.parent ~= nil and getmetatable(opts.parent) ~= Win then error("usage: " .. usage, 2) end
+	if opts.external and (opts.parent or opts.side) then error("a window with external = true is outside of Jot, so it has no parent and no side", 2) end
 	local at = box(usage, opts, opts.gap)
 	local id = call_id("jot.window")
 	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.multiline and "\0m" .. (opts.input or "") or opts.input and "\0i" .. opts.input or ""), opts.title) }, Win)
 	windows[w.id] = w
-	if opts.keep then ask("win keep", w.id .. "\0", owner) end
+	if opts.keep or opts.external then ask("win keep", w.id .. "\0", owner) end
+	if opts.external then ask("win external", w.id .. "\0") end
 	look(usage, w, opts, true)
 	return w
 end
@@ -523,7 +532,7 @@ function methods:file(path, line)
 end
 
 function methods:move(opts)
-	local usage = "w:move({ x = 1, y = 1, cols = 40, rows = 10, margin = 0, padding = 0, border = \"single\", title = \"\", footer = \"\", colors = {} }), what is left out stays as it is"
+	local usage = "w:move({ x = 1, y = 1, cols = 40, rows = \"50%\", margin = 0, padding = 0, border = \"single\", title = \"\", footer = \"\", colors = {}, movable = true, resizable = true }), what is left out stays as it is"
 	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.footer ~= nil and type(opts.footer) ~= "string" then error("usage: " .. usage, 2) end
 	ask("win move", win(usage, self) .. box(usage, opts, opts.title and 1), opts.title)
 	look(usage, self, opts)
@@ -626,7 +635,7 @@ end
 --   click = 1             a click (2: a double click) on `line` and `col`; no line below the last one
 --   hover = true          the pointer is on another `line`
 --   wheel = 3             the wheel, in lines; negative is up
---   size = true           jot.size() is not what it was
+--   size = true           jot.size() or the size of the window is not what it was
 --   outside = true        a click beside the windows
 --   results = true        a list has found something else, or more; `list` says which one
 -- and `window`, where it happened.
@@ -684,8 +693,8 @@ end
 function jot.ask(question, text, opts)
 	local usage = 'jot.ask("Name: "), and the text to start with and { complete = "dir" } after it if needed'
 	if type(question) ~= "string" or text ~= nil and type(text) ~= "string" then error("usage: " .. usage, 2) end
-	local complete = completion(usage, opts)
-	if task then task.complete = complete end           -- for as long as it waits, see dispatch.complete
+	local complete, where = completion(usage, opts)
+	if task then task.complete, task.where = complete, where end           -- for as long as it waits, see dispatch.complete
 	return wait("jot.ask", "ask", question, text)
 end
 
@@ -849,7 +858,7 @@ function dispatch.complete(name, word, line)
 	local from = c and c.complete
 	if not from then return end
 	if type(from) == "string" then
-		host("candidates", from)
+		host("candidates", c.where .. from)
 		return
 	end
 	local ok, list = true, from
@@ -861,7 +870,7 @@ function dispatch.complete(name, word, line)
 		texts[i] = text
 	end
 	if list ~= nil and type(list) ~= "table" then return c.owner, "complete needs a table with only texts" end
-	host("candidates", "list", table.concat(texts, "\0"))
+	host("candidates", c.where .. "list", table.concat(texts, "\0"))
 end
 
 function dispatch.key(n)
@@ -875,7 +884,7 @@ end
 
 function dispatch.event(n, id, path, from)
 	local h = handlers[n]
-	if h then return go({ co = create(h.fn), owner = h.owner, chain = from .. n .. "," }, id == "0" and path or buffer(id, path)) end
+	if h then return go({ co = create(h.fn), owner = h.owner, chain = from .. n .. "," }, h.event == "resize" and jot.size() or id == "0" and path or buffer(id, path)) end
 end
 
 function dispatch.watched(n)

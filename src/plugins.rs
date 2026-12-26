@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use mlua::IntoLuaMulti;
 
+use crate::editor::Editor;
 use crate::buffer::Buffer;
 use crate::disk::Disk;
 use crate::{Error, Jot, Message, Mode, NO_NAME, PLUGINS_DIR_NAME, SETTINGS_FILE, SHELL_MAX, config, file_name_of, is_page, key_label, parse_key, path_key};
@@ -69,9 +70,9 @@ struct Handler {
 	file: String,                // the configuration file that set it up, which does so again when it is sourced again
 }
 
-const EVENTS: [&str; 8] = ["open", "presave", "save", "enter", "leave", "close", "dirchanged", "quit"];
+const EVENTS: [&str; 9] = ["open", "presave", "save", "enter", "leave", "close", "dirchanged", "resize", "quit"];
 
-// something that happened to a buffer with a file, for jot.on; or `path` is the new working folder
+// something that happened to a buffer with a file, for jot.on; or `path` is the new working folder; or Jot has another size
 struct Event {
 	what: &'static str,
 	id: u64,
@@ -143,6 +144,73 @@ impl Plugins {
 	// a configuration file is about to run (again)
 	pub fn forget_file(&mut self, file: &str) {
 		self.handlers.retain(|h| !h.owner.is_empty() || h.file != file);
+	}
+}
+
+// a \0 in front: it is what was asked for, not an error
+fn give(r: Result<String, String>) -> Option<String> {
+	Some(r.map_or_else(|e| e, |text| format!("\0{text}")))
+}
+
+// the end may not come before the start
+fn range(b: &Buffer, n: &[usize]) -> Result<Range<usize>, String> {
+	let (from, to) = (position(b, n[0], n[1]), position(b, n[2], n[3]));
+	if from <= to { Ok(from..to) } else { Err("the end is in front of the start".to_owned()) }
+}
+
+// what jot.buf tells about a text; None: `what` is something that changes it
+fn read_buf(ed: &Editor, what: &str, n: &[usize]) -> Result<Option<String>, String> {
+	let b = &ed.buf;
+	Ok(Some(match what {
+		"count" => b.len_lines().to_string(),
+		"lines" => {
+			let to = n[n.len() - 1].min(b.len_lines());
+			(n[0] - 1..to).map(|l| b.line_text(l)).collect::<Vec<_>>().join("\n")
+		}
+		"text" => {
+			let r = if n.is_empty() { 0..b.len_chars() } else { range(b, n)? };
+			b.slice_string(r.start, r.end).replace("\r\n", "\n")
+		}
+		"caret" => line_col(b, ed.caret),
+		"selection" if ed.anchor == ed.caret => String::new(),
+		"selection" => format!("{} {}", line_col(b, ed.anchor.min(ed.caret)), line_col(b, ed.anchor.max(ed.caret))),
+		_ => return Ok(None),
+	}))
+}
+
+// what jot.buf changes: the chars that go, and what comes there
+fn buf_edit(ed: &Editor, what: &str, n: &[usize], text: &str) -> Result<(Range<usize>, String), String> {
+	let b = &ed.buf;
+	if b.read_only() {
+		return Err("this file is still being read".to_owned());
+	}
+	let count = b.len_lines();
+	let too_far = || format!("the buffer has only {count} lines");
+	if n.first().is_some_and(|&l| l > count + (what == "set_lines") as usize) || what == "replace" && n[2] > count {
+		return Err(too_far());
+	}
+	match what {
+		"insert" => Ok((ed.anchor.min(ed.caret)..ed.anchor.max(ed.caret), text.to_owned())),
+		"replace" => Ok((range(b, n)?, text.to_owned())),
+		"set_lines" => {
+			// lines a up to (not including) z; counted from 0
+			let (a, z, new) = (n[0] - 1, n[1] - 1, n[2]);
+			if z < a {
+				return Err("the end is in front of the start".to_owned());
+			}
+			if z > count {
+				return Err(too_far());
+			}
+			Ok(match (z > a, new > 0) {
+				(true, true) => (b.line_to_char(a)..b.line_end(z - 1), text.to_owned()),
+				(false, true) if a == count => (b.len_chars()..b.len_chars(), format!("\n{text}")),
+				(false, true) => (b.line_to_char(a)..b.line_to_char(a), format!("{text}\n")),
+				// lines go with a line ending: their own, or for the last ones the one in front of them
+				(_, false) if z < count => (b.line_to_char(a)..b.line_to_char(z), String::new()),
+				(_, false) => (if a == 0 { 0 } else { b.line_end(a - 1) }..b.len_chars(), String::new()),
+			})
+		}
+		other => unreachable!("prelude.lua asked for buf {other}"),
 	}
 }
 
@@ -515,83 +583,34 @@ impl Jot {
 		let (id, n) = a.split_once('\0').expect("the prelude sends a buffer");
 		let n: Vec<usize> = n.split_whitespace().map(|d| d.parse().unwrap_or(usize::MAX)).collect();
 		let i = (0..self.docs.len()).find(|&i| self.doc_id(i).to_string() == id);
+		let closed = self.plugins.closed.iter().find(|d| d.id.to_string() == id);
 		let ed = match i {
 			Some(i) if i == self.cur => &self.ed,
 			Some(i) => &self.docs[i].as_ref().expect("only the current one is out").ed,
-			None => &self.plugins.closed.iter().find(|d| d.id.to_string() == id).ok_or("this buffer is closed")?.ed,
-		};
-		let b = &ed.buf;
-		let (from, to) = (ed.anchor.min(ed.caret), ed.anchor.max(ed.caret));
-		// the end may not come before the start
-		let range = || {
-			let (from, to) = (position(b, n[0], n[1]), position(b, n[2], n[3]));
-			if from <= to { Ok(from..to) } else { Err("the end is in front of the start".to_owned()) }
+			None => &closed.ok_or("this buffer is closed")?.ed,
 		};
 		match what {
-			"name" => return Ok(match i {
-				Some(i) => self.doc_name(i),
-				None => self.plugins.closed.iter().find(|d| d.id.to_string() == id).map_or_else(String::new, |d| file_name_of(Path::new(&d.filename))),
-			}),
+			"name" => return Ok(i.map_or_else(|| closed.map_or_else(String::new, |d| file_name_of(Path::new(&d.filename))), |i| self.doc_name(i))),
 			"changed" => return Ok(if i.is_some_and(|i| self.doc_dirty(i)) { "yes" } else { "" }.to_owned()),
-			"count" => return Ok(b.len_lines().to_string()),
-			"lines" => {
-				let to = n[n.len() - 1].min(b.len_lines());
-				return Ok((n[0] - 1..to).map(|l| b.line_text(l)).collect::<Vec<_>>().join("\n"));
+			_ => if let Some(answer) = read_buf(ed, what, &n)? {
+				return Ok(answer);
 			}
-			"text" => {
-				let r = if n.is_empty() { 0..b.len_chars() } else { range()? };
-				return Ok(b.slice_string(r.start, r.end).replace("\r\n", "\n"));
-			}
-			"caret" => return Ok(line_col(b, ed.caret)),
-			"selection" if from == to => return Ok(String::new()),
-			"selection" => return Ok(format!("{} {}", line_col(b, from), line_col(b, to))),
-			_ => {}
 		}
 		let i = i.ok_or("this buffer is closed")?;           // from here on it is changed
 		match what {
-			"switch" => {
-				self.caused_by(text, |j| j.switch_to(i));
-				return Ok(String::new());
-			}
+			"switch" => self.caused_by(text, |j| j.switch_to(i)),
 			"go" => {
-				let idx = position(b, n[0], n[1]);
+				let idx = position(&ed.buf, n[0], n[1]);
 				if i == self.cur { &mut self.ed } else { &mut self.docs[i].as_mut().expect("as above").ed }.jump_to(idx);
-				return Ok(String::new());
 			}
-			_ => {}
-		}
-
-		if self.doc_full(i).is_some() || self.doc_path(i).ends_with('/') || self.output_index() == Some(i) {
-			return Err("this buffer cannot be changed".to_owned());
-		}
-		if b.read_only() {
-			return Err("this file is still being read".to_owned());
-		}
-		let count = b.len_lines();
-		if n.first().is_some_and(|&l| l > count + (what == "set_lines") as usize) || what == "replace" && n[2] > count {
-			return Err(format!("the buffer has only {count} lines"));
-		}
-		let (at, text): (Range<usize>, String) = match what {
-			"insert" => (from..to, text.to_owned()),
-			"replace" => (range()?, text.to_owned()),
-			"set_lines" => {
-				// lines a up to (not including) z; counted from 0
-				let (a, z, new) = (n[0] - 1, n[1] - 1, n[2]);
-				if z < a || z > count {
-					return Err(if z < a { "the end is in front of the start".to_owned() } else { format!("the buffer has only {count} lines") });
+			_ => {
+				if self.doc_full(i).is_some() || self.doc_path(i).ends_with('/') || self.output_index() == Some(i) {
+					return Err("this buffer cannot be changed".to_owned());
 				}
-				match (z > a, new > 0) {
-					(true, true) => (b.line_to_char(a)..b.line_end(z - 1), text.to_owned()),
-					(false, true) if a == count => (b.len_chars()..b.len_chars(), format!("\n{text}")),
-					(false, true) => (b.line_to_char(a)..b.line_to_char(a), format!("{text}\n")),
-					// lines go with a line ending: their own, or for the last ones the one in front of them
-					(_, false) if z < count => (b.line_to_char(a)..b.line_to_char(z), String::new()),
-					(_, false) => (if a == 0 { 0 } else { b.line_end(a - 1) }..b.len_chars(), String::new()),
-				}
+				let (at, text) = buf_edit(ed, what, &n, text)?;
+				self.edit_doc(i, at, &text, what == "insert");
 			}
-			other => unreachable!("prelude.lua asked for buf {other}"),
-		};
-		self.edit_doc(i, at, &text, what == "insert");
+		}
 		Ok(String::new())
 	}
 
@@ -730,98 +749,19 @@ impl Jot {
 	// ---------------------------------------------------------------- what plugins ask for
 
 	pub fn plugin_host(&mut self, what: &str, a: &str, b: &str) -> Option<String> {
-		// what waits comes with its number
-		let numbered = || a.split_once('\0').and_then(|(n, rest)| Some((n.parse::<i64>().ok()?, rest))).expect("the prelude sends a number");
-		// a \0 in front: it is what was asked for, not an error
-		let give = |r: Result<String, String>| Some(r.map_or_else(|e| e, |text| format!("\0{text}")));
-		if let Some(what) = what.strip_prefix("buf ") {
-			return give(self.buf_host(what, a, b));
-		}
-		if let Some(what) = what.strip_prefix("win ") {
-			return give(self.window_host(what, a, b));
-		} else if let Some(what) = what.strip_prefix("list ") {
-			return give(self.list_host(what, a, b));
+		if let Some(answer) = self.plugin_query(what, a, b) {
+			return give(answer);
 		}
 		match what {
-			"option" => return give(self.option(a).ok_or_else(|| format!("there is no option '{a}'"))),
-			"color of" => return give(self.color_of(a).ok_or_else(|| format!("there is no color '{a}'"))),
-			"size" => return give(Ok(format!("{} {}", self.plugins.size().0, self.plugins.size().1))),
-			"wait" => {
-				let (n, ids) = numbered();
-				return self.wait_for_windows(n, ids);
-			}
-			"buf" => return give(Ok(format!("{} {}", self.edit_id, self.doc_file(self.cur).unwrap_or_default()))),
-			"bufs" => return give(Ok((0..self.docs.len()).map(|i| format!("{}\0{}\0", self.doc_id(i), self.doc_file(i).unwrap_or_default())).collect())),
-			"keymap" => {
-				let key = parse_key(a);
-				if key.is_none() && !b.is_empty() {
-					return Some(format!("'{a}' is not a key, write it like ctrl+s, alt+shift+f, f5 or ctrl+k a"));
-				}
-				let wanted = self.keymap.iter().filter(|k| key.as_ref().is_none_or(|key| k.0 == *key));
-				return give(Ok(wanted.map(|(k, text)| format!("{}\0{text}\0", key_label(k))).collect()));
-			}
-			"cwd" => return give(Ok(self.work_dir.clone())),
-			"data" => {                          // `a` is the plugin, "" for a configuration file
-				let path = self.config_dir.join(DATA_DIR).join(a);
-				let made = std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()));
-				return give(made.map(|()| path.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned()));
-			}
-			"read" => return give(self.read_file(a)),
-			"list" => return give(self.list_folder(a)),
 			"write" => {
 				let path = self.resolve(a);
 				return std::fs::write(&path, b).err().map(|e| format!("cannot write {}: {e}", path.display()));
 			}
 			"create" | "rename" | "delete" => return self.change_file(what, a, b).err(),
 			"relist" => self.list_again(a, b),
-			"watch" => {
-				let (n, path) = numbered();
-				let path = self.resolve(path);
-				self.plugins.watches.add(n, path, &self.wake);
-			}
-			"unwatch" => self.plugins.watches.remove(a.parse().unwrap_or(0)),
-			"on" => {
-				let (n, event) = numbered();
-				if !EVENTS.contains(&event) {
-					return Some(format!("there is no event '{event}', only {}", EVENTS.join(", ")));
-				}
-				let file = self.source_stack.last().map(|p| path_key(p)).unwrap_or_default();
-				self.plugins.handlers.push(Handler { n, event: event.to_owned(), owner: b.to_owned(), file });
-			}
-			"stop" => {                          // nobody waits for it any more
-				let n = a.parse().unwrap_or(0);
-				self.plugins.sleeping.retain(|s| s.0 != n);
-				self.plugins.questions.retain(|q| q.n != n);
-				self.plugins.after_thaw.retain(|a| *a != n);
-				if self.plugins.frozen.as_ref().is_some_and(|f| f.is(n)) {
-					self.plugins.frozen = None;
-				}
-				for r in self.plugins.running.extract_if(.., |r| r.n == n) {
-					r.kill();
-				}
-			}
 			"plugin" => return self.load_plugin(a, b),
-			"module" => {
-				let ok = !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) && !a.contains("..");
-				let text = if ok { self.plugin_file(b, a) } else { Err(format!("'{a}' is not the name of a file or a plugin")) };
-				return match text {
-					Ok(text) => self.lua_error(("module", b, a, text)).map(|(_, e)| e),
-					Err(e) => Some(e),
-				};
-			}
-			"command" => {
-				if !a.starts_with(|c: char| c.is_alphabetic()) || !a.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-					return Some(format!("'{a}' cannot be a command (letters, digits, - and _)"));
-				}
-				if BUILT_IN.contains(&a) {
-					return Some(format!(":{a} is a command of Jot"));
-				}
-				match self.plugins.commands.iter().find(|c| c.0 == a) {
-					Some((_, other)) if other != b => return Some(format!(":{a} is taken by {}", if other.is_empty() { "a configuration file" } else { other })),
-					Some(_) => {}
-					None => self.plugins.commands.push((a.to_owned(), b.to_owned())),
-				}
-			}
+			"module" => return self.load_module(a, b),
+			"command" => return self.add_command(a, b).err(),
 			"candidates" => self.plugins.candidates = Some((a.to_owned(), b.to_owned())),
 			"print" => {
 				let typed = self.typed();
@@ -834,39 +774,140 @@ impl Jot {
 				self.ed.append(&format!("{}\n", b.trim_end()));
 				self.cmd.clear();
 			}
-			"run" | "run and wait" | "run and block" => {
-				let (n, args) = numbered();
-				let (dir, stdin) = b.split_once('\0').map_or((b, None), |(d, s)| (d, Some(s.to_owned())));
-				let dir = if dir.is_empty() { self.work_dir.clone().into() } else { self.resolve(dir) };
-				// the ones that wait start with how many milliseconds, 0 for no limit
-				let (limit, args) = if what == "run" { ("0", args) } else { args.split_once('\0').expect("the prelude sends a limit") };
-				let limit = limit.parse().ok().filter(|l| *l > 0).map(Duration::from_millis);
-				let args: Vec<&str> = args.split('\0').collect();
-				let failed = |e| format!("could not run {}: {e}", args[0]);
-				if what == "run and block" {
-					return give(self.run_and_block(&args, &dir, stdin, limit).map_err(failed));
+			"unwatch" => self.plugins.watches.remove(a.parse().unwrap_or(0)),
+			"stop" => self.stop_waiting(a.parse().unwrap_or(0)),
+			_ => return self.numbered_host(what, a, b),
+		}
+		None
+	}
+
+	// the questions that have an answer; None: it is something to do
+	fn plugin_query(&mut self, what: &str, a: &str, b: &str) -> Option<Result<String, String>> {
+		if let Some(what) = what.strip_prefix("buf ") {
+			return Some(self.buf_host(what, a, b));
+		}
+		if let Some(what) = what.strip_prefix("win ") {
+			return Some(self.window_host(what, a, b));
+		}
+		if let Some(what) = what.strip_prefix("list ") {
+			return Some(self.list_host(what, a, b));
+		}
+		Some(match what {
+			"option" => self.option(a).ok_or_else(|| format!("there is no option '{a}'")),
+			"color of" => self.color_of(a).ok_or_else(|| format!("there is no color '{a}'")),
+			"size" => Ok(format!("{} {}", self.plugins.size().0, self.plugins.size().1)),
+			"buf" => Ok(format!("{} {}", self.edit_id, self.doc_file(self.cur).unwrap_or_default())),
+			"bufs" => Ok((0..self.docs.len()).map(|i| format!("{}\0{}\0", self.doc_id(i), self.doc_file(i).unwrap_or_default())).collect()),
+			"keymap" => {
+				let key = parse_key(a);
+				if key.is_none() && !b.is_empty() {
+					return Some(Err(format!("'{a}' is not a key, write it like ctrl+s, alt+shift+f, f5 or ctrl+k a")));
 				}
-				match self.start_program(n, &args, &dir, stdin, self.plugins.tx.clone()) {
-					Ok(running) => self.plugins.running.push(running),
-					Err(e) => return Some(failed(e)),
-				}
-				if what == "run and wait" {
-					self.freeze(n, &file_name_of(std::path::Path::new(args[0])), limit);
-				}
+				let wanted = self.keymap.iter().filter(|k| key.as_ref().is_none_or(|key| k.0 == *key));
+				Ok(wanted.map(|(k, text)| format!("{}\0{text}\0", key_label(k))).collect())
 			}
-			"frozen" => return give(Ok(if self.frozen() { "yes" } else { "" }.to_owned())),
-			"after thaw" => self.plugins.after_thaw.push(numbered().0),
+			"cwd" => Ok(self.work_dir.clone()),
+			"data" => {                          // `a` is the plugin, "" for a configuration file
+				let path = self.config_dir.join(DATA_DIR).join(a);
+				let made = std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()));
+				made.map(|()| path.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned())
+			}
+			"read" => self.read_file(a),
+			"list" => self.list_folder(a),
+			"frozen" => Ok(if self.frozen() { "yes" } else { "" }.to_owned()),
+			_ => return None,
+		})
+	}
+
+	// What goes on with some code later. Its number is in front of `a`.
+	fn numbered_host(&mut self, what: &str, a: &str, b: &str) -> Option<String> {
+		let (n, rest) = a.split_once('\0').and_then(|(n, rest)| Some((n.parse::<i64>().ok()?, rest))).expect("the prelude sends a number");
+		match what {
+			"wait" => return self.wait_for_windows(n, rest),
+			"watch" => {
+				let path = self.resolve(rest);
+				self.plugins.watches.add(n, path, &self.wake);
+			}
+			"on" => {
+				if !EVENTS.contains(&rest) {
+					return Some(format!("there is no event '{rest}', only {}", EVENTS.join(", ")));
+				}
+				let file = self.source_stack.last().map(|p| path_key(p)).unwrap_or_default();
+				self.plugins.handlers.push(Handler { n, event: rest.to_owned(), owner: b.to_owned(), file });
+			}
+			"after thaw" => self.plugins.after_thaw.push(n),
 			"ask" => {
-				let (n, text) = numbered();
 				let one_line = |s: &str| s.replace(['\n', '\r'], " ");
-				self.plugins.questions.push_back(Question { n, text: one_line(text), answer: one_line(b) });
+				self.plugins.questions.push_back(Question { n, text: one_line(rest), answer: one_line(b) });
 			}
 			"sleep" => {
-				let (n, seconds) = numbered();
-				self.plugins.sleeping.push((n, Instant::now() + Duration::from_secs_f64(seconds.parse().unwrap_or(0.0))));
+				self.plugins.sleeping.push((n, Instant::now() + Duration::from_secs_f64(rest.parse().unwrap_or(0.0))));
 				self.wake.now();             // a frame sets the alarm
 			}
+			"run" | "run and wait" | "run and block" => return self.run_for_plugin(what, n, rest, b),
 			other => unreachable!("prelude.lua asked for {other}"),
+		}
+		None
+	}
+
+	// nobody waits for the code with this number any more
+	fn stop_waiting(&mut self, n: i64) {
+		self.plugins.sleeping.retain(|s| s.0 != n);
+		self.plugins.questions.retain(|q| q.n != n);
+		self.plugins.after_thaw.retain(|a| *a != n);
+		if self.plugins.frozen.as_ref().is_some_and(|f| f.is(n)) {
+			self.plugins.frozen = None;
+		}
+		for r in self.plugins.running.extract_if(.., |r| r.n == n) {
+			r.kill();
+		}
+	}
+
+	fn load_module(&mut self, name: &str, plugin: &str) -> Option<String> {
+		let ok = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) && !name.contains("..");
+		if !ok {
+			return Some(format!("'{name}' is not the name of a file or a plugin"));
+		}
+		match self.plugin_file(plugin, name) {
+			Ok(text) => self.lua_error(("module", plugin, name, text)).map(|(_, e)| e),
+			Err(e) => Some(e),
+		}
+	}
+
+	// `owner`: the plugin, "" for a configuration file
+	fn add_command(&mut self, name: &str, owner: &str) -> Result<(), String> {
+		if !name.starts_with(|c: char| c.is_alphabetic()) || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+			return Err(format!("'{name}' cannot be a command (letters, digits, - and _)"));
+		}
+		if BUILT_IN.contains(&name) {
+			return Err(format!(":{name} is a command of Jot"));
+		}
+		match self.plugins.commands.iter().find(|c| c.0 == name) {
+			Some((_, other)) if other != owner => return Err(format!(":{name} is taken by {}", if other.is_empty() { "a configuration file" } else { other })),
+			Some(_) => {}
+			None => self.plugins.commands.push((name.to_owned(), owner.to_owned())),
+		}
+		Ok(())
+	}
+
+	// `args` are the program and its arguments, `b` the folder and what the program reads, if anything
+	fn run_for_plugin(&mut self, what: &str, n: i64, args: &str, b: &str) -> Option<String> {
+		let (dir, stdin) = b.split_once('\0').map_or((b, None), |(d, s)| (d, Some(s.to_owned())));
+		let dir = if dir.is_empty() { self.work_dir.clone().into() } else { self.resolve(dir) };
+		// the ones that wait start with how many milliseconds, 0 for no limit
+		let (limit, args) = if what == "run" { ("0", args) } else { args.split_once('\0').expect("the prelude sends a limit") };
+		let limit = limit.parse().ok().filter(|l| *l > 0).map(Duration::from_millis);
+		let args: Vec<&str> = args.split('\0').collect();
+		let failed = |e| format!("could not run {}: {e}", args[0]);
+		if what == "run and block" {
+			return give(self.run_and_block(&args, &dir, stdin, limit).map_err(failed));
+		}
+		match self.start_program(n, &args, &dir, stdin, self.plugins.tx.clone()) {
+			Ok(running) => self.plugins.running.push(running),
+			Err(e) => return Some(failed(e)),
+		}
+		if what == "run and wait" {
+			self.freeze(n, &file_name_of(Path::new(args[0])), limit);
 		}
 		None
 	}

@@ -21,6 +21,26 @@ impl Jot {
 		self.filename.ends_with('/')
 	}
 
+	// The list of a folder that is not the current buffer any more. It does not stay open.
+	pub fn is_left_list(&self, i: usize) -> bool {
+		i != self.cur && self.doc_path(i).ends_with('/')
+	}
+
+	pub fn close_left_lists(&mut self) {
+		while let Some(i) = (0..self.docs.len()).find(|&i| self.is_left_list(i)) {
+			self.remove_doc(i);
+		}
+	}
+
+	// Esc: close the list and go back to where it was opened
+	pub fn leave_folder(&mut self) {
+		self.remove_doc(self.cur);
+		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_id(i) == self.before_list) {
+			self.switch_to(i);
+		}
+		self.announce_buffer();
+	}
+
 	fn entry(&self) -> String {
 		self.ed.buf.line_text(self.ed.buf.line_col(self.ed.caret).0).into_owned()
 	}
@@ -50,6 +70,9 @@ impl Jot {
 
 		self.panel.focus = false;
 		self.cancel_search();
+		if !self.in_folder() {
+			self.before_list = self.edit_id;
+		}
 		let key = path_key(Path::new(&dir));
 		let open = (0..self.docs.len()).find(|&i| path_key(Path::new(&self.doc_path(i))) == key);
 		if let Some(i) = open {
@@ -83,11 +106,7 @@ impl Jot {
 		if entry.ends_with('/') {
 			self.open_folder(&path, None);
 		} else if Path::new(&path).exists() {
-			let list = self.cur;
 			self.open_file(Path::new(&path), false);
-			if !self.in_folder() {
-				self.remove_doc(list);
-			}
 		} else {
 			self.error_log(Error::NoSuchFile(path));      // deleted since it was listed: not a new file
 		}
@@ -105,6 +124,7 @@ impl Jot {
 
 #[cfg(test)]
 mod tests {
+	use crate::buffer::Buffer;
 	use crate::{Jot, new_jot};
 	use std::fs;
 
@@ -142,13 +162,16 @@ mod tests {
 		j.folder_up();
 		assert_eq!((j.docs.len(), line(&j).as_str()), (1, "sub.rs/"));
 
-		// a file gets its own buffer, the list stays; :e lists the folder again and keeps the caret where it was
+		// a file takes the place of the list; :e in a list reads the folder again and keeps the caret where it was
 		j.ed.goto_line(5);
 		j.open_entry();
-		assert_eq!((j.docs.len(), j.filename.clone(), list(&j).as_str()), (2, format!("{root}/b.txt"), "text\n"));
+		j.close_left_lists();
+		assert_eq!((j.docs.len(), j.filename.clone(), list(&j).as_str()), (1, format!("{root}/b.txt"), "text\n"));
+		j.run(&format!(":e {root}"));
+		j.ed.goto_line(5);
 		fs::write(dir.join("aa.txt"), "").unwrap();
-		j.run(&format!(":e {root}"));                      // open already: back to it, with what is new
-		assert_eq!((j.docs.len(), j.cur, line(&j).as_str()), (2, 0, "b.txt"));
+		j.run(&format!(":e {root}"));                      // open already: the same list, with what is new
+		assert_eq!((j.docs.len(), j.cur, line(&j).as_str()), (2, 1, "b.txt"));
 		assert!(list(&j).contains("A.txt\naa.txt\nb.txt"));
 
 		// what is gone by now does not become a new file, and the empty last line is nothing
@@ -159,8 +182,13 @@ mod tests {
 		j.cmd.clear();
 		j.open_entry();
 		assert_eq!((j.cmd.as_str(), j.docs.len()), ("", 2));
+	}
 
-		// it is never written, and never in the way
+	#[test]
+	fn a_folder_is_never_written_and_never_in_the_way() {
+		let mut j = new_jot();
+		j.ed.load(Buffer::from_text("text"));
+		j.run(":e /");
 		assert!(!j.write("") && !j.any_dirty());
 		j.run(":e nowhere/");
 		assert!(j.cmd.starts_with("E: Could not find"), "{}", j.cmd);

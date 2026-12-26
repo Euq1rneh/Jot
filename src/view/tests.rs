@@ -361,7 +361,19 @@ fn the_keyboard_moves_between_the_text_and_the_panel(cx: &mut TestAppContext) {
 	assert_eq!(focused(cx), Some(2));
 	cx.simulate_keystrokes("ctrl-tab");
 	assert_eq!(focused(cx), Some(1));
-	// the mouse: a title, the text, a terminal
+}
+
+#[gpui::test]
+#[cfg(unix)]
+fn the_mouse_works_in_the_panel_and_at_its_edge(cx: &mut TestAppContext) {
+	cx.executor().allow_parking();
+	let (view, cx) = open_test(cx, new_jot());
+	let focused = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.panel.focused().map(|p| p.n));
+	run(&view, cx, ":!sleep 30");
+	run(&view, cx, ":!sleep 31");
+	cx.simulate_keystrokes("ctrl-tab");
+	assert_eq!(focused(cx), Some(1));
+	// a title, the text, a terminal
 	let at = cx.debug_bounds("terminal2").unwrap().center();
 	cx.simulate_click(at, Modifiers::none());
 	assert_eq!(focused(cx), Some(2));
@@ -388,7 +400,17 @@ fn the_keyboard_moves_between_the_text_and_the_panel(cx: &mut TestAppContext) {
 	}
 	let whole = view.read_with(cx, |v, _| v.jot.panel.size.cols as i32);
 	assert!((cols(cx).unwrap() - whole / 2).abs() <= 1, "{:?} of {whole}", cols(cx));
-	// one in a buffer: it has the place of the text, and the keyboard when the panel does not
+}
+
+// it has the place of the text, and the keyboard when the panel does not
+#[gpui::test]
+#[cfg(unix)]
+fn the_keyboard_moves_to_a_terminal_in_a_buffer(cx: &mut TestAppContext) {
+	cx.executor().allow_parking();
+	let (view, cx) = open_test(cx, new_jot());
+	let focused = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.panel.focused().map(|p| p.n));
+	cx.simulate_input("text");
+	run(&view, cx, ":!sleep 30");
 	run(&view, cx, ":term full echo $(tput cols) $(tput lines)");
 	let pane = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.pane().map(|p| (p.n, p.full)));
 	let n = pane(cx).unwrap().0;
@@ -728,8 +750,11 @@ fn a_folder_is_browsed_with_the_keys_and_the_mouse(cx: &mut TestAppContext) {
 	cx.simulate_keystrokes("enter backspace -");                 // in a file they are ordinary keys
 	assert_eq!(text(&view, cx), "-1");
 	run(&view, cx, ":bd!");
+	assert_ne!(name(cx), "jot_folder_view_test/");               // the list was closed when the file opened
 
 	// a double click on a name opens it, below the list it does nothing
+	run(&view, cx, ":e .");
+	cx.simulate_keystrokes("down");
 	let row = view.read_with(cx, |v, _| v.jot.ed.caret_bounds);
 	let double = |cx: &mut VisualTestContext, at: Point<Pixels>| for click_count in [1, 2] {
 		cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::none(), click_count, first_mouse: false });
@@ -739,6 +764,50 @@ fn a_folder_is_browsed_with_the_keys_and_the_mouse(cx: &mut TestAppContext) {
 	assert_eq!(name(cx), "jot_folder_view_test/");
 	double(cx, point(row.center().x, row.center().y + row.size.height));
 	assert_eq!((name(cx).as_str(), text(&view, cx).as_str()), ("two.txt", "2"));
+}
+
+#[gpui::test]
+fn the_list_of_a_folder_closes_when_it_is_left(cx: &mut TestAppContext) {
+	let dir = dir_with("jot_folder_left_test", &[("one.txt", "1"), ("two.txt", "2"), ("three.txt", "3")]);
+	let mut j = new_jot();
+	j.work_dir = dir.to_string_lossy().replace('\\', "/");
+	let (view, cx) = open_test(cx, j);
+	let names = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		(v.jot.doc_name(v.jot.cur), (0..v.jot.docs.len()).map(|i| v.jot.doc_name(i)).collect::<Vec<_>>().join(" "))
+	});
+	let is = |cx: &mut VisualTestContext, cur: &str, all: &str| assert_eq!(names(cx), (cur.to_owned(), all.to_owned()));
+	let list = "jot_folder_left_test/";
+	run(&view, cx, ":e one.txt");
+	run(&view, cx, ":e two.txt");
+	run(&view, cx, ":b 1");
+
+	// Esc goes back to the buffer it was opened from, also from another folder and after giving up a question
+	run(&view, cx, ":e .");
+	cx.simulate_keystrokes("backspace enter");
+	run(&view, cx, ":e .");
+	cx.simulate_input("%");
+	cx.simulate_keystrokes("escape");
+	is(cx, list, &format!("one.txt two.txt {list}"));
+	cx.simulate_keystrokes("escape");
+	is(cx, "one.txt", "one.txt two.txt");
+
+	// another buffer, which stays open itself
+	run(&view, cx, ":e .");
+	run(&view, cx, ":bn");
+	is(cx, "one.txt", "one.txt two.txt");
+	assert!(cmd(&view, cx).ends_with("1/2"), "{}", cmd(&view, cx));
+	run(&view, cx, ":e .");
+	run(&view, cx, ":e three.txt");
+	is(cx, "three.txt", "one.txt two.txt three.txt");
+
+	// the only buffer: an empty one is left, and Jot stays open
+	run(&view, cx, ":bd");
+	run(&view, cx, ":bd");
+	run(&view, cx, ":bd");
+	run(&view, cx, ":e .");
+	is(cx, list, list);
+	cx.simulate_keystrokes("escape");
+	assert_eq!((names(cx).1.contains('/'), text(&view, cx).as_str(), view.read_with(cx, |v, _| (v.jot.docs.len(), v.jot.close))), (false, "", (1, false)));
 }
 
 #[gpui::test]
@@ -915,9 +984,7 @@ fn in_window(view: &Entity<JotView>, cx: &mut VisualTestContext, id: u64, row: f
 	})
 }
 
-#[gpui::test]
-fn a_plugin_draws_a_menu_that_has_the_keyboard_and_the_mouse(cx: &mut TestAppContext) {
-	let j = jot_with_plugin("jot_window_menu", "
+const MENU: &str = "
 		jot.command('menu', function()
 			local w = jot.window({ cols = 20, rows = 3, title = 'Menu' })
 			local said, at = {}, 1
@@ -940,7 +1007,11 @@ fn a_plugin_draws_a_menu_that_has_the_keyboard_and_the_mouse(cx: &mut TestAppCon
 		end)
 		jot.command('early', function() jot.window({}) end)
 		jot.command('fails', function() local w = jot.window({}) w:color(1, 1, 1, 'nocolor') end)
-		jot.command('late', function() local w = jot.window({ cols = 500, rows = 500, x = -4 }) jot.print(w.cols, w.rows, jot.size().cols) w:close() w:close() w:set('') end)", &[]);
+		jot.command('late', function() local w = jot.window({ cols = 500, rows = 500, x = -4 }) jot.print(w.cols, w.rows, jot.size().cols) w:close() w:close() w:set('') end)";
+
+#[gpui::test]
+fn a_plugin_draws_a_menu_that_has_the_keyboard_and_the_mouse(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_menu", MENU, &[]);
 	let (view, cx) = open_test(cx, j);
 	cx.simulate_input("text");
 	run(&view, cx, ":menu");
@@ -983,9 +1054,7 @@ fn a_plugin_draws_a_menu_that_has_the_keyboard_and_the_mouse(cx: &mut TestAppCon
 	assert_eq!(cmd(&view, cx), "E: p/init.lua:24: this window is closed");
 }
 
-#[gpui::test]
-fn a_window_has_margins_padding_and_places_for_its_content(cx: &mut TestAppContext) {
-	let j = jot_with_plugin("jot_window_box", "
+const BOXES: &str = "
 		local function show(w) jot.wait(w) end
 		jot.command('box', function()
 			local w = jot.window({ x = 5, y = 2, cols = 20, rows = 5, gap = 1, margin = 2, padding = { 1, 3 } })
@@ -1016,7 +1085,11 @@ fn a_window_has_margins_padding_and_places_for_its_content(cx: &mut TestAppConte
 		end)
 		jot.command('bad', function() jot.window({}):put(1, 'left', 'x') end)
 		jot.command('bad2', function() jot.window({ margin = 'x' }) end)
-		jot.command('bad3', function() jot.window({}):put(1, 1, 'x', 'nocolor') end)", &[]);
+		jot.command('bad3', function() jot.window({}):put(1, 1, 'x', 'nocolor') end)";
+
+#[gpui::test]
+fn a_window_has_margins_padding_and_places_for_its_content(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_box", BOXES, &[]);
 	let (view, cx) = open_test(cx, j);
 	run(&view, cx, ":box");
 	let (id, text, selected) = windows(&view, cx)[0].clone();
@@ -1142,6 +1215,104 @@ fn a_window_has_a_footer(cx: &mut TestAppContext) {
 	assert!(cx.debug_bounds(footer).is_none());                          // no frame, no line for it
 	cx.simulate_keystrokes("x");
 	for (c, want) in [("bad1", "footer_pos can be"), ("bad2", "usage: jot.window")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+}
+
+#[gpui::test]
+fn a_window_in_percent_follows_the_size_of_jot(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_percent", "
+		sizes = {}
+		jot.on('resize', function(s) sizes[#sizes + 1] = s.cols == jot.size().cols and s.rows == jot.size().rows end)
+		jot.command('sizes', function() jot.print(#sizes, sizes[1]) end)
+		jot.command('halves', function()
+			local all = { x = '0%', y = '0%', cols = '50%', rows = '100%', padding = { 0, 1 } }
+			local left = jot.window(all)
+			all.x = '50%'
+			local right = jot.window(all)
+			local inner = jot.window({ parent = right, cols = '100%', rows = '33.3%', border = 'none' })
+			local fixed = jot.window({ x = 1, y = 1, cols = 5, rows = 2 })
+			local side = jot.window({ side = 'left', cols = '25%' })
+			local line = jot.window({ cols = '50%', rows = '50%', input = '' })
+			while true do
+				local ev = jot.wait(left)
+				if ev.key then left:move({ cols = 7 }) end
+			end
+		end)
+		jot.command('bad1', function() jot.window({ cols = '50' }) end)
+		jot.command('bad2', function() jot.window({ x = '-5%' }) end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":sizes");
+	assert_eq!(cmd(&view, cx), "1 true");                                 // what open_test does; the size of the first frame is no new one
+	run(&view, cx, ":halves");
+	let check = |view: &Entity<JotView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		let p = &v.jot.plugins;
+		let (cols, rows) = p.size();
+		let [l, r, i, f, s, line]: [_; 6] = std::array::from_fn(|n| p.place(&p.windows.list[n]));
+		// the frame and a column of padding on each side
+		assert_eq!((l.x, l.y, l.cols, l.rows), (2, 1, cols / 2 - 4, rows - 2));
+		assert_eq!((r.x, r.x + r.cols + 2, r.rows), (cols / 2 + 2, cols, rows - 2));       // they touch, and nothing is left at the right
+		assert_eq!((i.x, i.cols, i.rows), (r.x, r.cols, (r.rows as f64 * 0.333) as usize));
+		assert_eq!((f.x, f.y, f.cols, f.rows), (1, 1, 5, 2));
+		assert_eq!((s.cols, line.cols, line.rows), (cols / 4 - 2, cols / 2 - 2, 1));
+		(cols, rows)
+	});
+	let before = check(&view, cx);
+	cx.simulate_resize(size(px(1111.0), px(777.0)));
+	assert_ne!(check(&view, cx), before);
+	cx.simulate_resize(size(px(533.0), px(400.0)));
+	cx.run_until_parked();
+	check(&view, cx);
+	cx.simulate_keystrokes("x");
+	assert_eq!(view.read_with(cx, |v, _| v.jot.plugins.place(&v.jot.plugins.windows.list[0]).cols), 7);      // a number stays
+	cx.simulate_keystrokes("shift-escape");
+	run(&view, cx, ":sizes");
+	assert_eq!(cmd(&view, cx), "3 true");
+	for c in ["bad1", "bad2"] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains("usage: jot.window"), "{}", cmd(&view, cx));
+	}
+}
+
+#[gpui::test]
+fn a_title_and_a_footer_have_their_own_size(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_title_size", "
+		jot.command('sized', function()
+			local long = ('0123456789'):rep(6)
+			local w = jot.window({ x = 0, y = 0, cols = '100%', rows = 3, title = 'Title', title_size = '200%', footer = long, footer_size = 'fit' })
+			jot.wait(w)
+			w:move({ cols = 40 })
+			jot.wait(w)
+			w:move({ cols = 10, title_size = '50%' })
+			jot.wait(w)
+			w:move({ rows = 999, title_size = '200%', footer_size = '200%', border = 'solid' })
+			jot.wait(w)
+		end)
+		jot.command('bad1', function() jot.window({ title = 'x', title_size = 12 }) end)
+		jot.command('bad2', function() jot.window({ footer_size = '300%' }) end)", &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":sized");
+	let id = view.read_with(cx, |v, _| v.jot.plugins.windows.list[0].id);
+	let name = |s: &str| -> &'static str { format!("{s}{id}").leak() };
+	let (title, footer, text) = (name("title"), name("footer"), name("window"));
+	let [t, f, w] = [title, footer, text].map(|n| cx.debug_bounds(n).unwrap());
+	let row = f.size.height;
+	let full = f.size.width;
+	// twice as high, in Jot, and not over the text
+	assert!((t.size.height - row * 2.0).abs() < px(1.0) && t.top() >= px(-1.0) && t.bottom() <= w.top() + px(1.0), "{t:?} {f:?} {w:?}");
+	cx.simulate_keystrokes("x");
+	let [_, f, w] = [title, footer, text].map(|n| cx.debug_bounds(n).unwrap());
+	assert!(f.size.width < full * 0.75 && f.size.width > full * 0.6 && f.right() <= w.right(), "{f:?} {w:?} {full:?}");      // 60 characters in 40 columns, all of them
+	assert!((f.size.height - row).abs() < px(0.1));
+	cx.simulate_keystrokes("x");
+	let [t2, f, w] = [title, footer, text].map(|n| cx.debug_bounds(n).unwrap());
+	assert!(t2.size.width < t.size.width * 0.4 && f.right() <= w.right() + px(1.0), "{t2:?} {f:?} {w:?}");                    // it is cut now
+	cx.simulate_keystrokes("x");
+	let [t, f, w] = [title, footer, text].map(|n| cx.debug_bounds(n).unwrap());
+	assert!(t.top() >= px(-1.0) && t.bottom() <= w.top() + px(1.0) && f.top() >= w.bottom() - px(1.0), "{t:?} {f:?} {w:?}");
+	cx.simulate_keystrokes("shift-escape");
+	for (c, want) in [("bad1", "title_size can be"), ("bad2", "footer_size can be")] {
 		run(&view, cx, &format!(":{c}"));
 		assert!(cmd(&view, cx).starts_with("E: p/init.lua:") && cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
 	}
@@ -1388,9 +1559,7 @@ fn ctrl_c_ends_a_wait_and_other_keys_come_after_it(cx: &mut TestAppContext) {
 	assert!(cx.windows().is_empty());
 }
 
-#[gpui::test]
-fn a_kept_window_stays_beside_the_text(cx: &mut TestAppContext) {
-	let j = jot_with_plugin("jot_window_keep", "
+const SIDE: &str = "
 		log = {}
 		jot.command('side', function()
 			w = jot.window({ keep = true, side = 'left', cols = 20, title = 'Side' })
@@ -1413,7 +1582,11 @@ fn a_kept_window_stays_beside_the_text(cx: &mut TestAppContext) {
 		jot.command('again', function() w:focus() end)
 		jot.command('bad', function() jot.window({ keep = true, cols = 5, rows = 1 }) error('oops') end)
 		jot.command('log', function() jot.print(table.concat(log, ',') .. (w:closed() and ' closed' or ' open')) end)
-	", &[]);
+	";
+
+#[gpui::test]
+fn a_kept_window_stays_beside_the_text(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_keep", SIDE, &[]);
 	let (view, cx) = open_test(cx, j);
 	let left = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.jot.ed.area().unwrap().left());
 	let at_first = left(cx);
@@ -1454,12 +1627,16 @@ fn a_kept_window_stays_beside_the_text(cx: &mut TestAppContext) {
 	assert_eq!(text(&view, cx).trim_end(), "abcd");
 	run(&view, cx, ":log");
 	assert!(cmd(&view, cx).ends_with(" closed"), "{}", cmd(&view, cx));
+}
 
-	// another function closes it, and the one that waits is told
+#[gpui::test]
+fn a_kept_window_is_closed_and_filled_by_other_functions(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_window_keep_others", SIDE, &[]));
+	// the one that waits is told
 	run(&view, cx, ":side");
 	run(&view, cx, ":shut");
 	run(&view, cx, ":log");
-	assert!(cmd(&view, cx).ends_with("q,closed closed"), "{}", cmd(&view, cx));
+	assert!(cmd(&view, cx).ends_with("closed closed"), "{}", cmd(&view, cx));
 
 	// the call has ended: the window stays, others can fill it, and one can wait for it
 	run(&view, cx, ":pane");
@@ -1504,9 +1681,7 @@ fn a_later_call_waits_for_a_kept_window(cx: &mut TestAppContext) {
 	assert_eq!(windows(&view, cx).len(), 0);
 }
 
-#[gpui::test]
-fn a_box_with_several_lines_is_typed_in_like_the_text(cx: &mut TestAppContext) {
-	let j = jot_with_plugin("jot_window_multiline", "
+const COMMIT: &str = "
 		jot.command('commit', function(first)
 			local back = jot.window({ cols = 50, rows = 16 })
 			local one = jot.window({ parent = back, x = 1, y = 1, cols = 40, input = 'sum' })
@@ -1525,7 +1700,11 @@ fn a_box_with_several_lines_is_typed_in_like_the_text(cx: &mut TestAppContext) {
 				end
 				if ev.key == 'enter' then jot.print('enter in ' .. (ev.window == one and 'one' or 'more')) end
 			end
-		end)", &[]);
+		end)";
+
+#[gpui::test]
+fn a_box_with_several_lines_is_typed_in_like_the_text(cx: &mut TestAppContext) {
+	let j = jot_with_plugin("jot_window_multiline", COMMIT, &[]);
 	let (view, cx) = open_test(cx, j);
 	run(&view, cx, ":commit");
 	let texts = |cx: &mut VisualTestContext| windows(&view, cx)[1..].iter().map(|w| w.1.clone()).collect::<Vec<_>>();
@@ -1560,13 +1739,21 @@ fn a_box_with_several_lines_is_typed_in_like_the_text(cx: &mut TestAppContext) {
 	cx.simulate_input(&" word".repeat(30));
 	let s = scroll(cx);
 	assert!(s.y > 0.0 && s.x == 0.0, "{s:?}");
+}
+
+#[gpui::test]
+fn a_click_chooses_the_box_to_type_in(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_window_multiline_click", COMMIT, &[]));
+	run(&view, cx, ":commit");
+	let texts = |cx: &mut VisualTestContext| windows(&view, cx)[1..].iter().map(|w| w.1.clone()).collect::<Vec<_>>();
+	cx.simulate_keystrokes("tab");
 	// a click gives the keyboard, and puts the caret there
 	let (one, more) = (windows(&view, cx)[1].0, windows(&view, cx)[2].0);
 	let p = in_window(&view, cx, one, 0.0);
 	cx.simulate_click(p, Modifiers::none());
 	cx.simulate_keystrokes("end");
 	cx.simulate_input("2");
-	assert_eq!(texts(cx)[0], "sum12");
+	assert_eq!(texts(cx)[0], "sum2");
 	// ... but not to a window that the plugin does not wait for now, or its keys would be lost
 	cx.simulate_keystrokes("f2");
 	let p = in_window(&view, cx, more, 0.0);
@@ -1651,4 +1838,176 @@ fn a_message_is_never_text_to_edit(cx: &mut TestAppContext) {
 		cx.simulate_keystrokes("alt-c");
 		cx.simulate_input(":e");
 	}
+}
+
+fn drag(cx: &mut VisualTestContext, handle: &'static str, by: (f32, f32)) {
+	let from = cx.debug_bounds(handle).unwrap_or_else(|| panic!("no {handle}")).center();
+	let to = from + point(px(by.0), px(by.1));
+	cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+	cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+	cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+}
+
+// the one window that is open: x, y, columns and rows of its text
+fn place(view: &Entity<JotView>, cx: &mut VisualTestContext) -> (usize, usize, usize, usize) {
+	view.read_with(cx, |v, _| {
+		let p = v.jot.plugins.place(&v.jot.plugins.windows.list[0]);
+		(p.x, p.y, p.cols, p.rows)
+	})
+}
+
+// the names of the handles have the number of the window
+fn name(what: &str, view: &Entity<JotView>, cx: &mut VisualTestContext) -> &'static str {
+	let id = windows(view, cx)[0].0;
+	format!("{what} {id}").leak()
+}
+
+#[gpui::test]
+fn the_user_moves_and_resizes_a_window(cx: &mut TestAppContext) {
+	let code = r#"jot.command("box", function(arg)
+		local w = jot.window({ x = 10, y = 5, cols = 20, rows = 6, padding = 1, movable = arg ~= "fixed", resizable = arg ~= "fixed", input = arg == "line" and "" or nil })
+		while true do
+			local ev = jot.wait(w)
+			if ev.size then w.sizes = (w.sizes or 0) + 1 jot.print(w.sizes .. ": " .. w.cols .. " " .. w.rows) end
+			if ev.key == "escape" or ev.outside then return end
+		end
+	end)"#;
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_view_drag", code, &[]));
+	let cell = view.update(cx, |v, _| v.jot.font_px);
+	let cell = cx.update(|window, _| editor::cell_size(&editor::font_of(&"Hack".into(), true), cell, window));
+	run(&view, cx, ":box");
+	assert_eq!(place(&view, cx), (11, 6, 20, 6));
+	let grab = name("Move", &view, cx);
+	drag(cx, grab, (3.0 * cell.0, -2.0 * cell.1));
+	assert_eq!((place(&view, cx), cmd(&view, cx).as_str()), ((14, 4, 20, 6), ""));
+	drag(cx, grab, (-3000.0, -3000.0));                    // not out of Jot
+	assert_eq!(place(&view, cx), (2, 2, 20, 6));
+	drag(cx, grab, (8.0 * cell.0, 3.0 * cell.1));
+	let grab = name("Resize(1, true)", &view, cx);
+	drag(cx, grab, (5.0 * cell.0, 2.0 * cell.1));
+	assert_eq!((place(&view, cx), cmd(&view, cx).as_str()), ((10, 5, 25, 8), "1: 25 8"));
+	let grab = name("Resize(-1, false)", &view, cx);
+	drag(cx, grab, (4.0 * cell.0, 2.0 * cell.1));          // the right edge stays
+	assert_eq!(place(&view, cx), (14, 5, 21, 8));
+	drag(cx, grab, (3000.0, 0.0));
+	assert_eq!(place(&view, cx), (34, 5, 1, 8));
+	let grab = name("Resize(1, false)", &view, cx);
+	drag(cx, grab, (3000.0, 0.0));
+	let (x, _, cols, _) = place(&view, cx);
+	assert_eq!((x, x + cols + 2), (34, view.read_with(cx, |v, _| v.jot.plugins.size().0)));
+	cx.simulate_keystrokes("escape");
+
+	run(&view, cx, ":box line");                            // one row stays one row
+	let grab = name("Resize(1, true)", &view, cx);
+	assert!(cx.debug_bounds(grab).is_none());
+	let grab = name("Resize(1, false)", &view, cx);
+	drag(cx, grab, (2.0 * cell.0, 0.0));
+	assert_eq!(place(&view, cx), (11, 6, 22, 1));
+	cx.simulate_keystrokes("escape");
+
+	run(&view, cx, ":box fixed");
+	for what in ["Move", "Resize(1, false)", "Resize(1, true)"] {
+		let grab = name(what, &view, cx);
+		assert!(cx.debug_bounds(grab).is_none());
+	}
+}
+
+#[gpui::test]
+fn the_user_resizes_a_window_beside_the_text(cx: &mut TestAppContext) {
+	let code = r#"jot.command("tree", function() jot.window({ keep = true, side = "left", cols = 20, movable = true, resizable = true }) end)"#;
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_view_drag_side", code, &[]));
+	run(&view, cx, ":tree");
+	let cell = view.read_with(cx, |v, _| v.jot.font_px);
+	let cell = cx.update(|window, _| editor::cell_size(&editor::font_of(&"Hack".into(), true), cell, window));
+	for what in ["Move", "Resize(-1, false)", "Resize(1, true)"] {
+		let grab = name(what, &view, cx);
+		assert!(cx.debug_bounds(grab).is_none());
+	}
+	let grab = name("Resize(1, false)", &view, cx);
+	drag(cx, grab, (4.0 * cell.0, 0.0));
+	assert_eq!(place(&view, cx).2, 24);
+}
+
+fn outside(cx: &mut VisualTestContext) -> Vec<gpui::WindowHandle<external::External>> {
+	cx.update(|_, cx| cx.windows().into_iter().filter_map(|w| w.downcast()).collect())
+}
+
+const OUTSIDE: &str = r#"
+	local w
+	jot.command("out", function()
+		w = jot.window({ external = true, cols = 30, rows = 5, title = "Notes" })
+		local line = jot.window({ parent = w, x = 1, y = 1, cols = 10, input = "" })
+		w:set("Hello")
+		line:focus()
+		while true do
+			local ev = jot.wait(w, line)
+			if ev.closed then return jot.print("closed") end
+			if ev.size then jot.print(w.cols .. " " .. w.rows) end
+			if ev.text then jot.print(ev.text) end
+			if ev.key == "enter" then w:move({ title = "Other", cols = 40 }) end
+		end
+	end)
+	jot.command("shut", function() w:close() end)
+	jot.command("info", function() jot.window({ external = true, resizable = false }):set("only text") end)
+	jot.command("wrong", function() jot.window({ external = true, side = "left" }) end)"#;
+
+#[gpui::test]
+fn a_window_outside_of_jot_is_one_of_the_system(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_view_external", OUTSIDE, &[]));
+	run(&view, cx, ":out");
+	let out = outside(cx);
+	assert_eq!(out.len(), 1);
+	assert_eq!(place(&view, cx), (0, 0, 30, 5));
+	let main = cx.update(|window, _| window.window_handle());
+	let mut other = VisualTestContext::from_window(out[0].into(), cx);
+	other.run_until_parked();
+	assert!(other.update(|window, _| window.is_resizable()));
+	other.simulate_input("abc");
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("abc", ""));
+
+	// the other way: the text gets the keys when Jot's window is the active one
+	cx.update(|window, _| window.activate_window());
+	cx.run_until_parked();
+	cx.simulate_input("x");
+	assert_eq!(text(&view, cx), "x");
+	other.update(|window, _| window.activate_window());
+	other.run_until_parked();
+	other.simulate_input("d");
+	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("abcd", "x"));
+
+	other.simulate_resize(size(px(700.0), px(300.0)));
+	other.run_until_parked();
+	let (_, _, cols, rows) = place(&view, cx);
+	assert!(cols > 60 && rows > 10);
+	assert_eq!(cmd(&view, cx), format!("{cols} {rows}"));
+	other.simulate_keystrokes("enter");
+	other.run_until_parked();
+	let asked = other.update(|window, _| window.bounds().size);       // the test platform only notes the size
+	other.simulate_resize(asked);
+	other.run_until_parked();
+	let (_, _, cols, now) = place(&view, cx);
+	assert_eq!((cols, now, other.window_title().as_deref()), (40, rows, Some("Other")));
+	run(&view, cx, ":shut");
+	assert_eq!((outside(cx).len(), windows(&view, cx).len()), (0, 0));
+	assert!(cx.update(|_, cx| cx.windows().contains(&main)));
+}
+
+#[gpui::test]
+fn the_user_closes_a_window_outside_of_jot(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_view_external_close", OUTSIDE, &[]));
+	run(&view, cx, ":out");
+	let mut other = VisualTestContext::from_window(outside(cx)[0].into(), cx);
+	assert!(other.simulate_close());
+	cx.run_until_parked();
+	assert_eq!((windows(&view, cx).len(), cmd(&view, cx).as_str()), (0, "closed"));
+
+	// one that nobody waits for does not take keys, and they do not end up in the text
+	run(&view, cx, ":info");
+	let mut other = VisualTestContext::from_window(outside(cx)[0].into(), cx);
+	assert!(!other.update(|window, _| window.is_resizable()));
+	other.simulate_input("q");
+	other.simulate_keystrokes("enter");
+	assert_eq!(text(&view, cx), "");
+	run(&view, cx, ":wrong");
+	assert!(cmd(&view, cx).contains("no parent and no side"), "{}", cmd(&view, cx));
 }

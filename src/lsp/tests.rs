@@ -151,6 +151,10 @@ fn a_server_that_wants_the_whole_text_gets_it_and_a_large_file_is_left_alone() {
 	assert!(matches!(l.slots[0], Slot::Off));
 }
 
+fn range(l0: u64, c0: u64, l1: u64, c1: u64) -> Value {
+	json!({"start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1}})
+}
+
 #[test]
 fn what_a_server_says_becomes_events() {
 	let mut l = lsp("lsp rs fakels\n");
@@ -158,7 +162,6 @@ fn what_a_server_says_becomes_events() {
 	let mut a = Buffer::from_text("let x = 1;\n");
 	l.sync(true, &mut [(P.to_owned(), &mut a)]);
 	let uri = uri_of(P);
-	let range = |l0: u64, c0: u64, l1: u64, c1: u64| json!({"start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1}});
 	// diagnostics: for the current version, and one for a text that is gone
 	input.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": 1, "diagnostics": [
 		{"range": range(0, 4, 0, 5), "severity": 2, "message": "unused"}, {"range": range(0, 0, 1, 0), "message": "bad"}]}})).unwrap();
@@ -178,8 +181,15 @@ fn what_a_server_says_becomes_events() {
 	let answers: Vec<&Value> = m.iter().filter(|m| m.get("result").is_some()).collect();
 	assert_eq!(answers[0], &json!({"jsonrpc": "2.0", "id": 40, "result": [null, null]}));
 	assert_eq!(answers[1]["id"], "x");
+}
 
-	// requests and their answers
+#[test]
+fn requests_are_answered_with_events() {
+	let mut l = lsp("lsp rs fakels\n");
+	let (out, input) = fake(&mut l, 0);
+	let mut a = Buffer::from_text("let x = 1;\n");
+	l.sync(true, &mut [(P.to_owned(), &mut a)]);
+	sent(&out);
 	assert!(l.request(Req::Definition, "/w/none.rs", (0, 0)).is_err());
 	l.request(Req::Definition, P, (0, 4)).unwrap();
 	l.request(Req::Hover { full: false }, P, (0, 4)).unwrap();

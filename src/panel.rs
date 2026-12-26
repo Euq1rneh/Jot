@@ -207,7 +207,7 @@ impl Jot {
 					self.panel.go_to(n);
 				}
 				Ok(n @ 1..=99) => self.open_terminal(None, Some(n)),
-				_ => self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: "term".to_owned() }),
+				_ => self.wrong_argument(arg, "term"),
 			},
 		}
 	}
@@ -229,7 +229,7 @@ impl Jot {
 			}
 			_ => {
 				self.set_mode(Mode::Edit);
-				self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: "mode (edit, command, terminal or window)".to_owned() });
+				self.wrong_argument(arg, "mode (edit, command, terminal or window)");
 			}
 		}
 	}
@@ -283,7 +283,7 @@ impl Jot {
 			"all" => p.panes.iter().map(|q| q.n).collect(),
 			arg => match arg.parse().ok().filter(|n| p.get(*n).is_some()) {
 				Some(n) => vec![n],
-				None => return self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: "kill".to_owned() }),
+				None => return self.wrong_argument(arg, "kill"),
 			},
 		};
 		for n in &which {

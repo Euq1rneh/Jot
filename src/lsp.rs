@@ -874,58 +874,61 @@ impl Lsp {
 			}
 			return;
 		}
-		let mut seen = HashSet::new();
 		for (path, buf) in files.iter_mut() {
-			let k = key(path);
-			seen.insert(k.clone());
-			let Some((slot, lang)) = self.cfg_for(path) else { continue };
-			if buf.rope().is_none() {          // a large file is never followed
-				self.close_doc(&k);
-				continue;
-			}
-			if matches!(self.slots[slot], Slot::Off) {
-				self.start(slot, path);
-			}
-			let Slot::Running(s) = &mut self.slots[slot] else {
-				if buf.tracking() {
-					buf.track(false);          // nobody reads what it records
-				}
-				continue;
-			};
-			let uri = uri_of(path);
-			if !s.ready || uri.is_empty() {
-				continue;
-			}
-			let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false, problems: Vec::new() });
-			d.slot = slot;
-			if d.open && !buf.tracking() {     // the buffer was replaced under this name (:e)
-				s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
-				d.open = false;
-			}
-			if !d.open && lang == "rust" && !locked(&s.detached).contains(path) {
-				s.send_out(Out::LooseRust { path: path.clone(), detached: s.detached.clone() });
-			}
-			if !d.open {
-				d.version += 1;
-				buf.track(true);               // together with the text it starts from
-				s.send_out(Out::Open { uri: d.uri.clone(), lang, version: d.version, text: buf.rope().cloned().unwrap_or_default() });
-				d.open = true;
-				continue;
-			}
-			let changes = buf.take_changes();
-			if changes.is_empty() || s.sync == 0 {
-				continue;
-			}
-			d.version += 1;
-			if s.sync == 1 {                   // a server that wants the whole text
-				s.send_out(Out::Whole { uri: d.uri.clone(), version: d.version, text: buf.rope().cloned().unwrap_or_default() });
-			} else {
-				s.send_out(Out::Edits { uri: d.uri.clone(), version: d.version, changes });
-			}
+			self.sync_file(path, buf);
 		}
-		let gone: Vec<String> = self.docs.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+		let open: HashSet<String> = files.iter().map(|(path, _)| key(path)).collect();
+		let gone: Vec<String> = self.docs.keys().filter(|k| !open.contains(*k)).cloned().collect();
 		for k in gone {
 			self.close_doc(&k);
+		}
+	}
+
+	fn sync_file(&mut self, path: &str, buf: &mut Buffer) {
+		let k = key(path);
+		let Some((slot, lang)) = self.cfg_for(path) else { return };
+		if buf.rope().is_none() {          // a large file is never followed
+			self.close_doc(&k);
+			return;
+		}
+		if matches!(self.slots[slot], Slot::Off) {
+			self.start(slot, path);
+		}
+		let Slot::Running(s) = &mut self.slots[slot] else {
+			if buf.tracking() {
+				buf.track(false);          // nobody reads what it records
+			}
+			return;
+		};
+		let uri = uri_of(path);
+		if !s.ready || uri.is_empty() {
+			return;
+		}
+		let d = self.docs.entry(k).or_insert_with(|| Doc { slot, uri, version: 0, open: false, problems: Vec::new() });
+		d.slot = slot;
+		if d.open && !buf.tracking() {     // the buffer was replaced under this name (:e)
+			s.notify("textDocument/didClose", json!({"textDocument": {"uri": d.uri}}));
+			d.open = false;
+		}
+		if !d.open && lang == "rust" && !locked(&s.detached).iter().any(|p| p == path) {
+			s.send_out(Out::LooseRust { path: path.to_owned(), detached: s.detached.clone() });
+		}
+		if !d.open {
+			d.version += 1;
+			buf.track(true);               // together with the text it starts from
+			s.send_out(Out::Open { uri: d.uri.clone(), lang, version: d.version, text: buf.rope().cloned().unwrap_or_default() });
+			d.open = true;
+			return;
+		}
+		let changes = buf.take_changes();
+		if changes.is_empty() || s.sync == 0 {
+			return;
+		}
+		d.version += 1;
+		if s.sync == 1 {                   // a server that wants the whole text
+			s.send_out(Out::Whole { uri: d.uri.clone(), version: d.version, text: buf.rope().cloned().unwrap_or_default() });
+		} else {
+			s.send_out(Out::Edits { uri: d.uri.clone(), version: d.version, changes });
 		}
 	}
 
@@ -1210,23 +1213,27 @@ fn action_event(a: &Value, basis: &Basis) -> Event {
 	Event::Edit { title: one_line(a["title"].as_str().unwrap_or("")), ops: file_ops(&a["edit"], Some(basis)), then }
 }
 
+// the problems of one file
+fn diagnostics(p: &Value) -> Said {
+	let Some(path) = p["uri"].as_str().and_then(path_of) else { return Said::Msg(Value::Null) };
+	let mut raw = Vec::new();
+	let mut list: Vec<RawDiag> = p["diagnostics"].as_array().into_iter().flatten().filter_map(|d| {
+		let (line, col0) = pos(&d["range"]["start"])?;
+		let (end_line, col1) = pos(&d["range"]["end"])?;
+		if raw.len() < MAX_DIAGNOSTICS {
+			raw.push((line, end_line, d.to_string()));
+		}
+		Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
+	}).collect();
+	list.sort_by_key(|d| (d.line, d.col0));
+	list.truncate(MAX_DIAGNOSTICS);
+	Said::Diagnostics { path, version: p["version"].as_i64(), list, raw }
+}
+
 // Runs on the reader thread: what can be long is made into what the UI needs here, and the JSON is freed here too.
 fn digest(msg: Value, asked: &Asked) -> Said {
 	if msg["method"] == "textDocument/publishDiagnostics" {
-		let p = &msg["params"];
-		let Some(path) = p["uri"].as_str().and_then(path_of) else { return Said::Msg(Value::Null) };
-		let mut raw = Vec::new();
-		let mut list: Vec<RawDiag> = p["diagnostics"].as_array().into_iter().flatten().filter_map(|d| {
-			let (line, col0) = pos(&d["range"]["start"])?;
-			let (end_line, col1) = pos(&d["range"]["end"])?;
-			if raw.len() < MAX_DIAGNOSTICS {
-				raw.push((line, end_line, d.to_string()));
-			}
-			Some(RawDiag { line, col0, end_line, col1, severity: d["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8, message: d["message"].as_str().unwrap_or("").to_owned() })
-		}).collect();
-		list.sort_by_key(|d| (d.line, d.col0));
-		list.truncate(MAX_DIAGNOSTICS);
-		return Said::Diagnostics { path, version: p["version"].as_i64(), list, raw };
+		return diagnostics(&msg["params"]);
 	}
 	if msg.get("method").is_some() || msg.get("error").is_some() {
 		return Said::Msg(msg);

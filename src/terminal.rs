@@ -22,7 +22,7 @@ use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const HISTORY: usize = 10_000;      // lines kept above the screen
 
@@ -218,35 +218,89 @@ pub struct Terminal {
 	woken: Arc<AtomicBool>,         // `wake` was called and `poll` has not run since: no need to call it again
 }
 
+// what `spawn` starts
+fn program(cmd: Option<&str>) -> CommandBuilder {
+	match cmd {
+		Some(cmd) => {
+			let (program, args) = shell(cmd);
+			let mut c = CommandBuilder::new(program);
+			c.args(args);
+			c
+		}
+		#[cfg(not(windows))]
+		None => CommandBuilder::new_default_prog(),
+		#[cfg(windows)]
+		None => {
+			let mut c = CommandBuilder::new(powershell());
+			c.arg("-NoLogo");
+			c
+		}
+	}
+}
+
+// The three threads of a terminal: what is typed goes to the program, what it writes goes to the screen, and the last
+// one waits for its end.
+fn write_input(input: mpsc::Receiver<Cow<'static, [u8]>>, mut to: Box<dyn Write + Send>) {
+	for data in input {
+		if to.write_all(&data).and_then(|()| to.flush()).is_err() {
+			break;
+		}
+	}
+}
+
+// `_done` is dropped when it is all read
+fn read_output(mut out: Box<dyn Read + Send>, term: &FairMutex<Term<Proxy>>, wake: &(dyn Fn() + Send + Sync), _done: mpsc::Sender<()>) {
+	let mut parser: Processor = Processor::new();
+	let mut buf = vec![0u8; 0x10000];
+	loop {
+		let n = match out.read(&mut buf) {
+			Ok(0) => break,
+			Ok(n) => n,
+			Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+			Err(_) => break,              // Linux: EIO, nothing has the terminal open any more
+		};
+		let mut term = term.lock();
+		// a program that was stopped halfway through a synchronized update would freeze the screen
+		if parser.sync_timeout().sync_timeout().is_some_and(|t| t <= Instant::now()) {
+			parser.stop_sync(&mut *term);
+		}
+		parser.advance(&mut *term, &buf[..n]);
+		drop(term);
+		wake();
+	}
+	parser.stop_sync(&mut *term.lock());
+}
+
+fn wait_for_end(mut child: Box<dyn Child + Send + Sync>, master: &Mutex<Option<Box<dyn MasterPty + Send>>>, all_read: &mpsc::Receiver<()>) -> Exit {
+	let e = match child.wait() {
+		Ok(s) => Exit { code: s.exit_code(), signal: s.signal().map(str::to_owned) },
+		Err(e) => Exit { code: 1, signal: Some(e.to_string()) },
+	};
+	// Windows: closing the console ends the reading. It is meant to write out what is left first; it draws only
+	// every few milliseconds, so the moment here is there in case it does not.
+	#[cfg(windows)]
+	std::thread::sleep(Duration::from_millis(100));
+	let master = master.lock().unwrap().take();
+	drop(master);
+	// Unix: something the program left running may keep the terminal open, so this wait has an end.
+	let _ = all_read.recv_timeout(Duration::from_millis(500));
+	e
+}
+
 impl Terminal {
 	// `cmd`: a command line for sh, or PowerShell on Windows. None: a shell to type in, the user's own (PowerShell on Windows).
 	// `before`: one that has ended, of the same size. The new one goes on below what that shows.
 	pub fn spawn(cmd: Option<&str>, before: Option<&Self>, dir: &Path, size: Size, wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
 		let size = size.sane();
 		let pty = native_pty_system().openpty(size.pty()).map_err(|e| e.to_string())?;
-		let mut c = match cmd {
-			Some(cmd) => {
-				let (program, args) = shell(cmd);
-				let mut c = CommandBuilder::new(program);
-				c.args(args);
-				c
-			}
-			#[cfg(not(windows))]
-			None => CommandBuilder::new_default_prog(),
-			#[cfg(windows)]
-			None => {
-				let mut c = CommandBuilder::new(powershell());
-				c.arg("-NoLogo");
-				c
-			}
-		};
+		let mut c = program(cmd);
 		c.cwd(dir);
 		c.env("TERM", "xterm-256color");
 		c.env("COLORTERM", "truecolor");
 		c.env("TERM_PROGRAM", "Jot");
-		let mut out = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
-		let mut to = pty.master.take_writer().map_err(|e| e.to_string())?;
-		let mut child = pty.slave.spawn_command(c).map_err(|e| e.to_string())?;
+		let out = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
+		let to = pty.master.take_writer().map_err(|e| e.to_string())?;
+		let child = pty.slave.spawn_command(c).map_err(|e| e.to_string())?;
 		drop(pty.slave);             // the program has its own; reading ends when that one is closed
 		let killer = child.clone_killer();
 
@@ -270,63 +324,24 @@ impl Terminal {
 			Arc::new(move || if !woken.swap(true, Ordering::AcqRel) { wake() })
 		};
 
-		std::thread::spawn(move || {
-			for data in input_rx {
-				if to.write_all(&data).and_then(|()| to.flush()).is_err() {
-					break;
-				}
-			}
-		});
-
-		let (read_done, all_read) = mpsc::channel::<()>();
-		{
+		std::thread::spawn(move || write_input(input_rx, to));
+		let (read_done, all_read) = mpsc::channel();
+		std::thread::spawn({
 			let (term, wake) = (term.clone(), wake.clone());
-			std::thread::spawn(move || {
-				let _read_done = read_done;           // dropped when this thread ends
-				let mut parser: Processor = Processor::new();
-				let mut buf = vec![0u8; 0x10000];
-				loop {
-					let n = match out.read(&mut buf) {
-						Ok(0) => break,
-						Ok(n) => n,
-						Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-						Err(_) => break,              // Linux: EIO, nothing has the terminal open any more
-					};
-					let mut term = term.lock();
-					// a program that was stopped halfway through a synchronized update would freeze the screen
-					if parser.sync_timeout().sync_timeout().is_some_and(|t| t <= Instant::now()) {
-						parser.stop_sync(&mut *term);
-					}
-					parser.advance(&mut *term, &buf[..n]);
-					drop(term);
-					wake();
-				}
-				parser.stop_sync(&mut *term.lock());
-			});
-		}
-		{
+			move || read_output(out, &term, &*wake, read_done)
+		});
+		std::thread::spawn({
 			let (term, master, exit) = (term.clone(), master.clone(), exit.clone());
 			let show_exit = cmd.is_some();
-			std::thread::spawn(move || {
-				let e = match child.wait() {
-					Ok(s) => Exit { code: s.exit_code(), signal: s.signal().map(str::to_owned) },
-					Err(e) => Exit { code: 1, signal: Some(e.to_string()) },
-				};
-				// Windows: closing the console ends the reading. It is meant to write out what is left first; it draws only
-				// every few milliseconds, so the moment here is there in case it does not.
-				#[cfg(windows)]
-				std::thread::sleep(Duration::from_millis(100));
-				let master = master.lock().unwrap().take();
-				drop(master);
-				// Unix: something the program left running may keep the terminal open, so this wait has an end.
-				let _ = all_read.recv_timeout(Duration::from_millis(500));
+			move || {
+				let e = wait_for_end(child, &master, &all_read);
 				if show_exit && !e.ok() {
 					fresh_line(&mut term.lock(), &format!("[{e}]\r\n"));
 				}
 				let _ = exit.set(e);
 				wake();
-			});
-		}
+			}
+		});
 		Ok(Self { cmd: cmd.map(str::to_owned), title: None, reported: false, term, input, events, master, killer, exit, size, woken })
 	}
 

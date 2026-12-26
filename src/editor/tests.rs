@@ -239,11 +239,16 @@ fn a_long_line_is_where_its_widths_say(cx: &mut gpui::TestAppContext) {
 	assert!((e.col_in_line(0, e.x_in_line(0, 4_400_000)) as f32 / 4_400_000.0 - 1.0).abs() < 0.001);
 }
 
+fn big_frame(s: &mut Screen, e: &mut Editor, re: Option<&Regex>) -> std::time::Duration {
+	let t = Instant::now();
+	s.draw(e, &style(false), 1000.0, re, false);
+	t.elapsed()
+}
+
 // Manual: JOT_BIG=/path/to/huge.txt cargo test --release big_file -- --ignored --nocapture
 #[gpui::test]
 #[ignore]
 fn big_file(cx: &mut gpui::TestAppContext) {
-	use std::time::Instant;
 	let path = std::env::var("JOT_BIG").expect("set JOT_BIG to a big text file");
 	let t = Instant::now();
 	let b = Buffer::open(std::path::Path::new(&path)).unwrap();
@@ -252,13 +257,7 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	e.load(b);
 
 	let mut s = Screen::new(cx);
-	let st = style(false);
-	let frame = |s: &mut Screen, e: &mut Editor, re: Option<&Regex>| {
-		let t = Instant::now();
-		s.draw(e, &st, 1000.0, re, false);
-		t.elapsed()
-	};
-	println!("first frame while scanning: {:?}, lines so far {}", frame(&mut s, &mut e, None), e.buf.len_lines());
+	println!("first frame while scanning: {:?}, lines so far {}", big_frame(&mut s, &mut e, None), e.buf.len_lines());
 	let t = Instant::now();
 	while e.buf.scanning() {
 		std::thread::sleep(std::time::Duration::from_millis(20));
@@ -271,9 +270,9 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	e.jump_to(e.buf.line_to_char(target));
 	let re = Regex::new("some").unwrap();
 	for _ in 0..40 {
-		frame(&mut s, &mut e, Some(&re));
+		big_frame(&mut s, &mut e, Some(&re));
 	}
-	println!("jump to line {target} + 40 frames: {:?}, one more frame: {:?}", t.elapsed(), frame(&mut s, &mut e, Some(&re)));
+	println!("jump to line {target} + 40 frames: {:?}, one more frame: {:?}", t.elapsed(), big_frame(&mut s, &mut e, Some(&re)));
 	println!("caret is on line {}", e.buf.line_col(e.caret).0);
 
 	// a click near the top of the window must land close to the line we scrolled to
@@ -293,43 +292,53 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	press(&mut e, "pageup", NONE);
 	println!("Ctrl+End, PageUp -> line {} of {n}", e.buf.line_col(e.caret).0 + 1);
 
-	// editing: type in the middle, delete millions of lines, undo, save in place
+	big_edits(&mut s, &mut e, std::path::Path::new(&path), &re);
+	big_search(&mut s, &mut e);
+	big_paste(&mut s, &mut e, &re);
+}
+
+// type in the middle, delete millions of lines, undo, save in place
+fn big_edits(s: &mut Screen, e: &mut Editor, path: &std::path::Path, re: &Regex) {
+	let n = e.buf.len_lines();
+	let target = n / 2;
 	let at = e.buf.line_to_char(target);
 	e.jump_to(at);
 	let t = Instant::now();
-	text(&mut e, "HELLO");
-	press(&mut e, "enter", NONE);
+	text(e, "HELLO");
+	press(e, "enter", NONE);
 	println!("typed 5 chars + Enter: {:?}, lines now {}", t.elapsed(), e.buf.len_lines());
 	assert_eq!(e.buf.len_lines(), n + 1);
 	assert!(e.buf.line_text(target).starts_with("HELLO"));
 	for _ in 0..3 {
-		frame(&mut s, &mut e, Some(&re));
+		big_frame(s, e, Some(re));
 	}
 	let t = Instant::now();
 	e.anchor = e.buf.line_to_char(1000);
 	e.caret = e.buf.line_to_char(n - 1000);
-	press(&mut e, "delete", NONE);
+	press(e, "delete", NONE);
 	println!("deleted {} lines: {:?}, lines now {}", n - 2000, t.elapsed(), e.buf.len_lines());
 	assert_eq!(e.buf.len_lines(), n + 1 - (n - 2000));
-	frame(&mut s, &mut e, Some(&re));
-	press(&mut e, "z", CMD);
+	big_frame(s, e, Some(re));
+	press(e, "z", CMD);
 	assert_eq!(e.buf.len_lines(), n + 1);
-	press(&mut e, "z", CMD);
-	press(&mut e, "z", CMD);
+	press(e, "z", CMD);
+	press(e, "z", CMD);
 	assert_eq!(e.buf.len_lines(), n);
 	println!("undo x3 -> back to {} lines, line {} = {:?}", e.buf.len_lines(), target, e.buf.line_text(target));
 	e.jump_to(0);
-	text(&mut e, "SAVED");
+	text(e, "SAVED");
 	let t = Instant::now();
-	e.buf.save(std::path::Path::new(&path)).unwrap();
+	e.buf.save(path).unwrap();
 	println!("saved in place: {:?}", t.elapsed());
 	while e.buf.scanning() {
 		std::thread::sleep(std::time::Duration::from_millis(20));
 	}
 	println!("re-indexed: {} lines, line 0 = {:?}", e.buf.len_lines(), e.buf.line_text(0));
 	assert!(e.buf.line_text(0).starts_with("SAVED"));
+}
 
-	// a search on another thread: the window keeps drawing, and Esc stops it quickly
+// on another thread: the window keeps drawing, and Esc stops it quickly
+fn big_search(s: &mut Screen, e: &mut Editor) {
 	use std::sync::atomic::{AtomicBool, Ordering};
 	let snap = e.buf.snapshot();
 	let never = Regex::new("^this appears nowhere$").unwrap();
@@ -340,7 +349,7 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	});
 	let mut worst = std::time::Duration::ZERO;
 	while !job.is_finished() {
-		worst = worst.max(frame(&mut s, &mut e, None));
+		worst = worst.max(big_frame(s, e, None));
 		std::thread::sleep(std::time::Duration::from_millis(16));
 	}
 	println!("full search on a thread: {:?} -> {:?}; slowest frame meanwhile {:?}", t.elapsed(), job.join().unwrap(), worst);
@@ -354,8 +363,11 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	stop.store(true, Ordering::Relaxed);
 	job.join().unwrap();
 	println!("stopped 200 ms into a search after {:?}", t.elapsed());
+}
 
-	// a big multi-line paste: lookups inside it must stay fast (it has its own line index)
+// many lines at once: lookups inside of them must stay fast (they have their own line index)
+fn big_paste(s: &mut Screen, e: &mut Editor, re: &Regex) {
+	let n = e.buf.len_lines();
 	let big = "pasted line zzz é\n".repeat(3_000_000);
 	e.jump_to(0);
 	let t = Instant::now();
@@ -363,10 +375,10 @@ fn big_file(cx: &mut gpui::TestAppContext) {
 	println!("pasted {} MB, 3M lines: {:?}", big.len() >> 20, t.elapsed());
 	e.jump_to(e.buf.line_to_char(1_500_000));
 	for _ in 0..40 {
-		frame(&mut s, &mut e, Some(&re));
+		big_frame(s, e, Some(re));
 	}
 	let t = Instant::now();
-	let f = frame(&mut s, &mut e, Some(&re));
+	let f = big_frame(s, e, Some(re));
 	println!("frame inside the paste: {:?} (lookup {:?}), caret line {}", f, t.elapsed(), e.buf.line_col(e.caret).0);
 	assert_eq!(e.buf.line_col(e.caret).0, 1_500_000);
 	assert!(e.buf.line_text(1_500_000).starts_with("pasted"));

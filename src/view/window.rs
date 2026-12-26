@@ -1,115 +1,189 @@
 // How the windows of plugins (plugins/windows.rs) are drawn, and how keys and the mouse get to them.
 
 use super::*;
-use crate::plugins::windows::{Border, Place, Side, TitlePos, WinEvent};
+use crate::plugins::windows::{Border, Place, Side, TextSize, TitlePos, Win, WinEvent};
 
-const PAD: f32 = 5.0;        // the editor starts its text this far from the left
+pub const PAD: f32 = 5.0;        // the editor starts its text this far from the left
+
+type Strip = (u64, (f32, f32));      // a window beside the text (or outside of Jot), and where its cells start
+
+// The title or the footer of a window: its text, and the row that it is in.
+struct Label<'a> {
+	name: &'static str,
+	text: &'a str,
+	pos: TitlePos,
+	scale: f32,                  // of the font size
+	top: f32,
+	height: f32,
+	outer: (f32, f32),           // the part of the row that is outside of the line around the window: from where on, and how much
+}
 
 impl JotView {
 	// Over everything but the status and the command bar, which start at `bottom`. While a call of a plugin has the keyboard,
 	// a layer behind its windows keeps the mouse from the rest of Jot. Those with a side are beside the text, which is
 	// between `beside`; the second result is how much room they take from it, left and right.
-	pub fn render_windows(&mut self, width: f32, bottom: f32, beside: (f32, f32), cell: (f32, f32), cx: &mut Context<Self>) -> (Vec<gpui::AnyElement>, (f32, f32)) {
+	pub fn render_windows(&mut self, width: f32, bottom: f32, beside: (f32, f32), cell: (f32, f32), window: &Window, cx: &mut Context<Self>) -> (Vec<gpui::AnyElement>, (f32, f32)) {
 		let size = ((width / cell.0 + 0.05) as usize, (bottom.max(0.0) / cell.1 + 0.05) as usize);
 		let height = (beside.1 - beside.0).max(0.0);
 		if self.jot.plugins.set_size(size, (height / cell.1 + 0.05) as usize) {
 			self.wake.now();
 		}
-		let mut out = Vec::new();
-		let t = &self.jot.theme;
-		// a strip for each of them, the first one at the edge: the window, and from where on its cells count
-		let mut strips: Vec<(u64, (f32, f32))> = Vec::new();
+		let (mut out, strips, room) = self.render_strips(width, (beside.0, height), cell);
+		// from the back to the front: beside the text, the others that stay open, the layer, the rest
+		let plugins = &self.jot.plugins;
+		let mut all: Vec<&Win> = plugins.windows.list.iter().filter(|w| plugins.outermost(w).external.is_none()).collect();
+		all.sort_by_key(|w| if !w.keep { 2 } else if plugins.outermost(w).side.is_none() { 1 } else { 0 });
+		let (kept, others) = all.split_at(all.iter().filter(|w| w.keep).count());
+		for w in kept {
+			self.render_window(w, &strips, cell, window, cx, &mut out);
+		}
+		if self.jot.window_keyboard().is_some_and(|id| !plugins.is_kept(id)) {
+			out.push(div().debug_selector(|| "outside".into()).absolute().inset_0().occlude()
+				.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+					this.jot.plugins.window_event(WinEvent::new(0, "outside"));
+					cx.notify();
+				})).into_any_element());
+		}
+		for w in others {
+			self.render_window(w, &strips, cell, window, cx, &mut out);
+		}
+		(out, room)
+	}
+
+	// A strip for each window beside the text, the first one at the edge. Also from where on the cells of these windows
+	// count, and how much room all of them take, left and right.
+	fn render_strips(&self, width: f32, (top, height): (f32, f32), cell: (f32, f32)) -> (Vec<gpui::AnyElement>, Vec<Strip>, (f32, f32)) {
+		let (t, plugins) = (&self.jot.theme, &self.jot.plugins);
+		let (mut out, mut strips) = (Vec::new(), Vec::new());
 		let (mut room_left, mut room_right) = (0.0, 0.0);
-		for w in &self.jot.plugins.windows.list {
+		for w in &plugins.windows.list {
 			let Some(side) = w.side else { continue };
-			let p = self.jot.plugins.place(w);
-			let bare = self.jot.plugins.border(w) == Border::None;
+			let p = plugins.place(w);
+			let bare = plugins.border(w) == Border::None;
 			let strip = (p.padding[3] + p.cols + p.padding[1] + if bare { 0 } else { 2 }) as f32 * cell.0 + if bare { 2.0 * PAD } else { 0.0 };
 			let x = if side == Side::Left { room_left } else { width - room_right - strip };
 			*(if side == Side::Left { &mut room_left } else { &mut room_right }) += strip;
 			let [background, _, line, ..] = t.window_colors(&w.colors);
-			out.push(div().absolute().left(px(x)).top(px(beside.0)).w(px(strip)).h(px(height)).occlude()
+			out.push(div().absolute().left(px(x)).top(px(top)).w(px(strip)).h(px(height)).occlude()
 				.bg(if bare { background } else { t.background })
 				.when(bare, |d| d.border_color(line).map(|d| if side == Side::Left { d.border_r_1() } else { d.border_l_1() }))
 				.into_any_element());
-			strips.push((w.id, (x + if bare { PAD } else { 0.0 }, beside.0)));
+			strips.push((w.id, (x + if bare { PAD } else { 0.0 }, top)));
 		}
-		// what stays open is behind the layer
-		let modal = self.jot.window_keyboard().is_some_and(|id| !self.jot.plugins.is_kept(id));
-		let (kept, others): (Vec<_>, Vec<_>) = self.jot.plugins.windows.list.iter().partition(|w| w.keep);
-		let (beside_text, over): (Vec<_>, Vec<_>) = kept.into_iter().partition(|w| self.jot.plugins.beside(w).is_some());
-		let first = beside_text.len() + over.len();
-		let all: Vec<_> = beside_text.into_iter().chain(over).chain(others).collect();
-		let layer = |cx: &mut Context<Self>| {
-			div().debug_selector(|| "outside".into()).absolute().inset_0().occlude()
-				.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-					this.jot.plugins.window_event(WinEvent::new(0, "outside"));
-					cx.notify();
-				})).into_any_element()
+		(out, strips, (room_left, room_right))
+	}
+
+	// the box of a window with its text, and then its title and footer
+	fn render_window(&self, w: &Win, strips: &[Strip], cell: (f32, f32), window: &Window, cx: &mut Context<Self>, out: &mut Vec<gpui::AnyElement>) {
+		let (id, plugins) = (w.id, &self.jot.plugins);
+		let Place { x, y, cols, rows, padding } = plugins.place(w);
+		let (dx, dy) = strips.iter().find(|s| s.0 == plugins.outermost(w).id).map_or((0.0, 0.0), |s| s.1);
+		let [top, right, bottom, left] = padding.map(|n| n as f32);
+		let (top, right, bottom, left) = (top * cell.1, right * cell.0, bottom * cell.1, left * cell.0);
+		let (x, y, cols, rows) = (x as f32 * cell.0 + dx, y as f32 * cell.1 + dy, cols as f32 * cell.0, rows as f32 * cell.1);
+		let width = left + cols + right;
+		let border = plugins.border(w);
+		let border_color = self.jot.theme.window_colors(&w.colors)[2];
+
+		// the row of the title and of the footer is never lower than one of the text
+		let title = self.label_scale(&w.title, w.title_size, border, padding[0], width - cell.0, window);
+		let footer = self.label_scale(&w.footer, w.footer_size, border, padding[2], width - cell.0, window);
+		let high = |scale: Option<f32>| scale.unwrap_or(1.0).max(1.0) * cell.1;
+		// between the text and the edge; the children of the box start inside of the line at the edge
+		let side = if border == Border::None { PAD } else { (cell.0 - 1.0).max(PAD + 1.0) };
+		let beyond = |scale: Option<f32>| match border {
+			Border::None => 0.0,
+			Border::Solid => if scale.is_some() { cell.1 } else { cell.1 / 2.0 },
+			_ => cell.1 - high(scale) / 2.0,
 		};
-		for (i, w) in all.iter().enumerate() {
-			if modal && i == first {
-				out.push(layer(cx));
+		let (above, below) = (beyond(title), beyond(footer));
+		// `all`: with the second line of a double one
+		let (line, all) = match border {
+			Border::None | Border::Solid => (0.0, 0.0),
+			Border::Bold => (2.0, 2.0),
+			Border::Double => (1.0, 3.0),
+			_ => (1.0, 1.0),
+		};
+		out.push(div().absolute().left(px(x - left - side)).top(px(y - top - above)).w(px(width + 2.0 * side)).h(px(above + top + rows + bottom + below)).occlude()
+			.bg(self.jot.theme.window_colors(&w.colors)[0]).border(px(line)).border_color(border_color).when(border == Border::Rounded, |d| d.rounded(px(5.0)))
+			.text_size(px(self.jot.font_px)).line_height(px(cell.1))
+			.when(border == Border::Double, |d| d.child(div().absolute().inset(px(1.0)).border_1().border_color(border_color)))
+			// inside of the border, which is where the children start; the right edge gets a hair more for rounding
+			.child(div().absolute().left(px(left + side - line - PAD)).top(px(above + top - line)).w(px(cols + PAD + 1.0)).h(px(rows))
+				.debug_selector(move || format!("window{id}"))
+				.child(WindowArea { view: cx.entity(), id }))
+			.into_any_element());
+
+		let over = |height: f32| if border == Border::Solid { 0.0 } else { (height - all) / 2.0 };
+		if let Some(scale) = title {
+			let (height, over) = (high(title), over(high(title)));
+			let label = Label { name: "title", text: &w.title, pos: w.title_pos, scale, top: y - top - above - over, height, outer: (0.0, over) };
+			out.push(self.render_label(w, label, x - left, width, cell.0));
+		}
+		if let Some(scale) = footer {
+			let (height, over) = (high(footer), over(high(footer)));
+			let label = Label { name: "footer", text: &w.footer, pos: w.footer_pos, scale, top: y + rows + bottom + below + over - height, height, outer: (height - over, over) };
+			out.push(self.render_label(w, label, x - left, width, cell.0));
+		}
+		let area = (x - left, y - top, width, top + rows + bottom);
+		out.extend(drag::handles(w, border, area, cell).into_iter().map(|h| self.render_handle(w, h, cx)));
+	}
+
+	// What is in a window outside of Jot: its text, and the windows in it.
+	pub fn render_external(&self, id: u64, cell: (f32, f32), window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+		let plugins = &self.jot.plugins;
+		let mut out = Vec::new();
+		for w in plugins.windows.list.iter().filter(|w| plugins.outermost(w).id == id) {
+			if w.id != id {
+				self.render_window(w, &[(id, (PAD, PAD))], cell, window, cx, &mut out);
+				continue;
 			}
-			let id = w.id;
-			let Place { x, y, cols, rows, padding } = self.jot.plugins.place(w);
-			let (dx, dy) = self.jot.plugins.beside(w).and_then(|id| strips.iter().find(|s| s.0 == id)).map_or((0.0, 0.0), |s| s.1);
-			let [top, right, bottom, left] = padding.map(|n| n as f32);
-			let (top, right, bottom, left) = (top * cell.1, right * cell.0, bottom * cell.1, left * cell.0);
-			let (x, y, cols, rows) = (x as f32 * cell.0 + dx, y as f32 * cell.1 + dy, cols as f32 * cell.0, rows as f32 * cell.1);
-			let border = self.jot.plugins.border(w);
-			let [background, _, border_color, title_color, _] = t.window_colors(&w.colors);
-			let titled = !w.title.is_empty() && border != Border::None;
-			let footed = !w.footer.is_empty() && border != Border::None;
-			// between the text and the edge, and the line at the edge: the children start inside of that
-			let (side, above, below) = match border {
-				Border::None => (PAD, 0.0, 0.0),
-				Border::Solid => ((cell.0 - 1.0).max(PAD + 1.0), if titled { cell.1 } else { cell.1 / 2.0 }, if footed { cell.1 } else { cell.1 / 2.0 }),
-				_ => ((cell.0 - 1.0).max(PAD + 1.0), cell.1 / 2.0, cell.1 / 2.0),
-			};
-			// `all`: with the second line of a double one
-			let (line, all) = match border {
-				Border::None | Border::Solid => (0.0, 0.0),
-				Border::Bold => (2.0, 2.0),
-				Border::Double => (1.0, 3.0),
-				_ => (1.0, 1.0),
-			};
-			// The title and the footer interrupt the line. What is outside of the line is not in the window, so there it has the color of what
-			// is behind: the window that this one is in, or the text.
-			let behind = w.parent.and_then(|p| self.jot.plugins.windows.list.iter().find(|w| w.id == p)).map_or(t.background, |p| t.window_colors(&p.colors)[0]);
-			let over = if border == Border::Solid { 0.0 } else { (cell.1 - all) / 2.0 };
-			out.push(div().absolute().left(px(x - left - side)).top(px(y - top - above)).w(px(left + cols + right + 2.0 * side)).h(px(above + top + rows + bottom + below)).occlude()
-				.bg(background).border(px(line)).border_color(border_color).when(border == Border::Rounded, |d| d.rounded(px(5.0))).text_size(px(self.jot.font_px)).line_height(px(cell.1))
-				.when(border == Border::Double, |d| d.child(div().absolute().inset(px(1.0)).border_1().border_color(border_color)))
-				// inside of the border, which is where the children start; the right edge gets a hair more for rounding
-				.child(div().absolute().left(px(left + side - line - PAD)).top(px(above + top - line)).w(px(cols + PAD + 1.0)).h(px(rows))
-					.debug_selector(move || format!("window{id}"))
-					.child(WindowArea { view: cx.entity(), id }))
+			let p = plugins.place(w);
+			let (x, y, cols, rows) = (p.x as f32 * cell.0, p.y as f32 * cell.1, p.cols as f32 * cell.0, p.rows as f32 * cell.1);
+			out.push(div().absolute().left(px(x)).top(px(PAD + y)).w(px(cols + PAD + 1.0)).h(px(rows)).debug_selector(move || format!("window{id}"))
+				.child(WindowArea { view: cx.entity(), id })
 				.into_any_element());
-			let title = titled.then(|| ("title", &w.title, w.title_pos, y - top - above - over, (0.0, over)));
-			let footer = footed.then(|| ("footer", &w.footer, w.footer_pos, y + rows + bottom + below + over - cell.1, (cell.1 - over, over)));
-			// `outer`: the part of the row that is outside of the line, from its top
-			for (name, text, pos, row, outer) in title.into_iter().chain(footer) {
-				// Beside the box and not in it: gpui draws a border after the children, so it would run through the text.
-				out.push(div().absolute().left(px(x - left)).top(px(row)).w(px(left + cols + right)).h(px(cell.1)).flex()
-					.text_size(px(self.jot.font_px)).line_height(px(cell.1))
-					.map(|d| match pos {
-						TitlePos::Left => d.justify_start(),
-						TitlePos::Center => d.justify_center(),
-						TitlePos::Right => d.justify_end(),
-					})
-					.child(div().relative().max_w_full().h_full().px(px(cell.0 / 2.0)).overflow_hidden().whitespace_nowrap().text_color(title_color)
-						.debug_selector(move || format!("{name}{id}"))
-						.child(div().absolute().inset_0().bg(background))
-						.child(div().absolute().left_0().right_0().top(px(outer.0)).h(px(outer.1)).bg(behind))
-						.child(div().relative().child(text.clone())))
-					.into_any_element());
+		}
+		out
+	}
+
+	// How large a title or a footer is, None if there is none. A large one has got a row of the inside for that (Win::padding),
+	// unless there is no room: `rows` is how many it has. `room`: how long it can be.
+	fn label_scale(&self, text: &str, size: TextSize, border: Border, rows: usize, room: f32, window: &Window) -> Option<f32> {
+		if text.is_empty() || border == Border::None {
+			return None;
+		}
+		Some(match size {
+			TextSize::Part(p) if rows == 0 => p.min(1.0),
+			TextSize::Part(p) => p,
+			TextSize::Fit => {
+				let run = crate::syntax::run(&editor::font_of(&self.jot.font_family, self.jot.ligatures), text.len(), self.jot.theme.font);
+				let long = f32::from(window.text_system().shape_line(text.to_owned().into(), px(self.jot.font_px), &[run], None).width);
+				((room - 1.0) / long.max(1.0)).clamp(TextSize::SMALLEST, 1.0)
 			}
-		}
-		if modal && first == all.len() {
-			out.push(layer(cx));             // the plugin has closed its windows, but not ended
-		}
-		(out, (room_left, room_right))
+		})
+	}
+
+	// Beside the box and not in it: gpui draws a border after the children, so it would run through the text.
+	fn render_label(&self, w: &Win, label: Label, left: f32, width: f32, cell_w: f32) -> gpui::AnyElement {
+		let (id, name, t) = (w.id, label.name, &self.jot.theme);
+		let [background, _, _, color, _] = t.window_colors(&w.colors);
+		// It interrupts the line. What is outside of the line is not in the window, so there it has the color of what is
+		// behind: the window that this one is in, or the text.
+		let behind = w.parent.and_then(|p| self.jot.plugins.windows.list.iter().find(|w| w.id == p)).map_or(t.background, |p| t.window_colors(&p.colors)[0]);
+		div().absolute().left(px(left)).top(px(label.top)).w(px(width)).h(px(label.height)).flex()
+			.text_size(px(self.jot.font_px * label.scale)).line_height(px(label.height))
+			.map(|d| match label.pos {
+				TitlePos::Left => d.justify_start(),
+				TitlePos::Center => d.justify_center(),
+				TitlePos::Right => d.justify_end(),
+			})
+			.child(div().relative().max_w_full().h_full().px(px(cell_w / 2.0)).overflow_hidden().whitespace_nowrap().text_color(color)
+				.debug_selector(move || format!("{name}{id}"))
+				.child(div().absolute().inset_0().bg(background))
+				.child(div().absolute().left_0().right_0().top(px(label.outer.0)).h(px(label.outer.1)).bg(behind))
+				.child(div().relative().child(label.text.to_owned())))
+			.into_any_element()
 	}
 
 	// False: it is text, and comes back through replace_text_in_range.
@@ -127,25 +201,20 @@ impl JotView {
 			return true;
 		}
 		if typing {
-			let ev = match key {
-				"copy" => Some(Event::Copy),
-				"cut" => Some(Event::Cut),
-				"c" | "insert" if cmd => Some(Event::Copy),
-				"x" if cmd => Some(Event::Cut),
-				"delete" if m.shift && !cmd => Some(Event::Cut),
-				"v" if cmd => return self.paste(cx),
-				"paste" => return self.paste(cx),
-				"insert" if m.shift => return self.paste(cx),
-				"left" | "right" | "home" | "end" | "backspace" | "delete" => Some(Event::Key(key.to_owned(), m)),
-				"a" | "z" | "y" if cmd => Some(Event::Key(key.to_owned(), m)),
+			if self.clipboard_key(key, m, cx) {
+				return true;
+			}
+			let edits = match key {
+				"left" | "right" | "home" | "end" | "backspace" | "delete" => true,
+				"a" | "z" | "y" => cmd,
 				// Tab and Ctrl+Enter are left for the plugin: to go to its next window, and to say that the text is done
-				"up" | "down" | "pageup" | "pagedown" if multiline => Some(Event::Key(key.to_owned(), m)),
-				"enter" if multiline && (!m.modified() || m == Modifiers::shift()) => Some(Event::Key(key.to_owned(), m)),
-				"d" if multiline && cmd => Some(Event::Key(key.to_owned(), m)),
-				_ => None,
+				"up" | "down" | "pageup" | "pagedown" => multiline,
+				"enter" => multiline && (!m.modified() || m == Modifiers::shift()),
+				"d" => multiline && cmd,
+				_ => false,
 			};
-			if let Some(ev) = ev {
-				self.window_input(id, ev, cx);
+			if edits {
+				self.window_input(id, Event::Key(key.to_owned(), m), cx);
 				return true;
 			}
 		}
@@ -169,10 +238,7 @@ impl JotView {
 			}
 			return;
 		}
-		let ev = match ev {
-			Event::Paste(t) if !w.multiline => Event::Paste(t.trim_end_matches(['\n', '\r']).replace("\r\n", " ").replace(['\n', '\r'], " ")),
-			ev => ev,
-		};
+		let ev = if w.multiline { ev } else { ev.in_one_line() };
 		let mut copied = None;
 		w.ed.handle_event(&ev, &mut copied);
 		w.ed.comp_request = None;
@@ -183,6 +249,53 @@ impl JotView {
 		if let Some(text) = copied {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
 		}
+	}
+
+	fn window_mouse_down(&mut self, id: u64, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+		if self.jot.go_to_window(id) && self.jot.mode == Mode::Command {
+			self.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
+		}
+		let Some(w) = self.jot.plugins.window(id) else { return };
+		if w.input {
+			w.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
+			self.jot.plugins.click_input(id);
+		} else if !w.ed.grab_bar(ev.position) {
+			let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at));
+			self.jot.plugins.window_event(WinEvent { n: Some(ev.click_count as i64), at, ..WinEvent::new(id, "click") });
+		}
+		self.after_input(window, cx);
+	}
+
+	// `over`: nothing else is in front of the window there
+	fn window_mouse_move(&mut self, id: u64, ev: &MouseMoveEvent, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+		let pressed = ev.pressed_button == Some(MouseButton::Left);
+		let Some(w) = self.jot.plugins.window(id) else { return };
+		if w.ed.mouse_move(ev.position, pressed, window) {
+			cx.notify();
+		}
+		// told once for each line
+		let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at)).filter(|_| over && !w.input && !pressed);
+		if at.map(|a| a.0) != w.hover {
+			w.hover = at.map(|a| a.0);
+			if at.is_some() {
+				self.jot.plugins.window_event(WinEvent { at, ..WinEvent::new(id, "hover") });
+				cx.notify();
+			}
+		}
+	}
+
+	fn window_wheel(&mut self, id: u64, ev: &ScrollEvent, cx: &mut Context<Self>) {
+		let row = (self.jot.font_px * 1.2).round();
+		let (dx, dy) = wheel_delta(ev, row);
+		let Some(w) = self.jot.plugins.window(id) else { return };
+		w.ed.scroll_by(dx, dy);            // a text that is longer than the window
+		w.wheel_rest -= dy / row;
+		let lines = w.wheel_rest.trunc();
+		w.wheel_rest -= lines;
+		if lines != 0.0 {
+			self.jot.plugins.window_event(WinEvent { n: Some(lines as i64), ..WinEvent::new(id, "wheel") });
+		}
+		cx.notify();
 	}
 }
 
@@ -204,9 +317,7 @@ impl Element for WindowArea {
 	}
 
 	fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
-		let mut style = Style::default();
-		style.size = size(relative(1.0).into(), relative(1.0).into());
-		(window.request_layout(style, [], cx), ())
+		(fill_parent(window, cx), ())
 	}
 
 	fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Self::PrepaintState {
@@ -251,82 +362,29 @@ impl Element for WindowArea {
 		}
 		window.with_content_mask(Some(ContentMask { bounds }), |window| paint_all(list, window, cx));
 
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !hit.is_hovered(window) {
-				return;
-			}
-			view.update(cx, |this, cx| {
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &MouseDownEvent, window, cx| {
+			if ev.button == MouseButton::Left && hit.is_hovered(window) {
 				focus.focus(window, cx);
-				if this.jot.go_to_window(id) && this.jot.mode == Mode::Command {
-					this.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
-				}
-				let Some(w) = this.jot.plugins.window(id) else { return };
-				if w.input {
-					w.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
-					this.jot.plugins.click_input(id);
-				} else if !w.ed.grab_bar(ev.position) {
-					let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at));
-					this.jot.plugins.window_event(WinEvent { n: Some(ev.click_count as i64), at, ..WinEvent::new(id, "click") });
-				}
-				this.after_input(window, cx);
-			});
-		});
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble {
-				return;
-			}
-			let (pressed, over) = (ev.pressed_button == Some(MouseButton::Left), hit.is_hovered(window));
-			view.update(cx, |this, cx| {
-				let Some(w) = this.jot.plugins.window(id) else { return };
-				if w.ed.mouse_move(ev.position, pressed, window) {
-					cx.notify();
-				}
-				// told once for each line
-				let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at)).filter(|_| over && !w.input && !pressed);
-				if at.map(|a| a.0) != w.hover {
-					w.hover = at.map(|a| a.0);
-					if at.is_some() {
-						this.jot.plugins.window_event(WinEvent { at, ..WinEvent::new(id, "hover") });
-						cx.notify();
-					}
-				}
-			});
-		});
-		let view = self.view.clone();
-		window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-			if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-				view.update(cx, |this, cx| {
-					if let Some(w) = this.jot.plugins.window(id) {
-						w.ed.mouse_up();
-						cx.notify();
-					}
-				});
+				this.window_mouse_down(id, ev, window, cx);
 			}
 		});
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble || !hit.should_handle_scroll(window) {
-				return;
-			}
-			view.update(cx, |this, cx| {
-				let row = (this.jot.font_px * 1.2).round();
-				let d = ev.delta.pixel_delta(px(row));
-				let (mut dx, mut dy) = (f32::from(d.x), f32::from(d.y));
-				if ev.modifiers.shift && dx == 0.0 {
-					(dx, dy) = (dy, 0.0);
-				}
-				let Some(w) = this.jot.plugins.window(id) else { return };
-				w.ed.scroll_by(dx, dy);            // a text that is longer than the window
-				w.wheel_rest -= dy / row;
-				let lines = w.wheel_rest.trunc();
-				w.wheel_rest -= lines;
-				if lines != 0.0 {
-					this.jot.plugins.window_event(WinEvent { n: Some(lines as i64), ..WinEvent::new(id, "wheel") });
-				}
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &MouseMoveEvent, window, cx| {
+			let over = hit.is_hovered(window);
+			this.window_mouse_move(id, ev, over, window, cx);
+		});
+		on_mouse(&self.view, window, move |this, ev: &MouseUpEvent, _, cx| {
+			if ev.button == MouseButton::Left && let Some(w) = this.jot.plugins.window(id) {
+				w.ed.mouse_up();
 				cx.notify();
-			});
+			}
+		});
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &ScrollEvent, window, cx| {
+			if hit.should_handle_scroll(window) {
+				this.window_wheel(id, ev, cx);
+			}
 		});
 	}
 }

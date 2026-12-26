@@ -149,6 +149,16 @@ pub enum Event {
 	Cut,
 }
 
+impl Event {
+	// for a box that has only one line
+	pub fn in_one_line(self) -> Self {
+		match self {
+			Event::Paste(t) => Event::Paste(t.trim_end_matches(['\n', '\r']).replace("\r\n", " ").replace(['\n', '\r'], " ")),
+			ev => ev,
+		}
+	}
+}
+
 // one thing to draw; a frame is a list of them, the first at the bottom
 pub enum Paint {
 	Quad(PaintQuad),
@@ -228,79 +238,93 @@ impl Drop for Completion {
 // are visited (1, 2, ...), and where $0 is. Variables ($TM_FILENAME) become empty; a placeholder inside a default is
 // kept as plain text; two placeholders with the same number are two stops, not mirrors.
 fn parse_snippet(src: &str) -> (String, Vec<(usize, usize)>, Option<usize>) {
-	fn go(c: &[char], i: &mut usize, out: &mut String, n: &mut usize, stops: &mut Vec<(u32, usize, usize)>, fin: &mut Option<usize>, until_brace: bool) {
+	let mut p = SnippetParser { src: src.chars().collect(), at: 0, out: String::new(), n: 0, stops: Vec::new(), fin: None };
+	p.text(false);
+	p.stops.sort_by_key(|s| s.0);                    // stable: the same number stays in text order
+	(p.out, p.stops.into_iter().map(|(_, a, b)| (a, b)).collect(), p.fin)
+}
+
+struct SnippetParser {
+	src: Vec<char>,
+	at: usize,                          // the next char of `src`
+	out: String,
+	n: usize,                           // how many chars `out` has
+	stops: Vec<(u32, usize, usize)>,
+	fin: Option<usize>,
+}
+
+impl SnippetParser {
+	fn push(&mut self, c: char) {
+		self.out.push(c);
+		self.n += 1;
+	}
+
+	// goes over this char if it is the next one
+	fn eat(&mut self, c: char) -> bool {
+		let hit = self.src.get(self.at) == Some(&c);
+		self.at += hit as usize;
+		hit
+	}
+
+	// up to the end, or up to the } that ends a default
+	fn text(&mut self, in_default: bool) {
 		let mut depth = 0;
-		while *i < c.len() {
-			let ch = c[*i];
-			match ch {
-				'\\' if *i + 1 < c.len() && matches!(c[*i + 1], '$' | '}' | '\\' | '|' | ',') => {
-					out.push(c[*i + 1]);
-					*n += 1;
-					*i += 2;
+		while let Some(&c) = self.src.get(self.at) {
+			if c == '}' && in_default && depth == 0 {
+				return;
+			}
+			self.at += 1;
+			match c {
+				'\\' if self.src.get(self.at).is_some_and(|next| "$}\\|,".contains(*next)) => {
+					self.push(self.src[self.at]);
+					self.at += 1;
 				}
-				'}' if until_brace && depth == 0 => return,
-				'$' => {
-					*i += 1;
-					let braced = c.get(*i) == Some(&'{');
-					if braced {
-						*i += 1;
-					}
-					let digits: String = c[*i..].iter().take_while(|d| d.is_ascii_digit()).collect();
-					if !digits.is_empty() {
-						*i += digits.len();
-						let num: u32 = digits.parse().unwrap_or(0);
-						let start = *n;
-						if braced {
-							match c.get(*i) {
-								Some(':') => {
-									*i += 1;
-									go(c, i, out, n, &mut Vec::new(), &mut None, true);        // the default, as plain text
-								}
-								Some('|') => {
-									*i += 1;
-									let mut first = true;
-									while *i < c.len() && c[*i] != '|' {
-										if c[*i] == ',' { first = false; } else if first { out.push(c[*i]); *n += 1; }
-										*i += 1;
-									}
-									*i += 1;                                                // the closing |
-								}
-								_ => {}
-							}
-							if c.get(*i) == Some(&'}') {
-								*i += 1;
-							}
-						}
-						if num == 0 { *fin = Some(start); } else { stops.push((num, start, *n)); }
-					} else {
-						// a variable: skip its name (and its default when braced)
-						while *i < c.len() && (c[*i].is_alphanumeric() || c[*i] == '_') {
-							*i += 1;
-						}
-						if braced {
-							let mut d = 0;
-							while *i < c.len() && !(c[*i] == '}' && d == 0) {
-								if c[*i] == '{' { d += 1; } else if c[*i] == '}' { d -= 1; }
-								*i += 1;
-							}
-							*i += 1;
-						}
-					}
-				}
+				'$' => self.dollar(),
 				_ => {
-					if ch == '{' { depth += 1; } else if ch == '}' { depth -= 1; }
-					out.push(ch);
-					*n += 1;
-					*i += 1;
+					depth += (c == '{') as i32 - (c == '}') as i32;
+					self.push(c);
 				}
 			}
 		}
 	}
-	let c: Vec<char> = src.chars().collect();
-	let (mut out, mut n, mut i, mut stops, mut fin) = (String::new(), 0, 0, Vec::new(), None);
-	go(&c, &mut i, &mut out, &mut n, &mut stops, &mut fin, false);
-	stops.sort_by_key(|s| s.0);                      // stable: the same number stays in text order
-	(out, stops.into_iter().map(|(_, a, b)| (a, b)).collect(), fin)
+
+	// what comes after a $
+	fn dollar(&mut self) {
+		let braced = self.eat('{');
+		let digits: String = self.src[self.at..].iter().take_while(|d| d.is_ascii_digit()).collect();
+		if digits.is_empty() {
+			return self.variable(braced);
+		}
+		self.at += digits.len();
+		let start = self.n;
+		if braced {
+			if self.eat(':') {
+				// the default, as plain text: the placeholders in it do not count
+				let (stops, fin) = (self.stops.clone(), self.fin);
+				self.text(true);
+				(self.stops, self.fin) = (stops, fin);
+			} else if self.eat('|') {
+				let choices: String = self.src[self.at..].iter().take_while(|c| **c != '|').collect();
+				choices.split(',').next().unwrap_or("").chars().for_each(|c| self.push(c));
+				self.at = (self.at + choices.chars().count() + 1).min(self.src.len());       // and the closing |
+			}
+			self.eat('}');
+		}
+		match digits.parse().unwrap_or(0) {
+			0 => self.fin = Some(start),
+			num => self.stops.push((num, start, self.n)),
+		}
+	}
+
+	// skip its name, and its default when it is in braces
+	fn variable(&mut self, braced: bool) {
+		self.at += self.src[self.at..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').count();
+		let mut depth = 1;
+		while braced && depth > 0 && self.at < self.src.len() {
+			depth += (self.src[self.at] == '{') as i32 - (self.src[self.at] == '}') as i32;
+			self.at += 1;
+		}
+	}
 }
 
 // the placeholders of an inserted snippet, while Tab walks through them
@@ -430,6 +454,36 @@ struct VRow {
 	sub: usize,     // which row of the line (0 = the first)
 	last: bool,     // the last row of the line
 	row: Row,
+}
+
+// a frame that is being drawn
+struct Frame<'a> {
+	st: &'a EditorStyle,
+	v: View,
+	rows: Vec<VRow>,         // the ones on the screen
+	x: f32,                  // of the content origin, on the screen
+	scroll_y: f64,
+}
+
+impl Frame<'_> {
+	// the screen y of a drawn row, computed relative to the top of the window (keeps f32 numbers small)
+	fn y(&self, vr: &VRow) -> f32 {
+		self.row_y(vr.vrow)
+	}
+
+	fn row_y(&self, vrow: usize) -> f32 {
+		f32::from(self.v.area.top()) + ((self.v.pad as f64 + vrow as f64 * self.v.row_h as f64) - self.scroll_y) as f32
+	}
+
+	// from where to where the columns a..b of a row are
+	fn span(&self, vr: &VRow, a: usize, b: usize) -> (f32, f32) {
+		(self.x + vr.row.x_of(a, &self.v), self.x + vr.row.x_of(b, &self.v))
+	}
+
+	// a box as high as the row
+	fn block(&self, vr: &VRow, (x0, x1): (f32, f32), radius: f32, color: Rgba) -> Paint {
+		rect(x0, self.y(vr), x1, self.y(vr) + self.v.row_h, radius, color)
+	}
 }
 
 // (first column, length) in chars of every non-empty match in `text`; columns are counted from `base`
@@ -2324,21 +2378,52 @@ impl Editor {
 	// the list, and the tests read it. Input arrives before this through handle_event and the mouse functions below.
 	// `now` is the time of this frame, `focused` whether the keyboard is ours.
 	pub fn show(&mut self, area: Bounds<Pixels>, st: &EditorStyle, highlight: Option<&Regex>, focused: bool, now: Instant, wake: &Wake, window: &Window) -> Vec<Paint> {
-		let mut out = Vec::new();
-		let (left, top) = (f32::from(area.left()), f32::from(area.top()));
-		let (width, height) = (f32::from(area.size.width), f32::from(area.size.height));
-		let (right, bottom) = (left + width, top + height);
-		let pad = if self.boxed { 0.0 } else if st.one_line { 2.0 } else { TOP_PAD };
 		self.pairs.clone_from(&st.pairs);
+		let mut v = self.prepare_view(area, st, window);
+		// the pointer is held outside the window: go on selecting and scrolling
+		if let Some(Drag::Text { at, moved: true, .. }) = self.drag && !area.contains(&at) && self.view.is_some() {
+			self.drag_to(at, window);
+			wake.after(DRAG_SCROLL);
+		}
+		self.scroll_to_caret(&mut v, st.scrolloff, window);
+		self.view = Some(v.clone());
+		let rows = self.visible_rows(&v, wake, window);
+		let f = Frame { st, x: f32::from(area.left()) - self.scroll.x as f32, scroll_y: self.scroll.y, rows, v };
 
+		// from the bottom to the top
+		let mut out = vec![Paint::Quad(fill(area, st.background))];
+		self.paint_caret_line(&f, &mut out);
+		self.paint_selections(&f, &mut out);
+		out.extend(f.rows.iter().map(|vr| f.v.text(vr.row.shaped.clone(), f.x + vr.row.x, f.y(vr))));
+		if let Some(re) = highlight {
+			self.paint_matches(&f, re, wake, &mut out);
+		}
+		self.paint_found(&f, &mut out);
+		self.paint_diagnostics(&f, &mut out);
+		let caret_at = self.paint_carets(&f, focused, window, &mut out);
+		self.paint_gutter(&f, window, &mut out);
+		if !st.one_line {
+			for b in self.bars(&f.v).into_iter().flatten() {
+				let held = matches!(self.drag, Some(Drag::Bar { vertical, .. }) if vertical == b.vertical);
+				out.push(Paint::Quad(fill(b.thumb, st.font.opacity(if held { 0.55 } else { 0.3 })).corner_radii(px(BAR / 2.0 - 2.0))));
+			}
+		}
+		self.paint_popups(&f.v, caret_at, focused, now, wake, window, &mut out);
+		if self.buf.scanning() {
+			wake.after(Duration::from_millis(100));   // the line count is still growing
+		}
+		out
+	}
+
+	// Where everything goes, but for the scrolling. When the window, the font or the text has changed, the rows and widths are measured again.
+	fn prepare_view(&mut self, area: Bounds<Pixels>, st: &EditorStyle, window: &Window) -> View {
+		let pad = if self.boxed { 0.0 } else if st.one_line { 2.0 } else { TOP_PAD };
 		let n_lines = self.buf.len_lines();
 		let mut v = View::new(st, window, area, pad);
-		let (char_w, row_h) = (v.char_w, v.row_h);
 		if st.line_numbers {
-			v.text_x = n_lines.to_string().len().max(2) as f32 * char_w + 12.0;
+			v.text_x = n_lines.to_string().len().max(2) as f32 * v.char_w + 12.0;
 		}
-		let text_x = v.text_x;
-		self.page_rows = ((height / row_h) as usize).saturating_sub(1).max(1);
+		self.page_rows = ((f32::from(area.size.height) / v.row_h) as usize).saturating_sub(1).max(1);
 
 		// a large file never wraps
 		let wrap_on = st.wrap && !self.buf.large();
@@ -2355,7 +2440,7 @@ impl Editor {
 			(self.want_x, self.widest) = (None, None);
 		}
 		if self.wrap_on {
-			let cols = ((width - text_x - WRAP_RIGHT_PAD) / char_w).floor().max(1.0) as usize;
+			let cols = ((f32::from(area.size.width) - v.text_x - WRAP_RIGHT_PAD) / v.char_w).floor().max(1.0) as usize;
 			if cols != self.wrap.cols || !self.wrap.valid || self.wrap.rows.len() != n_lines {
 				self.rebuild_rows(cols);
 			}
@@ -2363,34 +2448,30 @@ impl Editor {
 		} else if self.widest.is_none() {
 			self.widest = Some(self.buf.longest_line().map_or(0.0, |l| self.x_in_line(l, self.buf.line_len(l))));     // most chars, so about the widest
 		}
+		v
+	}
 
-		// the pointer is held outside the window: go on selecting and scrolling
-		if let Some(Drag::Text { at, moved: true, .. }) = self.drag {
-			if !area.contains(&at) && self.view.is_some() {
-				self.drag_to(at, window);
-				wake.after(DRAG_SCROLL);
-			}
-		}
-
-		if st.scrolloff != self.scrolloff {
-			self.scrolloff = st.scrolloff;
+	// Scrolls the caret into view when something has asked for that (the gutter covers the left of the window), and stays inside the text.
+	fn scroll_to_caret(&mut self, v: &mut View, scrolloff: usize, window: &Window) {
+		if scrolloff != self.scrolloff {
+			self.scrolloff = scrolloff;
 			self.reveal = self.reveal.or(Some(Reveal::Minimal));
 		}
+		let (width, height) = (f32::from(v.area.size.width), f32::from(v.area.size.height));
+		let (char_w, row_h) = (v.char_w, v.row_h);
 		// Half a window at most: then the caret stays in the middle, as in Neovim. Not while the button is held, or the text
 		// would move away under the pointer and get selected.
 		let held = matches!(self.drag, Some(Drag::Text { .. }));
-		let margin = if held { 0.0 } else { (st.scrolloff as f32 * row_h).min((height - row_h) / 2.0).max(0.0) as f64 };
-
-		// scroll the caret into view (the gutter covers the left of the window), and stay inside the text
+		let margin = if held { 0.0 } else { (scrolloff as f32 * row_h).min((height - row_h) / 2.0).max(0.0) as f64 };
 		let reveal = self.reveal.take();
 		for _ in 0..2 {                 // twice: the first time, x in a very long line comes from the widths alone
 			let (cline, ccol) = self.buf.line_col(self.caret);
-			let (crow, row, x) = self.caret_row(cline, ccol, &v, window.text_system());
+			let (crow, row, x) = self.caret_row(cline, ccol, v, window.text_system());
 			if !self.wrap_on {
-				self.widest = Some(self.widest.unwrap_or(0.0).max(crow.right().max(x) - text_x));
+				self.widest = Some(self.widest.unwrap_or(0.0).max(crow.right().max(x) - v.text_x));
 			}
 			if let Some(r) = reveal {
-				let y = pad as f64 + row as f64 * row_h as f64;
+				let y = v.pad as f64 + row as f64 * row_h as f64;
 				let (y0, y1) = (if row == 0 { 0.0 } else { y }, y + row_h as f64);
 				if r == Reveal::Center {
 					self.scroll.y = y + (row_h - height) as f64 / 2.0;
@@ -2399,72 +2480,65 @@ impl Editor {
 				} else if y1 + margin > self.scroll.y + height as f64 {
 					self.scroll.y = y1 + margin - height as f64;
 				}
-				let (x0, x1) = ((x - text_x - char_w) as f64, (x + 3.0 * char_w) as f64);
+				let (x0, x1) = ((x - v.text_x - char_w) as f64, (x + 3.0 * char_w) as f64);
 				if x0 < self.scroll.x {
 					self.scroll.x = x0;
 				} else if x1 > self.scroll.x + width as f64 {
 					self.scroll.x = x1 - width as f64;
 				}
 			}
-			let max = self.scroll_max(&v);
+			let max = self.scroll_max(v);
 			self.scroll = point(self.scroll.x.clamp(0.0, max.x), self.scroll.y.clamp(0.0, max.y));
 			(v.hx0, v.hx1) = (self.scroll.x as f32, self.scroll.x as f32 + width);
 		}
-		self.view = Some(v.clone());
+	}
 
-		let origin_x = left - self.scroll.x as f32;
-		let y0 = self.scroll.y;
+	// the drawn rows on the screen
+	fn visible_rows(&mut self, v: &View, wake: &Wake, window: &Window) -> Vec<VRow> {
 		let n_rows = self.total_rows();
-		// drawn rows on screen
-		let first = (((y0 - pad as f64) / row_h as f64).floor().max(0.0) as usize).min(n_rows);
-		let last = (((y0 + height as f64 - pad as f64) / row_h as f64).ceil().max(0.0) as usize).min(n_rows);
-		// the screen y of a drawn row, computed relative to the top of the window (keeps f32 numbers small)
-		let row_y = |r: usize| top + ((pad as f64 + r as f64 * row_h as f64) - y0) as f32;
+		let (y0, row_h) = (self.scroll.y - v.pad as f64, v.row_h as f64);
+		let first = ((y0 / row_h).floor().max(0.0) as usize).min(n_rows);
+		let last = (((self.scroll.y + f32::from(v.area.size.height) as f64 - v.pad as f64) / row_h).ceil().max(0.0) as usize).min(n_rows);
 		self.update_highlight(first, last, wake);
 		let mut rows: Vec<VRow> = Vec::new();
-		let mut cached: Option<(usize, Vec<usize>)> = None;   // the breaks of the line of the previous row
-		for r in first..last {
-			let (line, sub) = self.row_to_line(r);
-			if cached.as_ref().map(|c| c.0) != Some(line) {
-				cached = Some((line, self.line_breaks(line)));
+		let mut breaks = Vec::new();          // of the line of the previous row
+		for vrow in first..last {
+			let (line, sub) = self.row_to_line(vrow);
+			if rows.last().is_none_or(|r| r.line != line) {
+				breaks = self.line_breaks(line);
 			}
-			let breaks = &cached.as_ref().unwrap().1;
 			let sub = sub.min(breaks.len() - 1);
-			rows.push(VRow { vrow: r, line, sub, last: sub + 1 == breaks.len(), row: self.layout_vrow(window.text_system(), line, sub, breaks, &v) });
+			rows.push(VRow { vrow, line, sub, last: sub + 1 == breaks.len(), row: self.layout_vrow(window.text_system(), line, sub, &breaks, v) });
 		}
 		if !self.wrap_on {
-			for vr in &rows {
-				self.widest = Some(self.widest.unwrap_or(0.0).max(vr.row.right() - text_x));
-			}
+			self.widest = Some(rows.iter().fold(self.widest.unwrap_or(0.0), |w, vr| w.max(vr.row.right() - v.text_x)));
 		}
+		rows
+	}
 
-		out.push(rect(left, top, right, bottom, 0.0, st.background));
-
-		// the caret's line, under everything else (a wrapped line is painted on all its rows)
-		let caret_line = self.buf.line_col(self.caret).0;
+	// the caret's line, on all its rows, and then the bracket at the caret and its partner
+	fn paint_caret_line(&self, f: &Frame, out: &mut Vec<Paint>) {
 		if let Some(color) = self.cursorline {
-			for vr in rows.iter().filter(|vr| vr.line == caret_line) {
-				let y = row_y(vr.vrow);
-				out.push(rect(left, y, right, y + row_h, 0.0, color));
-			}
+			let line = self.buf.line_col(self.caret).0;
+			let all = (f32::from(f.v.area.left()), f32::from(f.v.area.left()) + f32::from(f.v.area.size.width));
+			out.extend(f.rows.iter().filter(|vr| vr.line == line).map(|vr| f.block(vr, all, 0.0, color)));
 		}
-
-		// the bracket at the caret and its partner
 		if let (Some(color), Some((a, b))) = (self.match_color, self.bracket_match()) {
 			for idx in [a, b] {
 				let (line, col) = self.buf.line_col(idx);
-				if let Some(vr) = rows.iter().find(|vr| vr.line == line && col >= vr.row.first_col && col < vr.row.last_col) {
-					let (x0, x1) = (origin_x + vr.row.x_of(col, &v), origin_x + vr.row.x_of(col + 1, &v));
-					out.push(rect(x0, row_y(vr.vrow), x1, row_y(vr.vrow) + row_h, 2.0, color));
+				if let Some(vr) = f.rows.iter().find(|vr| vr.line == line && col >= vr.row.first_col && col < vr.row.last_col) {
+					out.push(f.block(vr, f.span(vr, col, col + 1), 2.0, color));
 				}
 			}
 		}
+	}
 
-		// selection (of every cursor)
-		let sels: Vec<(usize, usize)> = self.extra.iter().chain(&[(self.caret, self.anchor)])
-			.map(|&(c, a)| (c.min(a), c.max(a))).filter(|(a, b)| a != b).collect();
-		for (a, b) in sels {
-			for vr in &rows {
+	// what is selected, of every cursor
+	fn paint_selections(&self, f: &Frame, out: &mut Vec<Paint>) {
+		let n_lines = self.buf.len_lines();
+		for &(c, a) in self.extra.iter().chain(&[(self.caret, self.anchor)]).filter(|(c, a)| c != a) {
+			let (a, b) = (c.min(a), c.max(a));
+			for vr in &f.rows {
 				let (line, row) = (vr.line, &vr.row);
 				let start = self.buf.line_to_char(line);
 				let next = if line + 1 < n_lines { self.buf.line_to_char(line + 1) } else { self.buf.len_chars() };
@@ -2479,152 +2553,137 @@ impl Editor {
 				if ca > cb || (ca == cb && !eol) {
 					continue;
 				}
-				let x0 = origin_x + row.x_of(ca, &v);
-				let mut x1 = origin_x + row.x_of(cb, &v);
-				if eol {
-					x1 += char_w * 0.5;
+				let (x0, x1) = f.span(vr, ca, cb);
+				out.push(f.block(vr, (x0, if eol { x1 + f.v.char_w * 0.5 } else { x1 }), 0.0, f.st.selection));
+			}
+		}
+	}
+
+	// Search matches, translucent over the text. When wrapping, matches are found in the whole line and cut to each row, so
+	// one that crosses a break is painted on both rows.
+	fn paint_matches(&mut self, f: &Frame, re: &Regex, wake: &Wake, out: &mut Vec<Paint>) {
+		let near = f.st.search_count.map(|n| self.near_on(&f.rows, re, n, f.st.search_forward, wake));
+		let mut found = Vec::new();
+		let mut of_line = (usize::MAX, Vec::new());     // the matches of the line the previous row belongs to
+		for vr in &f.rows {
+			let (line, row) = (vr.line, &vr.row);
+			let spans = if let Some(near) = &near {
+				near.iter().filter(|m| m.0 == line).map(|&(_, a, b)| (a, b - a)).collect()
+			} else if self.wrap_on && self.buf.line_len(line) <= WRAP_MATCH_MAX {
+				if of_line.0 != line {
+					of_line = (line, match_spans(re, &self.buf.line_text(line), 0));
 				}
-				out.push(rect(x0, row_y(vr.vrow), x1, row_y(vr.vrow) + row_h, 0.0, st.selection));
-			}
-		}
-
-		// text
-		for vr in &rows {
-			out.push(Paint::Text(point(px(origin_x + vr.row.x), px(row_y(vr.vrow))), vr.row.shaped.clone(), px(row_h)));
-		}
-
-		// search matches, translucent over the text. When wrapping, matches are found in the whole line and
-		// cut to each row, so one that crosses a break is painted on both rows.
-		if let Some(re) = highlight {
-			let color = st.search.opacity(0.45);
-			let near = st.search_count.map(|n| self.near_on(&rows, re, n, st.search_forward, wake));
-			let mut budget = MAX_HIGHLIGHTS;
-			let mut of_line: Option<(usize, Vec<(usize, usize)>)> = None;   // the matches of the line the previous row belongs to
-			'rows: for vr in &rows {
-				let row = &vr.row;
-				let whole = near.is_some() || (self.wrap_on && self.buf.line_len(vr.line) <= WRAP_MATCH_MAX);
-				let spans = if let Some(near) = &near {
-					near.iter().filter(|m| m.0 == vr.line).map(|&(_, a, b)| (a, b - a)).collect()
-				} else if whole {
-					if of_line.as_ref().map(|l| l.0) != Some(vr.line) {
-						of_line = Some((vr.line, match_spans(re, &self.buf.line_text(vr.line), 0)));
-					}
-					of_line.as_ref().unwrap().1.clone()
-				} else {
-					match_spans(re, &row.text, row.first_col)
-				};
-				for (start, len) in spans {
-					let (a, b) = if whole { (start.max(row.first_col), (start + len).min(row.last_col)) } else { (start, start + len) };
-					if a >= b {
-						continue;
-					}
-					if budget == 0 {
-						break 'rows;
-					}
-					budget -= 1;
-					let (x0, x1) = (origin_x + row.x_of(a, &v), origin_x + row.x_of(b, &v));
-					out.push(rect(x0, row_y(vr.vrow), x1, row_y(vr.vrow) + row_h, 2.0, color));
-				}
-			}
-		}
-
-		// where an incremental search is: the caret is in the command bar meanwhile
-		if let Some((a, b)) = st.found {
-			let ((line, a), b) = (self.buf.line_col(a), self.buf.line_col(b).1);
-			for vr in rows.iter().filter(|vr| vr.line == line) {
-				let (a, b) = (a.max(vr.row.first_col), b.min(vr.row.last_col));
-				if a < b {
-					let (x0, x1) = (origin_x + vr.row.x_of(a, &v), origin_x + vr.row.x_of(b, &v));
-					let area = Bounds::from_corners(point(px(x0), px(row_y(vr.vrow))), point(px(x1), px(row_y(vr.vrow) + row_h)));
-					out.push(Paint::Quad(outline(area, st.search, BorderStyle::Solid).corner_radii(px(2.0))));
-				}
-			}
-		}
-
-		// diagnostics: a line under the range, in the color of its severity
-		if let Some(colors) = self.diag_colors.filter(|_| !self.diagnostics.is_empty()) {
-			for vr in &rows {
-				let row = &vr.row;
-				let first = self.diagnostics.partition_point(|d| d.line < vr.line);
-				for d in self.diagnostics[first..].iter().take_while(|d| d.line == vr.line) {
-					let end = if d.to == d.from { d.from + 1 } else { d.to };
-					let (a, b) = (d.from.max(row.first_col), end.min(row.last_col + usize::from(vr.last)));
-					if a >= b {
-						continue;
-					}
-					let (x0, x1) = (origin_x + row.x_of(a, &v), origin_x + row.x_of(b, &v));
-					let y = row_y(vr.vrow) + row_h;
-					let color = colors[(d.severity as usize).clamp(1, 4) - 1];
-					out.push(rect(x0, y - 2.0, x1.max(x0 + 2.0), y, 0.0, color));
-				}
-			}
-		}
-
-		// caret
-		let mut caret_at = (0.0, 0.0);      // where the main caret is
-		let carets: Vec<usize> = std::iter::once(self.caret).chain(self.extra.iter().map(|e| e.0)).collect();
-		for (k, &caret) in carets.iter().enumerate() {
-			let (cline, ccol) = self.buf.line_col(caret);
-			let (crow, r, x) = self.caret_row(cline, ccol, &v, window.text_system());
-			let (x, y) = (origin_x + x, row_y(r));
-			if k == 0 {
-				caret_at = (x, y);
-			}
-			if !focused {
-				continue;
-			}
-			if st.block_caret {
-				let next = origin_x + crow.x_of(ccol + 1, &v);
-				let w = if next > x { next - x } else { char_w };    // end of line: no glyph, use a space
-				out.push(rect(x, y, x + w, y + row_h, 0.0, st.caret.opacity(0.5)));
+				of_line.1.clone()
 			} else {
-				out.push(rect(x, y, x + 1.5, y + row_h, 0.0, st.caret));
+				match_spans(re, &row.text, row.first_col)
+			};
+			for (start, len) in spans {
+				let (a, b) = (start.max(row.first_col), (start + len).min(row.last_col));
+				if a < b {
+					found.push(f.block(vr, f.span(vr, a, b), 2.0, f.st.search.opacity(0.45)));
+				}
+			}
+			if found.len() >= MAX_HIGHLIGHTS {
+				break;
 			}
 		}
-		let (cx, cy) = caret_at;
-		self.caret_bounds = Bounds::new(point(px(cx), px(cy)), size(px(char_w), px(row_h)));
+		found.truncate(MAX_HIGHLIGHTS);
+		out.append(&mut found);
+	}
 
-		// what an input method is composing: shown at the caret, not in the text until it is done
+	// where an incremental search is: the caret is in the command bar meanwhile
+	fn paint_found(&self, f: &Frame, out: &mut Vec<Paint>) {
+		let Some((a, b)) = f.st.found else { return };
+		let ((line, a), b) = (self.buf.line_col(a), self.buf.line_col(b).1);
+		for vr in f.rows.iter().filter(|vr| vr.line == line) {
+			let (a, b) = (a.max(vr.row.first_col), b.min(vr.row.last_col));
+			if a < b {
+				let (x0, x1) = f.span(vr, a, b);
+				let area = Bounds::from_corners(point(px(x0), px(f.y(vr))), point(px(x1), px(f.y(vr) + f.v.row_h)));
+				out.push(Paint::Quad(outline(area, f.st.search, BorderStyle::Solid).corner_radii(px(2.0))));
+			}
+		}
+	}
+
+	// a line under the range of each problem, in the color of its severity
+	fn paint_diagnostics(&self, f: &Frame, out: &mut Vec<Paint>) {
+		let Some(colors) = self.diag_colors else { return };
+		for vr in &f.rows {
+			let first = self.diagnostics.partition_point(|d| d.line < vr.line);
+			for d in self.diagnostics[first..].iter().take_while(|d| d.line == vr.line) {
+				let end = if d.to == d.from { d.from + 1 } else { d.to };
+				let (a, b) = (d.from.max(vr.row.first_col), end.min(vr.row.last_col + usize::from(vr.last)));
+				if a < b {
+					let (x0, x1) = f.span(vr, a, b);
+					let y = f.y(vr) + f.v.row_h;
+					out.push(rect(x0, y - 2.0, x1.max(x0 + 2.0), y, 0.0, colors[(d.severity as usize).clamp(1, 4) - 1]));
+				}
+			}
+		}
+	}
+
+	// All of them, and at the main one what an input method is composing: it is not in the text until it is done. Returns
+	// where the main one is.
+	fn paint_carets(&mut self, f: &Frame, focused: bool, window: &Window, out: &mut Vec<Paint>) -> (f32, f32) {
+		let (v, st) = (&f.v, f.st);
+		let place = |caret: usize| {
+			let (line, col) = self.buf.line_col(caret);
+			let (row, r, x) = self.caret_row(line, col, v, window.text_system());
+			(f.x + x, f.row_y(r), f.x + row.x_of(col + 1, v))
+		};
+		let carets: Vec<_> = std::iter::once(self.caret).chain(self.extra.iter().map(|e| e.0)).map(place).collect();
+		let (cx, cy, _) = carets[0];
+		if focused {
+			for (x, y, next) in carets {
+				if st.block_caret {
+					let w = if next > x { next - x } else { v.char_w };    // end of line: no glyph, use a space
+					out.push(rect(x, y, x + w, y + v.row_h, 0.0, st.caret.opacity(0.5)));
+				} else {
+					out.push(rect(x, y, x + 1.5, y + v.row_h, 0.0, st.caret));
+				}
+			}
+		}
+		self.caret_bounds = Bounds::new(point(px(cx), px(cy)), size(px(v.char_w), px(v.row_h)));
 		if focused && !self.composing.is_empty() {
 			let mut run = syntax::run(&v.font, self.composing.len(), st.font);
 			run.underline = Some(UnderlineStyle { thickness: px(1.0), color: Some(st.font.into()), wavy: false });
-			let line = window.text_system().shape_line(self.composing.clone().into(), px(st.font_px), &[run], None);
-			out.push(rect(cx, cy, cx + f32::from(line.width()), cy + row_h, 0.0, st.background));
-			out.push(Paint::Text(point(px(cx), px(cy)), line, px(row_h)));
+			let line = v.shape(window.text_system(), self.composing.clone(), &[run]);
+			out.push(rect(cx, cy, cx + f32::from(line.width()), cy + v.row_h, 0.0, st.background));
+			out.push(v.text(line, cx, cy));
 		}
+		(cx, cy)
+	}
 
-		// line numbers: drawn last, and they stay in place when scrolling sideways (a wrapped line is numbered on its first row)
-		out.push(rect(left, top, left + text_x, bottom, 0.0, st.background));
-		if st.line_numbers {
-			for vr in rows.iter().filter(|vr| vr.sub == 0) {
-				if let Some(label) = gutter_label(vr.line, caret_line, self.relative, self.relative_range) {
-					let label = label.to_string();
-					let label = v.label(window, label, st.font.opacity(0.5));
-					out.push(v.text(label.clone(), left + text_x - 6.0 - f32::from(label.width), row_y(vr.vrow)));
-				}
+	// Line numbers: drawn over the text, and they stay in place when scrolling sideways (a wrapped line is numbered on its first row).
+	fn paint_gutter(&self, f: &Frame, window: &Window, out: &mut Vec<Paint>) {
+		let (left, top) = (f32::from(f.v.area.left()), f32::from(f.v.area.top()));
+		out.push(rect(left, top, left + f.v.text_x, top + f32::from(f.v.area.size.height), 0.0, f.st.background));
+		if !f.st.line_numbers {
+			return;
+		}
+		let caret_line = self.buf.line_col(self.caret).0;
+		for vr in f.rows.iter().filter(|vr| vr.sub == 0) {
+			if let Some(n) = gutter_label(vr.line, caret_line, self.relative, self.relative_range) {
+				let label = f.v.label(window, n.to_string(), f.st.font.opacity(0.5));
+				let x = left + f.v.text_x - 6.0 - f32::from(label.width);
+				out.push(f.v.text(label, x, f.y(vr)));
 			}
 		}
+	}
 
-		if !st.one_line {
-			for b in self.bars(&v).into_iter().flatten() {
-				let held = matches!(self.drag, Some(Drag::Bar { vertical, .. }) if vertical == b.vertical);
-				let t = b.thumb;
-				out.push(Paint::Quad(fill(t, st.font.opacity(if held { 0.55 } else { 0.3 })).corner_radii(px(BAR / 2.0 - 2.0))));
-			}
-		}
-
+	// the completion list, and the message of the problem under the mouse or at the caret
+	fn paint_popups(&mut self, v: &View, caret_at: (f32, f32), focused: bool, now: Instant, wake: &Wake, window: &Window, out: &mut Vec<Paint>) {
 		if (self.caret, self.anchor) != self.still_pos || self.changed || self.still_since.is_none() {
 			(self.still_since, self.still_pos) = (Some(now), (self.caret, self.anchor));   // moved from outside too (a jump)
 		}
-
 		// a problem under the mouse (the box opens after the mouse has rested on it)
-		let hover_at = self.hover_pos.filter(|p| self.diag_float && !self.diagnostics.is_empty() && self.drag.is_none() && area.contains(p) && f32::from(p.x) >= left + text_x)
-			.map(|p| (p, self.hit(p, &v, window))).filter(|&(_, i)| !self.diags_at(i, false).is_empty());
+		let hover_at = self.hover_pos.filter(|p| self.diag_float && !self.diagnostics.is_empty() && self.drag.is_none() && v.area.contains(p) && f32::from(p.x) >= f32::from(v.area.left()) + v.text_x)
+			.map(|p| (p, self.hit(p, v, window))).filter(|&(_, i)| !self.diags_at(i, false).is_empty());
 		if self.hover_idx != hover_at.map(|h| h.1) || self.hover_since.is_none() {
 			(self.hover_idx, self.hover_since) = (hover_at.map(|h| h.1), Some(now));
 		}
 
-		// the completion list: gone when the editor lost the keyboard or the caret left the word (a click, for one)
+		// the list is gone when the editor lost the keyboard or the caret left the word (a click, for one)
 		self.popup.clear();
 		if let Some((start, any, menu)) = self.comp.as_ref().map(|c| (c.start, c.any, c.menu)) {
 			let left = if menu { self.caret != start } else { self.comp_prefix(start, any).is_none() || !self.extra.is_empty() || self.caret != self.anchor };
@@ -2632,21 +2691,16 @@ impl Editor {
 				self.comp = None;
 			} else {
 				let mut list = Vec::new();
-				self.paint_completion(&mut list, caret_at, &v, window);
-				if st.one_line { self.popup = list } else { out.extend(list) }
+				self.paint_completion(&mut list, caret_at, v, window);
+				if v.one_line { self.popup = list } else { out.extend(list) }
 			}
 		}
 		let waited = |since: Option<Instant>| now.saturating_duration_since(since.unwrap_or(now));
 		if let Some((p, i)) = hover_at {
-			self.paint_diag_float(&mut out, self.diags_at(i, false), waited(self.hover_since), (f32::from(p.x), f32::from(p.y) - row_h / 2.0), &v, wake, window);
+			self.paint_diag_float(out, self.diags_at(i, false), waited(self.hover_since), (f32::from(p.x), f32::from(p.y) - v.row_h / 2.0), v, wake, window);
 		} else if focused && self.caret == self.anchor {
-			self.paint_diag_float(&mut out, self.diags_at_caret(), waited(self.still_since), caret_at, &v, wake, window);
+			self.paint_diag_float(out, self.diags_at_caret(), waited(self.still_since), caret_at, v, wake, window);
 		}
-
-		if self.buf.scanning() {
-			wake.after(Duration::from_millis(100));   // the line count is still growing
-		}
-		out
 	}
 
 	// the matches to paint when only `n` of them are, as (line, columns): those on the lines of `rows`

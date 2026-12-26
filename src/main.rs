@@ -504,6 +504,7 @@ struct Jot {
 	syntax_only: Vec<String>,	// set syntax python rust: only these packs are used; empty = every pack
 	registry: syntax::Registry,	// the language packs found there
 	show_ls: bool,			// :ls: the buffer list is shown where the status bar is
+	before_list: u64,		// the buffer that Esc in the list of a folder goes back to
 	autosave: Option<u64>,		// :set autosave N: write the file every N seconds while it has changes
 	swap: Option<u64>,			// :set swap N: copy unsaved text to a recovery file every N seconds (None: off)
 	swap_stale: bool,			// the text changed since the last swap file write
@@ -794,6 +795,10 @@ impl Jot {
 		}
 	}
 	
+	fn wrong_argument(&mut self, arg: &str, cmd: &str) {
+		self.error_log(Error::WrongArgument { arg: arg.to_owned(), cmd: cmd.to_owned() });
+	}
+
 	fn message_log(&mut self, message: Message){
 		self.cmd = match message {
 			Message::CaretType => if self.block_caret {"block".to_owned()} else {"line".to_owned()},
@@ -863,7 +868,7 @@ impl Jot {
 		match is_folder(&full) {
 			Ok(TriBool::Yes) => Some(full.to_string_lossy().replace('\\', "/")),
 			Ok(TriBool::No) => {
-				self.error_log(Error::WrongArgument { arg: path.to_owned(), cmd: cmd.to_owned() });
+				self.wrong_argument(path, cmd);
 				None
 			}
 			Ok(TriBool::Unknown) => {
@@ -957,7 +962,7 @@ impl Jot {
 			"on" => self.syntax_on = true,
 			"off" => self.syntax_on = false,
 			"reload" => {}
-			other => return self.error_log(Error::WrongArgument { arg: other.to_owned(), cmd: "syntax".to_owned() }),
+			other => return self.wrong_argument(other, "syntax"),
 		}
 		let dir = self.config_dir.join(LANGUAGES_DIR_NAME);
 		self.registry.refresh_now(&dir);
@@ -1154,52 +1159,61 @@ impl Jot {
 
 	// jot.opt.name: what :set has made of it. The first letter says what it is: a boolean, a number, a text, a table of
 	// words, or "-" for nothing.
-	fn option(&self, name: &str) -> Option<String> {
-		let or_no = |v: Option<String>| v.map_or("bfalse".to_owned(), |v| format!("n{v}"));
-		let on = match name {
-			"number" => self.line_numbers,
-			"wrap" => self.wrap,
-			"cursorline" | "cul" => self.cursorline,
-			"matchbracket" | "mb" => self.matchbracket,
-			"showtabs" => self.showtabs,
-			"splash" => self.splash_on,
-			"lsp" => self.lsp_on,
-			"lsplog" => self.lsp_log,
-			"autoindent" | "ai" => self.autoindent,
-			"expandtab" | "et" => self.indent.expandtab,
-			"tabstop" | "ts" => return Some(format!("n{}", self.indent.tabstop)),
-			"shiftwidth" | "sw" => return Some(format!("n{}", self.indent.shiftwidth)),
-			"softtabstop" | "sts" => return Some(format!("n{}", self.indent.softtabstop)),
-			"fileformat" | "ff" => return Some(format!("s{}", self.file_format())),
-			"fileencoding" | "fenc" => return Some(format!("s{}", self.ed.buf.format.encoding.name())),
-			"bomb" => self.ed.buf.format.bom,
-			"autopair" => self.autopair,
-			"ignorecase" => self.ignore_case,
-			"smartcase" => self.smart_case,
-			"hlsearch" => self.hl_search,
-			"incsearch" | "is" => self.inc_search,
-			"ligatures" => self.ligatures,
+	fn option(&mut self, name: &str) -> Option<String> {
+		if let Some(on) = self.flag(name) {
+			return Some(format!("b{on}"));
+		}
+		let or_no = |v: Option<u64>| v.map_or("bfalse".to_owned(), |v| format!("n{v}"));
+		Some(match name {
+			"lsplog" => format!("b{}", self.lsp_log),
+			"bomb" => format!("b{}", self.ed.buf.format.bom),
+			"tabstop" | "ts" => format!("n{}", self.indent.tabstop),
+			"shiftwidth" | "sw" => format!("n{}", self.indent.shiftwidth),
+			"softtabstop" | "sts" => format!("n{}", self.indent.softtabstop),
+			"fileformat" | "ff" => format!("s{}", self.file_format()),
+			"fileencoding" | "fenc" => format!("s{}", self.ed.buf.format.encoding.name()),
 			"relativenumber" | "rnu" => match self.relative_range {
-				Some(n) if self.relative => return Some(format!("n{n}")),
-				_ => self.relative,
+				Some(n) if self.relative => format!("n{n}"),
+				_ => format!("b{}", self.relative),
 			},
-			"syntax" if self.syntax_on && !self.syntax_only.is_empty() => return Some(format!("t{}", self.syntax_only.join(" "))),
-			"syntax" => self.syntax_on,
-			"autosave" => return Some(or_no(self.autosave.map(|s| s.to_string()))),
-			"swap" => return Some(or_no(self.swap.map(|s| s.to_string()))),
-			"scrolloff" | "so" => return Some(format!("n{}", self.scrolloff)),
-			"cfontsize" => return Some(format!("n{}", self.cmd_font_px)),
-			"sfontsize" => return Some(format!("n{}", self.status_font_px)),
-			"termsize" => return Some(format!("n{}", self.panel.rows)),
-			"hlcount" => return Some(self.hl_count.map_or("sall".to_owned(), |n| format!("n{n}"))),
-			"pairs" => return Some(format!("s{}", self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect::<String>())),
-			"caret" => return Some(if self.block_caret { "sblock" } else { "sline" }.to_owned()),
-			"font" => return Some(if self.font_name.is_empty() { "-".to_owned() } else { format!("s{}", self.font_name) }),
-			"home" => return Some(format!("s{}", self.home_dir)),
-			"winborder" => return Some(format!("s{}", self.plugins.windows.border.name())),
+			"syntax" if self.syntax_on && !self.syntax_only.is_empty() => format!("t{}", self.syntax_only.join(" ")),
+			"syntax" => format!("b{}", self.syntax_on),
+			"autosave" => or_no(self.autosave),
+			"swap" => or_no(self.swap),
+			"scrolloff" | "so" => format!("n{}", self.scrolloff),
+			"cfontsize" => format!("n{}", self.cmd_font_px),
+			"sfontsize" => format!("n{}", self.status_font_px),
+			"termsize" => format!("n{}", self.panel.rows),
+			"hlcount" => self.hl_count.map_or("sall".to_owned(), |n| format!("n{n}")),
+			"pairs" => format!("s{}", self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect::<String>()),
+			"caret" => if self.block_caret { "sblock" } else { "sline" }.to_owned(),
+			"font" => if self.font_name.is_empty() { "-".to_owned() } else { format!("s{}", self.font_name) },
+			"home" => format!("s{}", self.home_dir),
+			"winborder" => format!("s{}", self.plugins.windows.border.name()),
 			_ => return None,
-		};
-		Some(format!("b{on}"))
+		})
+	}
+
+	// the options that are only on or off, by name: `:set name` and `:set noname`
+	fn flag(&mut self, name: &str) -> Option<&mut bool> {
+		Some(match name {
+			"number" => &mut self.line_numbers,
+			"wrap" => &mut self.wrap,
+			"cursorline" | "cul" => &mut self.cursorline,
+			"matchbracket" | "mb" => &mut self.matchbracket,
+			"showtabs" => &mut self.showtabs,
+			"splash" => &mut self.splash_on,
+			"lsp" => &mut self.lsp_on,
+			"autoindent" | "ai" => &mut self.autoindent,
+			"expandtab" | "et" => &mut self.indent.expandtab,
+			"autopair" => &mut self.autopair,
+			"ignorecase" => &mut self.ignore_case,
+			"smartcase" => &mut self.smart_case,
+			"hlsearch" => &mut self.hl_search,
+			"incsearch" | "is" => &mut self.inc_search,
+			"ligatures" => &mut self.ligatures,
+			_ => return None,
+		})
 	}
 
 	// what a configuration file asks for (config/prelude.lua). Returns the error, without the "E: "
@@ -1535,155 +1549,129 @@ impl Jot {
 			return;
 		}
 
+		if name.ends_with('?') {
+			return self.show_option(name);
+		}
+		let (flag, on) = match name.strip_prefix("no") {
+			Some(flag) if self.flag(flag).is_some() => (flag, false),
+			_ => (name, true),
+		};
+		let Some(state) = self.flag(flag) else { return self.set_option(name, value) };
+		*state = on;
+		match flag {
+			"wrap" if on && self.ed.buf.large() => self.message_log(Message::WrapLarge),
+			"lsp" if !on => self.clear_diagnostics(),
+			_ => {}
+		}
+	}
+
+	// `:set name?`
+	fn show_option(&mut self, name: &str) {
+		let on_or_no = |on: bool, name: &str| if on { name.to_owned() } else { format!("no{name}") };
+		self.cmd = match name {
+			"tabstop?" | "ts?" => format!("tabstop {}", self.indent.tabstop),
+			"shiftwidth?" | "sw?" => format!("shiftwidth {}", self.indent.shiftwidth),
+			"softtabstop?" | "sts?" => format!("softtabstop {}", self.indent.softtabstop),
+			"expandtab?" | "et?" => on_or_no(self.indent.expandtab, "expandtab"),
+			"fileformat?" | "ff?" => format!("fileformat {}", self.file_format()),
+			"fileencoding?" | "fenc?" | "bomb?" if self.ed.buf.large() => LARGE_FORMAT.to_owned(),
+			"fileencoding?" | "fenc?" => format!("fileencoding {}", self.ed.buf.format.encoding.label()),
+			"bomb?" => on_or_no(self.ed.buf.format.bom, "bomb"),
+			"hlcount?" => format!("hlcount {}", self.hl_count.map_or("all".to_owned(), |n| n.to_string())),
+			"incsearch?" | "is?" => on_or_no(self.inc_search, "incsearch"),
+			"scrolloff?" | "so?" => format!("scrolloff {}", self.scrolloff),
+			"winborder?" => format!("winborder {}", self.plugins.windows.border.name()),
+			"termsize?" => format!("termsize {}", self.panel.rows),
+			"number?" => return self.message_log(Message::NumberLines),
+			"wrap?" => return self.message_log(Message::WrapState),
+			"relativenumber?" | "rnu?" => return self.message_log(Message::RelativeState),
+			"cursorline?" | "cul?" => return self.message_log(Message::CursorlineState),
+			"matchbracket?" | "mb?" => return self.message_log(Message::MatchbracketState),
+			"showtabs?" => return self.message_log(Message::TabsState),
+			"splash?" => return self.message_log(Message::SplashState),
+			"syntax?" => return self.message_log(Message::SyntaxState),
+			"lsp?" => return self.message_log(Message::LspState),
+			"lsplog?" => return self.message_log(Message::LsplogState),
+			"autosave?" => return self.message_log(Message::AutosaveState),
+			"swap?" => return self.message_log(Message::SwapState),
+			"autoindent?" | "ai?" => return self.message_log(Message::AutoindentState),
+			"autopair?" => return self.message_log(Message::AutopairState),
+			"pairs?" => return self.message_log(Message::Pairs),
+			"ligatures?" => return self.message_log(Message::LigaturesState),
+			"caret?" => return self.message_log(Message::CaretType),
+			_ => return self.error_log(Error::UnknownSetArg(name.to_owned())),
+		};
+	}
+
+	// the options that are more than on or off
+	fn set_option(&mut self, name: &str, value: &str) {
+		let trimmed = value.trim();
 		match name {
-			"number" => self.line_numbers = true,
-			"nonumber" => self.line_numbers = false,
-			"wrap" => {
-				self.wrap = true;
-				if self.ed.buf.large() {
-					self.message_log(Message::WrapLarge);
-				}
-			}
-			"nowrap" => self.wrap = false,
-			"relativenumber" | "rnu" => {
-				// an optional number limits how far from the caret line the distances are shown; no number = no limit
-				let value = value.trim();
-				let range = if value.is_empty() { Ok(None) } else { value.parse::<usize>().map(Some) };
-				match range {
-					Ok(r) => { self.relative = true; self.relative_range = r; }
-					Err(_) => self.error_log(Error::WrongArgument { arg: value.to_owned(), cmd: "relativenumber".to_owned() }),
-				}
-			}
+			// an optional number limits how far from the caret line the distances are shown; no number = no limit
+			"relativenumber" | "rnu" => match trimmed.parse() {
+				Ok(n) => (self.relative, self.relative_range) = (true, Some(n)),
+				Err(_) if trimmed.is_empty() => (self.relative, self.relative_range) = (true, None),
+				Err(_) => self.wrong_argument(trimmed, "relativenumber"),
+			},
 			"norelativenumber" | "nornu" => self.relative = false,
-			"relativenumber?" | "rnu?" => self.message_log(Message::RelativeState),
-			"cursorline" | "cul" => self.cursorline = true,
-			"nocursorline" | "nocul" => self.cursorline = false,
-			"cursorline?" | "cul?" => self.message_log(Message::CursorlineState),
-			"matchbracket" | "mb" => self.matchbracket = true,
-			"nomatchbracket" | "nomb" => self.matchbracket = false,
-			"matchbracket?" | "mb?" => self.message_log(Message::MatchbracketState),
-			"showtabs" => self.showtabs = true,
-			"noshowtabs" => self.showtabs = false,
-			"showtabs?" => self.message_log(Message::TabsState),
-			"splash" => self.splash_on = true,
-			"nosplash" => self.splash_on = false,
-			"splash?" => self.message_log(Message::SplashState),
 			"syntax" => {
 				self.syntax_on = true;
 				self.syntax_only = value.split_whitespace().map(str::to_lowercase).collect();    // none given = every pack
 			}
 			"nosyntax" => self.syntax_on = false,
-			"syntax?" => self.message_log(Message::SyntaxState),
-			"lsp" => self.lsp_on = true,
-			"nolsp" => {
-				self.lsp_on = false;
-				self.clear_diagnostics();
-			}
-			"lsp?" => self.message_log(Message::LspState),
-			"lsplog" => {
-				let path = self.config_dir.join(lsp::LOG_FILE);
-				self.lsp_log = true;
-				self.lsp.set_log_file(Some(path.clone()));
-				self.cmd = format!("the language server messages go to {}", path.display());
-			}
-			"nolsplog" => {
-				self.lsp_log = false;
-				self.lsp.set_log_file(None);
-			}
-			"lsplog?" => self.message_log(Message::LsplogState),
+			"lsplog" => self.set_lsp_log(true),
+			"nolsplog" => self.set_lsp_log(false),
 			"autosave" => self.set_interval("autosave", value, AUTOSAVE_DEFAULT, AUTOSAVE_RANGE),
 			"noautosave" => self.autosave = None,
-			"autosave?" => self.message_log(Message::AutosaveState),
 			"swap" => self.set_interval("swap", value, SWAP_DEFAULT, SWAP_RANGE),
 			"noswap" => self.swap = None,
-			"swap?" => self.message_log(Message::SwapState),
-			"tabstop" | "ts" | "shiftwidth" | "sw" | "softtabstop" | "sts" => {
-				let i = &mut self.indent;
-				match (name, value.trim().parse::<isize>()) {
-					("tabstop" | "ts", Ok(n @ 1..=99)) => i.tabstop = n as usize,
-					("shiftwidth" | "sw", Ok(n @ 0..=99)) => i.shiftwidth = n as usize,
-					("softtabstop" | "sts", Ok(n @ -1..=99)) => i.softtabstop = n,
-					_ => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: name.to_owned() }),
-				}
-			}
-			"tabstop?" | "ts?" => self.cmd = format!("tabstop {}", self.indent.tabstop),
-			"shiftwidth?" | "sw?" => self.cmd = format!("shiftwidth {}", self.indent.shiftwidth),
-			"softtabstop?" | "sts?" => self.cmd = format!("softtabstop {}", self.indent.softtabstop),
-			"expandtab" | "et" => self.indent.expandtab = true,
-			"noexpandtab" | "noet" => self.indent.expandtab = false,
-			"expandtab?" | "et?" => self.cmd = if self.indent.expandtab { "expandtab" } else { "noexpandtab" }.to_owned(),
-			"autoindent" | "ai" => self.autoindent = true,
-			"noautoindent" | "noai" => self.autoindent = false,
-			"autoindent?" | "ai?" => self.message_log(Message::AutoindentState),
-			"fileformat" | "ff" | "fileencoding" | "fenc" | "bomb" | "nobomb" => self.set_file_option(name, value.trim()),
-			"fileformat?" | "ff?" => self.cmd = format!("fileformat {}", self.file_format()),
-			"fileencoding?" | "fenc?" | "bomb?" if self.ed.buf.large() => self.cmd = LARGE_FORMAT.to_owned(),
-			"fileencoding?" | "fenc?" => self.cmd = format!("fileencoding {}", self.ed.buf.format.encoding.label()),
-			"bomb?" => self.cmd = if self.ed.buf.format.bom { "bomb" } else { "nobomb" }.to_owned(),
-			"autopair" => self.autopair = true,
-			"noautopair" => self.autopair = false,
-			"autopair?" => self.message_log(Message::AutopairState),
-			"pairs" => match parse_pairs(value.trim()) {
+			"tabstop" | "ts" | "shiftwidth" | "sw" | "softtabstop" | "sts" => match (name, trimmed.parse::<isize>()) {
+				("tabstop" | "ts", Ok(n @ 1..=99)) => self.indent.tabstop = n as usize,
+				("shiftwidth" | "sw", Ok(n @ 0..=99)) => self.indent.shiftwidth = n as usize,
+				("softtabstop" | "sts", Ok(n @ -1..=99)) => self.indent.softtabstop = n,
+				_ => self.wrong_argument(trimmed, name),
+			},
+			"fileformat" | "ff" | "fileencoding" | "fenc" | "bomb" | "nobomb" => self.set_file_option(name, trimmed),
+			"pairs" => match parse_pairs(trimmed) {
 				Some(p) => self.pairs = p,
-				None => self.error_log(Error::BadPairs(value.trim().to_owned())),
+				None => self.error_log(Error::BadPairs(trimmed.to_owned())),
 			},
-			"pairs?" => self.message_log(Message::Pairs),
-			"wrap?" => self.message_log(Message::WrapState),
-			"ignorecase" => self.ignore_case = true,
-			"noignorecase" => self.ignore_case = false,
-			"smartcase" => self.smart_case = true,
-			"nosmartcase" => self.smart_case = false,
-			"hlsearch" => self.hl_search = true,
-			"nohlsearch" => self.hl_search = false,
-			"hlcount" => match value.trim() {
-				"all" => self.hl_count = None,
-				v => match v.parse::<usize>() {
-					Ok(n) if n > 0 => self.hl_count = Some(n),
-					_ => self.cmd = "E: hlcount needs a number from 1 up, or all".to_owned(),
-				},
+			"hlcount" => match trimmed.parse() {
+				Ok(n @ 1..) => self.hl_count = Some(n),
+				_ if trimmed == "all" => self.hl_count = None,
+				_ => self.cmd = "E: hlcount needs a number from 1 up, or all".to_owned(),
 			},
-			"hlcount?" => self.cmd = format!("hlcount {}", self.hl_count.map_or("all".to_owned(), |n| n.to_string())),
-			"incsearch" | "is" => self.inc_search = true,
-			"noincsearch" | "nois" => self.inc_search = false,
-			"incsearch?" | "is?" => self.cmd = if self.inc_search { "incsearch" } else { "noincsearch" }.to_owned(),
-			"scrolloff" | "so" => match value.trim().parse() {
+			"scrolloff" | "so" => match trimmed.parse() {
 				Ok(n) => self.scrolloff = n,
-				Err(_) => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "scrolloff".to_owned() }),
+				Err(_) => self.wrong_argument(trimmed, "scrolloff"),
 			},
 			"noscrolloff" | "noso" => self.scrolloff = 0,
-			"scrolloff?" | "so?" => self.cmd = format!("scrolloff {}", self.scrolloff),
-			"ligatures" => self.ligatures = true,
-			"noligatures" => self.ligatures = false,
-			"ligatures?" => self.message_log(Message::LigaturesState),
-			"number?" => self.message_log(Message::NumberLines),
 			"caret" => self.set_caret(value),
-			"caret?" => self.message_log(Message::CaretType),
 			"font" => self.set_font(value),
 			"home" => self.set_home_dir(value),
-			"cfontsize" => {
-				if let Some(px) = self.parse_font_px(value) {   // only change the size if the number was valid
-					self.cmd_font_px = px;
-				}
-			}
-			"termsize" => match value.trim().parse::<u16>() {
+			"cfontsize" => self.cmd_font_px = self.parse_font_px(value).unwrap_or(self.cmd_font_px),
+			"sfontsize" => self.status_font_px = self.parse_font_px(value).unwrap_or(self.status_font_px),
+			"termsize" => match trimmed.parse() {
 				Ok(rows @ 1..=200) => self.panel.rows = rows,
-				_ => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "termsize".to_owned() }),
+				_ => self.wrong_argument(trimmed, "termsize"),
 			},
-			"winborder" => match plugins::windows::Border::new(value.trim()) {
+			"winborder" => match plugins::windows::Border::new(trimmed) {
 				Some(b) => self.plugins.windows.border = b,
-				None => self.error_log(Error::WrongArgument { arg: value.trim().to_owned(), cmd: "winborder".to_owned() }),
+				None => self.wrong_argument(trimmed, "winborder"),
 			},
-			"winborder?" => self.cmd = format!("winborder {}", self.plugins.windows.border.name()),
-			"termsize?" => self.cmd = format!("termsize {}", self.panel.rows),
-			"sfontsize" => {
-				if let Some(px) = self.parse_font_px(value) {
-					self.status_font_px = px;
-				}
-			}
 			_ => self.error_log(Error::UnknownSetArg(name.to_owned())),
 		}
 	}
-	
+
+	fn set_lsp_log(&mut self, on: bool) {
+		self.lsp_log = on;
+		let path = self.config_dir.join(lsp::LOG_FILE);
+		self.lsp.set_log_file(on.then(|| path.clone()));
+		if on {
+			self.cmd = format!("the language server messages go to {}", path.display());
+		}
+	}
+
 	fn set_font(&mut self, path : &str) {
 		let font_path = self.config_dir.join(FONTS_DIR_NAME).join(path);
 
@@ -1805,7 +1793,10 @@ impl Jot {
 
 	fn announce_buffer(&mut self) {
 		let name = self.doc_name(self.cur);
-		self.message_log(Message::Buffer { name, index: self.cur + 1, total: self.docs.len() });
+		// the list of a folder that was just left is about to close
+		let count = |docs: std::ops::Range<usize>| docs.filter(|&i| !self.is_left_list(i)).count();
+		let (index, total) = (count(0..self.cur) + 1, count(0..self.docs.len()));
+		self.message_log(Message::Buffer { name, index, total });
 	}
 
 	// :b 2 or :b name (an exact file name, or a part of one that only one buffer has)
@@ -2448,7 +2439,7 @@ impl Jot {
 
 		// A trailing slash means "folder", and PathBuf would hide that, so check the raw text.
 		if target.ends_with(['/', '\\']) {
-			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
+			self.wrong_argument(&target, "w");
 			return None;
 		}
 
@@ -2456,7 +2447,7 @@ impl Jot {
 		let full = simplify(&self.resolve(&target));
 
 		if full.file_name().is_none() || full.is_dir() {
-			self.error_log(Error::WrongArgument { arg: target, cmd: "w".to_owned() });
+			self.wrong_argument(&target, "w");
 			return None;
 		}
 
@@ -2712,87 +2703,19 @@ impl Jot {
 	fn lsp_event(&mut self, ev: lsp::Event) {
 		use lsp::Event;
 		match ev {
-			Event::Diagnostics { path, list } => {
-				let Some(ed) = self.editor_for(&path) else { return };
-				let buf = &ed.buf;
-				ed.diagnostics = list.iter().filter(|d| d.line < buf.len_lines()).map(|d| {
-					let from = buf.col_from_lsp(d.line, d.col0);
-					let to = if d.end_line == d.line { buf.col_from_lsp(d.line, d.col1).max(from) } else { usize::MAX };
-					editor::Diag { line: d.line, from, to, severity: d.severity, message: d.message.clone() }
-				}).collect();
+			Event::Diagnostics { path, list } => self.show_diagnostics(&path, &list),
+			Event::Definition(locs) => self.go_to_definition(&locs),
+			Event::Hover { text, full: true } => {
+				self.open_output(":hover");
+				self.ed.append(&format!("{}\n", text.trim_end()));
 			}
-			Event::Definition(locs) => {
-				let l = &locs[0];
-				if lsp::key(&self.filename) != lsp::key(&l.path) {
-					self.edit(&l.path, false);
-					if lsp::key(&self.filename) != lsp::key(&l.path) {
-						return;                       // it could not be opened: edit() said why
-					}
-				}
-				let idx = self.ed.buf.idx_from_lsp(l.line, l.col);
-				self.ed.jump_to(idx);
-				self.set_mode(Mode::Edit);
-				if locs.len() > 1 {
-					self.cmd = format!("{} definitions, this is the first", locs.len());
-				}
+			Event::Hover { text, .. } => {
+				let one: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```")).collect();
+				self.cmd = one.join(" ").chars().take(300).collect();
 			}
-			Event::Hover { text, full } => {
-				if full {
-					self.open_output(":hover");
-					self.ed.append(&format!("{}\n", text.trim_end()));
-				} else {
-					let one: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```")).collect();
-					self.cmd = one.join(" ").chars().take(300).collect();
-				}
-			}
-			Event::Format { path, version, edits } => {
-				self.lsp_flush();
-				if self.lsp.doc_version(&path) != Some(version) || lsp::key(&self.filename) != lsp::key(&path) {
-					self.cmd = "E: lsp: the text changed while the server formatted it, its answer was dropped".to_owned();
-					return;
-				}
-				let list: Vec<(usize, usize, String)> = edits.iter().map(|e| {
-					let b = &self.ed.buf;
-					(b.idx_from_lsp(e.start.0, e.start.1), b.idx_from_lsp(e.end.0, e.end.1), e.text.clone())
-				}).collect();
-				if self.ed.apply_edits(list) {
-					self.cancel_search();
-					self.dirty = true;
-					self.swap_stale = true;
-					self.cmd = "formatted".to_owned();
-				} else {
-					self.cmd = "nothing to format".to_owned();
-				}
-			}
-			Event::Completion { seq, items } => {
-				let Some((id, start, manual)) = self.comp_for.filter(|_| seq == self.comp_seq) else { return };
-				self.comp_for = None;
-				if id != self.edit_id || self.mode != Mode::Edit {
-					return;
-				}
-				let n = items.len();
-				if !self.ed.open_completion(items, start) && manual {
-					self.cmd = if n == 0 {
-						"no completions: the server sent none for this place (still loading the project? try again in a moment)".to_owned()
-					} else {
-						format!("no completions: the server sent {n}, none match what is typed")
-					};
-				}
-			}
-			Event::Actions { list, basis } => {
-				let here = (self.edit_id, self.ed.caret);
-				let asked = self.actions_for.take();
-				if self.mode != Mode::Edit {
-					return;                       // something is being typed into the command bar
-				}
-				if asked != Some(here) {
-					self.cmd = "the cursor moved, so the code actions are not shown".to_owned();
-					return;
-				}
-				self.ed.open_menu(list.iter().map(|a| (a.kind, a.title.clone())));
-				self.actions = Some((list, basis));
-				self.cmd = "code actions: Up and Down choose, Enter does it, Esc closes the list".to_owned();
-			}
+			Event::Format { path, version, edits } => self.apply_format(&path, version, &edits),
+			Event::Completion { seq, items } => self.show_completion(seq, items),
+			Event::Actions { list, basis } => self.show_actions(list, basis),
 			Event::Edit { title, ops, then } => {
 				let done = ops.and_then(|ops| self.apply_ops(ops));
 				self.lsp_flush();                // what the server does next is about the new text
@@ -2809,6 +2732,80 @@ impl Jot {
 				self.error_log(Error::Lsp(why));
 			}
 		}
+	}
+
+	fn show_diagnostics(&mut self, path: &str, list: &[lsp::RawDiag]) {
+		let Some(ed) = self.editor_for(path) else { return };
+		let buf = &ed.buf;
+		ed.diagnostics = list.iter().filter(|d| d.line < buf.len_lines()).map(|d| {
+			let from = buf.col_from_lsp(d.line, d.col0);
+			let to = if d.end_line == d.line { buf.col_from_lsp(d.line, d.col1).max(from) } else { usize::MAX };
+			editor::Diag { line: d.line, from, to, severity: d.severity, message: d.message.clone() }
+		}).collect();
+	}
+
+	fn go_to_definition(&mut self, locs: &[lsp::Loc]) {
+		let l = &locs[0];
+		if lsp::key(&self.filename) != lsp::key(&l.path) {
+			self.edit(&l.path, false);
+			if lsp::key(&self.filename) != lsp::key(&l.path) {
+				return;                       // it could not be opened: edit() said why
+			}
+		}
+		let idx = self.ed.buf.idx_from_lsp(l.line, l.col);
+		self.ed.jump_to(idx);
+		self.set_mode(Mode::Edit);
+		if locs.len() > 1 {
+			self.cmd = format!("{} definitions, this is the first", locs.len());
+		}
+	}
+
+	fn apply_format(&mut self, path: &str, version: i64, edits: &[lsp::RawEdit]) {
+		self.lsp_flush();
+		if self.lsp.doc_version(path) != Some(version) || lsp::key(&self.filename) != lsp::key(path) {
+			self.cmd = "E: lsp: the text changed while the server formatted it, its answer was dropped".to_owned();
+			return;
+		}
+		let b = &self.ed.buf;
+		let list = edits.iter().map(|e| (b.idx_from_lsp(e.start.0, e.start.1), b.idx_from_lsp(e.end.0, e.end.1), e.text.clone())).collect();
+		if self.ed.apply_edits(list) {
+			self.cancel_search();
+			self.dirty = true;
+			self.swap_stale = true;
+			self.cmd = "formatted".to_owned();
+		} else {
+			self.cmd = "nothing to format".to_owned();
+		}
+	}
+
+	fn show_completion(&mut self, seq: u64, items: Vec<lsp::CompItem>) {
+		let Some((id, start, manual)) = self.comp_for.filter(|_| seq == self.comp_seq) else { return };
+		self.comp_for = None;
+		if id != self.edit_id || self.mode != Mode::Edit {
+			return;
+		}
+		let n = items.len();
+		if !self.ed.open_completion(items, start) && manual {
+			self.cmd = if n == 0 {
+				"no completions: the server sent none for this place (still loading the project? try again in a moment)".to_owned()
+			} else {
+				format!("no completions: the server sent {n}, none match what is typed")
+			};
+		}
+	}
+
+	fn show_actions(&mut self, list: Vec<lsp::Action>, basis: lsp::Basis) {
+		let asked = self.actions_for.take();
+		if self.mode != Mode::Edit {
+			return;                       // something is being typed into the command bar
+		}
+		if asked != Some((self.edit_id, self.ed.caret)) {
+			self.cmd = "the cursor moved, so the code actions are not shown".to_owned();
+			return;
+		}
+		self.ed.open_menu(list.iter().map(|a| (a.kind, a.title.clone())));
+		self.actions = Some((list, basis));
+		self.cmd = "code actions: Up and Down choose, Enter does it, Esc closes the list".to_owned();
 	}
 
 	// Ask for the completion list of the word at the caret (after two letters, a dot, ::, or Ctrl+Space). The answer comes
@@ -3061,7 +3058,7 @@ impl Jot {
 					Err(e) => self.cmd = e,        // the servers from before stay
 				}
 			}
-			other => self.error_log(Error::WrongArgument { arg: other.to_owned(), cmd: "lsp".to_owned() }),
+			other => self.wrong_argument(other, "lsp"),
 		}
 	}
 
@@ -3124,41 +3121,14 @@ impl Jot {
 			std::os::windows::process::CommandExt::creation_flags(c.env("TERM", "dumb").env("NO_COLOR", "1"), 0x0800_0000);   // no console window
 			Ok::<_, io::Error>((c.spawn()?, out))      // `c` ends here and its side of the pipe with it, so reading can end
 		};
-		let (child, mut out) = match spawn() {
+		let (child, out) = match spawn() {
 			Ok(started) => started,
 			Err(e) => return self.error_log(Error::ShellFailed(e.to_string())),
 		};
 		let child = Arc::new(Mutex::new(child));
 		let (tx, rx) = mpsc::channel();
 		let c2 = child.clone();
-		std::thread::spawn(move || {
-			let (mut buf, mut pending, mut total) = ([0u8; 8192], Vec::new(), 0u64);
-			let mut cut = false;
-			loop {
-				let n = match out.read(&mut buf) {
-					Ok(0) | Err(_) => break,
-					Ok(n) => n,
-				};
-				let n = n.min((SHELL_MAX - total) as usize);
-				total += n as u64;
-				pending.extend_from_slice(&buf[..n]);
-				let text = take_text(&mut pending, false);
-				if !text.is_empty() && tx.send(ShellMsg::Out(text)).is_err() {
-					return;                    // nobody is listening any more (Esc, or the buffer was closed)
-				}
-				if total >= SHELL_MAX {
-					cut = true;
-					let _ = c2.lock().unwrap().kill();
-					break;
-				}
-			}
-			let text = take_text(&mut pending, true);
-			if !text.is_empty() {
-				let _ = tx.send(ShellMsg::Out(text));
-			}
-			let code = c2.lock().unwrap().wait().ok().and_then(|s| s.code());
-			let _ = tx.send(ShellMsg::Done { code, cut });
-		});
+		std::thread::spawn(move || read_shell(out, &c2, &tx));
 		self.last_shell = cmd.clone();
 		self.cmd = format!("!{cmd} (running, Esc stops)");
 		self.shell_job = Some(ShellJob { rx, child, cmd, insert_into: self.edit_id, collected: String::new() });
@@ -3307,94 +3277,102 @@ impl Jot {
 		if matches!(name, "w" | "w!" | "wq" | "wq!" | "wa" | "wa!" | "wqa" | "wqa!" | "xa" | "xa!") && self.before_save(line, name, arg) {
 			return;
 		}
+		self.run_command(name, arg);
+	}
 
+	fn run_command(&mut self, name: &str, arg: &str) {
+		let force = name.ends_with('!');
 		match name {
+			"w" | "w!" => { self.write_cmd(arg, force); },
+			"wq" | "wq!" if self.output_index() == Some(self.cur) || self.in_folder() || self.term().is_some() => self.close_buffer(true, true),   // nothing to write: it just closes
+			"wq" | "wq!" => if self.write_from(arg, None, force) { self.close_buffer(false, true); },
+			"wa" | "wa!" => { self.write_all(force); },
+			"wqa" | "xa" | "wqa!" | "xa!" => if self.write_all(force) { self.close = true; },
+			"q" | "q!" => self.close_buffer(force, true),
+			"qa" | "qa!" => self.quit_all(force),
+			"recover" | "recover!" => self.recover(force),
+			"e" | "e!" => self.edit(arg, force),
+			"r" => match arg.trim().strip_prefix('!') {
+				Some(cmd) => self.insert_output(cmd.trim()),
+				None => self.error_log(Error::ShellUsage),
+			},
+			"cd" => self.change_dir(arg),
 			"pwd" => self.message_log(Message::WorkDir),
+			"ls" | "buffers" | "files" => self.show_ls = true,
+			"b" | "buffer" => self.buffer_cmd(arg),
+			"bn" | "bnext" => self.buffer_step(1),
+			"bp" | "bprevious" | "bN" => self.buffer_step(-1),
+			"bd" | "bdelete" | "bd!" | "bdelete!" => self.close_buffer(force, false),
 			"term" | "terminal" => self.term_cmd(arg),
 			"kill" => self.kill_cmd(arg),
+
+			"match" => if !self.ed.jump_to_partner() { self.error_log(Error::NoMatch) },
+			"noh" | "nohlsearch" => self.hl_off = true,
+			"comment" | "gc" => self.toggle_comment(),
+			"moveup" | "mu" => self.move_lines(false),
+			"movedown" | "md" => self.move_lines(true),
+
+			"set" => self.set(arg),
+			"syntax" => self.syntax_cmd(arg),
+			"color" => self.color(arg),
+			"theme" if arg.trim().is_empty() => self.error_log(Error::ThemeUsage),
+			"theme" => self.theme(&self.resolve_for_source(arg.trim())),
+			"source" if arg.trim().is_empty() => self.error_log(Error::SourceUsage),
+			"source" => self.source_cmd(arg.trim()),
+			"map" => self.map_cmd(arg),
+			"unmap" => self.unmap(arg.trim()),
+			"mapclear" => self.keymap.clear(),
+			"plugin" | "plugins" => self.plugin_cmd(arg),
+			"tutor" | "help" => self.help(arg),
+			"follow" => self.follow_link(),
+			"back" => self.back_link(),
+			_ if self.lsp_command(name, arg) => {}
+			_ if self.plugins.has_command(name) => self.call_lua(("command", name, arg.trim())),
+			_ => self.error_log(Error::UnknownCommand(name.to_owned())),
+		}
+	}
+
+	// the commands about language servers; false: it is another one
+	fn lsp_command(&mut self, name: &str, arg: &str) -> bool {
+		match name {
 			"def" | "definition" | "gd" => self.lsp_ask(lsp::Req::Definition),
 			"hover" => self.lsp_ask(lsp::Req::Hover { full: false }),
 			"hover!" => self.lsp_ask(lsp::Req::Hover { full: true }),
 			"fmt" | "format" => self.lsp_ask(lsp::Req::Format { size: self.indent.level(), spaces: self.indent.expandtab }),
 			"rename" | "rn" => self.rename_cmd(arg.trim()),
 			"action" | "ca" => self.action_cmd(),
+			"complete" => self.ed.comp_request = Some(true),
 			"diag" => self.diag_list(),
 			"dn" => self.diag_step(true),
 			"dp" => self.diag_step(false),
 			"lsp" => self.lsp_cmd(arg),
-			"complete" => self.ed.comp_request = Some(true),
-			"match" => if !self.ed.jump_to_partner() { self.error_log(Error::NoMatch) },
-			"set" => self.set(arg),
-			"tutor" | "help" => self.help(arg),
-			"follow" => self.follow_link(),
-			"back" => self.back_link(),
-			"syntax" => self.syntax_cmd(arg),
-			"r" => match arg.trim().strip_prefix('!') {
-				Some(cmd) => self.insert_output(cmd.trim()),
-				None => self.error_log(Error::ShellUsage),
-			},
-			"map" => self.map_cmd(arg),
-			"unmap" => self.unmap(arg.trim()),
-			"mapclear" => self.keymap.clear(),
-			"color" => self.color(arg),
-			"source" => {
-				if arg.trim().is_empty() {
-					self.error_log(Error::SourceUsage);
-				} else {
-					self.source_cmd(arg.trim());
-				}
-			}
-			"theme" if !arg.trim().is_empty() => {
-				let path = self.resolve_for_source(arg.trim());
-				self.theme(&path);
-			}
-			"theme" => self.error_log(Error::ThemeUsage),
-			"plugin" | "plugins" => self.plugin_cmd(arg),
-			"w" | "w!" => { self.write_cmd(arg, name == "w!"); },
-			"wq" | "wq!" if self.output_index() == Some(self.cur) || self.in_folder() || self.term().is_some() => self.close_buffer(true, true),   // nothing to write: it just closes
-			"wq" | "wq!" => { if self.write_from(arg, None, name == "wq!") { self.close_buffer(false, true); } },
-			"wa" | "wa!" => { self.write_all(name == "wa!"); },
-			"wqa" | "xa" | "wqa!" | "xa!" => { if self.write_all(name.ends_with('!')) { self.close = true; } },
-			"qa" | "qa!" => {
-				self.poll_save(true);
-				if name == "qa!" || !self.any_dirty() {
-					for i in 0..self.docs.len() {      // thrown away on purpose: no recovery files either
-						let id = if i == self.cur { self.edit_id } else { self.docs[i].as_ref().map_or(self.edit_id, |d| d.id) };
-						self.delete_swap(self.swap_path(&self.doc_path(i), id));
-					}
-					self.close = true;
-				} else {
-					self.message_log(Message::UnsavedProgress);
-				}
-			},
-			"recover" => self.recover(false),
-			"recover!" => self.recover(true),
-			"ls" | "buffers" | "files" => self.show_ls = true,
-			"b" | "buffer" => self.buffer_cmd(arg),
-			"bn" | "bnext" => self.buffer_step(1),
-			"bp" | "bprevious" | "bN" => self.buffer_step(-1),
-			"bd" | "bdelete" => self.close_buffer(false, false),
-			"bd!" | "bdelete!" => self.close_buffer(true, false),
-			"e" => self.edit(arg, false),
-			"e!" => self.edit(arg, true),
-			"cd" => self.change_dir(arg),
-			"noh" | "nohlsearch" => self.hl_off = true,
-			"comment" | "gc" => match self.comment_token().map(str::to_owned) {
-			    None => self.error_log(Error::NoCommentToken(self.doc_name(self.cur))),
-			    Some(t) => if self.ed.toggle_comment_lines(&t) {
-			        self.cancel_search();
-			        self.dirty = true;
-			        self.swap_stale = true;
-			    },
-			},
-			"moveup" | "mu" => self.move_lines(false),
-			"movedown" | "md" => self.move_lines(true),
-			"q" | "q!" => self.close_buffer(name == "q!", true),
-			_ if self.plugins.has_command(name) => self.call_lua(("command", name, arg.trim())),
-			_ => self.error_log(Error::UnknownCommand(name.to_owned())),
+			_ => return false,
+		}
+		true
+	}
+
+	fn quit_all(&mut self, force: bool) {
+		self.poll_save(true);
+		if !force && self.any_dirty() {
+			return self.message_log(Message::UnsavedProgress);
+		}
+		for i in 0..self.docs.len() {      // thrown away on purpose: no recovery files either
+			self.delete_swap(self.swap_path(&self.doc_path(i), self.doc_id(i)));
+		}
+		self.close = true;
+	}
+
+	fn toggle_comment(&mut self) {
+		let Some(token) = self.comment_token().map(str::to_owned) else {
+			return self.error_log(Error::NoCommentToken(self.doc_name(self.cur)));
+		};
+		if self.ed.toggle_comment_lines(&token) {
+			self.cancel_search();
+			self.dirty = true;
+			self.swap_stale = true;
 		}
 	}
-	
+
 	// The start screen shows when Jot starts with nothing to open. It reads <config>/splash.txt if there is one.
 	//  each paragraph is centered as a block (so ASCII art keeps its shape), no colors or images inside it.
 	fn start_screen(&mut self, nothing_to_open: bool) {
@@ -3410,6 +3388,31 @@ impl Jot {
 			self.splash = false;
 		}
 	}
+}
+
+// Runs on a thread: what the command of `:r !` writes, and then how it ended.
+fn read_shell(mut out: io::PipeReader, child: &Mutex<Child>, tx: &mpsc::Sender<ShellMsg>) {
+	let (mut buf, mut pending, mut total) = ([0u8; 8192], Vec::new(), 0u64);
+	let mut cut = false;
+	while !cut && let Ok(n @ 1..) = out.read(&mut buf) {
+		let n = n.min((SHELL_MAX - total) as usize);
+		total += n as u64;
+		pending.extend_from_slice(&buf[..n]);
+		let text = take_text(&mut pending, false);
+		if !text.is_empty() && tx.send(ShellMsg::Out(text)).is_err() {
+			return;                    // nobody is listening any more (Esc, or the buffer was closed)
+		}
+		if total >= SHELL_MAX {
+			cut = true;
+			let _ = child.lock().unwrap().kill();
+		}
+	}
+	let text = take_text(&mut pending, true);
+	if !text.is_empty() {
+		let _ = tx.send(ShellMsg::Out(text));
+	}
+	let code = child.lock().unwrap().wait().ok().and_then(|s| s.code());
+	let _ = tx.send(ShellMsg::Done { code, cut });
 }
 
 // The shortcuts a fresh Jot starts with.  :unmap removes one, :mapclear all of them; there is no
@@ -3511,96 +3514,47 @@ fn step_label(k: &Keystroke) -> String {
 }
 
 fn new_jot() -> Jot {
-	Jot{
-		ed: Editor::new(),
-		edit_id: new_id(),
-		cmd: String::new(), 
-		dirty: false, 
-		filename: NO_NAME.to_owned(), 
-		work_dir: default_work_dir(), // should be loaded from the config file
-		home_dir: default_home_dir(), // should be loaded from the config file
-		config_dir: default_config_dir(),
-		source_stack: Vec::new(),
-		converted: false,
-		lua: config::new_lua(),
-		plugins: plugins::Plugins::default(),
+	Jot {
+		// the current buffer, and the others
+		ed: Editor::new(), edit_id: new_id(), filename: NO_NAME.to_owned(), dirty: false, loading: None, full: None,
+		docs: vec![None], cur: 0, show_ls: false, before_list: 0, output_id: None,
 		mode: Mode::Edit,
-		block_caret: true,
-		line_numbers: true,
-		wrap: false,
-		matchbracket: false,
-		cursorline: false,
-		relative: false,
-		relative_range: None,
-		autoindent: false,
-		indent: editor::Indent::default(),
-		autopair: false,
-		pairs: parse_pairs(DEFAULT_PAIRS).unwrap_or_default(),
 		close: false,
-		theme: Theme::default(),
-		font_px: 16.0,
-		cmd_font_px : 16.0,
-		status_font_px : 16.0,
-		head: String::new(),
-		hit_i: None,
-		hits: Vec::new(),
-		font_family: view::DEFAULT_FONT.into(),
-		ligatures: true,
-		font_name: String::new(),
-		font_file: None,
-		show_hits: false,
-		wild_start: 0,
-		shell_job: None,
-		output_id: None,
-		panel: Panel::default(),
-		full: None,
-		wake: Wake::default(),
-		last_shell: String::new(),
-		search_job: None,
-		save_job: None,
-		disk: Disk::default(),
-		loading: None,
-		docs: vec![None],
-		cur: 0,
-		showtabs: false,
-		splash_on: true,
-		splash: false,
-		splash_text: DEFAULT_SPLASH.to_owned(),
-		syntax_on: true,
-		syntax_only: Vec::new(),
-		registry: syntax::Registry::default(),
-		show_ls: false,
-		autosave: None,
-		swap: None,               // off: :set swap turns it on (settings.lua to keep it)
-		swap_stale: false,
-		keymap: default_keymap(),
-		pending: Vec::new(),
 		inbox: None,
-		history: Vec::new(),
-		hist_pos: None,
-		hist_draft: String::new(),
-		last_swap: Instant::now(),
-		last_auto: Instant::now(),
-		lsp: lsp::Lsp::default(),
-		lsp_on: true,
-		lsp_log: false,
-		comp_seq: 0,
-		actions_for: None,
-		actions: None,
-		comp_for: None,
-		search_pat: String::new(),
-		search_re: None,
-		preview_re: None,
-		search_fwd: true,
-		hl_search: true,
-		hl_count: None,
-		inc_search: false,
-		inc: None,
-		scrolloff: 0,
-		hl_off: false,
-		ignore_case: false,
-		smart_case: false,
+		wake: Wake::default(),
+		// the folders; the configuration can change the first two
+		work_dir: default_work_dir(), home_dir: default_home_dir(), config_dir: default_config_dir(),
+		// the configuration files and plugins
+		lua: config::new_lua(), plugins: plugins::Plugins::default(), source_stack: Vec::new(), converted: false,
+		keymap: default_keymap(), pending: Vec::new(),
 		comments: Vec::new(),
+		// the command bar
+		cmd: String::new(), history: Vec::new(), hist_pos: None, hist_draft: String::new(),
+		hits: Vec::new(), hit_i: None, head: String::new(), show_hits: false, wild_start: 0,
+		// how it looks
+		theme: Theme::default(),
+		font_family: view::DEFAULT_FONT.into(), ligatures: true, font_name: String::new(), font_file: None,
+		font_px: 16.0, cmd_font_px: 16.0, status_font_px: 16.0,
+		block_caret: true, line_numbers: true, relative: false, relative_range: None, wrap: false,
+		matchbracket: false, cursorline: false, scrolloff: 0, showtabs: false,
+		splash_on: true, splash: false, splash_text: DEFAULT_SPLASH.to_owned(),
+		syntax_on: true, syntax_only: Vec::new(), registry: syntax::Registry::default(),
+		// typing
+		autoindent: false, indent: editor::Indent::default(),
+		autopair: false, pairs: parse_pairs(DEFAULT_PAIRS).unwrap_or_default(),
+		// searching
+		search_pat: String::new(), search_re: None, preview_re: None, search_fwd: true, search_job: None,
+		hl_search: true, hl_count: None, hl_off: false, inc_search: false, inc: None,
+		ignore_case: false, smart_case: false,
+		// saving; the swap files are off, :set swap turns them on (settings.lua to keep it)
+		autosave: None, last_auto: Instant::now(), save_job: None,
+		swap: None, last_swap: Instant::now(), swap_stale: false, disk: Disk::default(),
+		// terminals, and programs
+		panel: Panel::default(), shell_job: None, last_shell: String::new(),
+		// language servers
+		lsp: lsp::Lsp::default(), lsp_on: true, lsp_log: false,
+		comp_seq: 0, comp_for: None, actions_for: None, actions: None,
+		// the tutor
 		link_back: Vec::new(),
 	}
 }

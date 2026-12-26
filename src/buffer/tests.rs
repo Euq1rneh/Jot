@@ -239,6 +239,20 @@ fn same_text(r: &Buffer, m: &Buffer, what: &str) {
 	assert_eq!(r.text_lines(), m.text_lines(), "{what}: text_lines");
 }
 
+// in both, which have to have as many steps; how many
+fn undo_all(r: &mut Buffer, m: &mut Buffer) -> usize {
+	let n = std::iter::from_fn(|| r.undo().map(|_| assert!(m.undo().is_some()))).count();
+	assert!(m.undo().is_none());
+	n
+}
+
+fn redo_all(r: &mut Buffer, m: &mut Buffer) {
+	while r.redo().is_some() {
+		assert!(m.redo().is_some());
+	}
+	assert!(m.redo().is_none());
+}
+
 fn edits_match(name: &str, text: &str) {
 	let (mut r, mut m) = open_both(name, text);
 	let mut rng = Lcg(7);
@@ -263,18 +277,10 @@ fn edits_match(name: &str, text: &str) {
 	same_text(&r, &m, &format!("{name} after edits"));
 	let after = r.slice_string(0, r.len_chars());
 	// undo everything, then redo everything
-	let mut undone = 0;
-	while r.undo().is_some() {
-		assert!(m.undo().is_some());
-		undone += 1;
-	}
-	assert!(m.undo().is_none() && undone > 0);
+	assert!(undo_all(&mut r, &mut m) > 0);
 	same_text(&r, &m, &format!("{name} undone"));
 	assert_eq!(m.slice_string(0, m.len_chars()), text);
-	while r.redo().is_some() {
-		assert!(m.redo().is_some());
-	}
-	assert!(m.redo().is_none());
+	redo_all(&mut r, &mut m);
 	assert_eq!(m.slice_string(0, m.len_chars()), after);
 	// searching and lines still work on the edited document
 	let rx = re("foo");
@@ -294,14 +300,9 @@ fn edits_match(name: &str, text: &str) {
 	while m.scanning() { std::thread::sleep(std::time::Duration::from_millis(2)); }
 	same_text(&r, &m, &format!("{name} after save"));
 	// the history survived the save: undo everything again, then redo everything
-	while r.undo().is_some() {
-		assert!(m.undo().is_some());
-	}
-	assert!(m.undo().is_none());
+	undo_all(&mut r, &mut m);
 	assert_eq!(m.slice_string(0, m.len_chars()), text);
-	while r.redo().is_some() {
-		assert!(m.redo().is_some());
-	}
+	redo_all(&mut r, &mut m);
 	assert_eq!(m.slice_string(0, m.len_chars()), after);
 	same_text(&r, &m, &format!("{name} undone and redone after save"));
 	m.edit(0, 0, "NEW", 0, 3, EditKind::Other);

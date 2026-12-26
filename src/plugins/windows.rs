@@ -19,15 +19,72 @@ use crate::buffer::{self, Buffer, Stamp};
 use crate::editor::Editor;
 use crate::{Jot, Mode, SHELL_MAX, Theme};
 
-// Where the plugin wants it, in cells; None: in the middle.
+#[derive(Clone, Copy)]
+enum Len {
+	Cells(i64),
+	Part(f64),                   // of the whole, in percent. It follows when that gets another size
+}
+
+impl Len {
+	fn new(s: &str) -> Option<Self> {
+		match s.strip_suffix('%') {
+			Some(p) => p.parse().ok().map(Self::Part),
+			None => s.parse().ok().map(Self::Cells),
+		}
+	}
+}
+
+// so many percent of `all`; the little more is for 33.3 + 66.7
+fn part(percent: f64, all: i64) -> i64 {
+	(percent * all as f64 / 100.0 + 1e-6) as i64
+}
+
+// Where the plugin wants it; None: in the middle.
 #[derive(Clone, Copy)]
 struct Wish {
-	x: Option<i64>,
-	y: Option<i64>,
-	cols: i64,
-	rows: i64,
+	x: Option<Len>,
+	y: Option<Len>,
+	cols: Len,
+	rows: Len,
 	margin: [i64; 4],            // top, right, bottom, left, as in CSS
 	padding: [i64; 4],
+}
+
+impl Wish {
+	// What the plugin left out stays as it is. A line to type in has always one row.
+	fn with(self, n: &Numbers, one_row: bool) -> Self {
+		Self {
+			x: n.len(0).or(self.x),
+			y: n.len(1).or(self.y),
+			cols: n.len(2).unwrap_or(self.cols),
+			rows: if one_row { Len::Cells(1) } else { n.len(3).unwrap_or(self.rows) },
+			margin: n.sides(4, self.margin),
+			padding: n.sides(8, self.padding),
+		}
+	}
+}
+
+// the numbers that the prelude sends; "-" for one that the plugin left out
+struct Numbers<'a>(Vec<&'a str>);
+
+impl Numbers<'_> {
+	fn get(&self, i: usize) -> Option<i64> {
+		self.0[i].parse().ok()
+	}
+
+	fn len(&self, i: usize) -> Option<Len> {
+		Len::new(self.0[i])
+	}
+
+	// a line or a column
+	fn from_1(&self, i: usize) -> usize {
+		self.get(i).unwrap_or(1).max(1) as usize
+	}
+
+	// four of them from the one with index `i`, or what it was
+	fn sides(&self, i: usize, old: [i64; 4]) -> [i64; 4] {
+		std::array::from_fn(|k| self.get(i + k).map_or(old[k], |v| v.clamp(0, 10_000)))
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,6 +129,29 @@ impl TitlePos {
 	}
 }
 
+// how large a title or a footer is
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextSize {
+	Part(f32),                   // of the font size of the text, from 0.5 to 2
+	Fit,                         // as large as the text, or smaller when it does not fit
+}
+
+impl TextSize {
+	pub const SMALLEST: f32 = 0.5;
+
+	fn new(s: &str) -> Option<Self> {
+		if s == "fit" {
+			return Some(Self::Fit);
+		}
+		let size = s.strip_suffix('%')?.parse::<f32>().ok()? / 100.0;
+		(Self::SMALLEST..=2.0).contains(&size).then_some(Self::Part(size))
+	}
+
+	fn is_large(self) -> bool {
+		matches!(self, Self::Part(p) if p > 1.0)
+	}
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
 	Left,
@@ -92,9 +172,14 @@ pub struct Win {
 	wish: Wish,
 	pub title: String,
 	pub title_pos: TitlePos,
+	pub title_size: TextSize,
 	pub footer: String,          // the same in the lower line of the frame
 	pub footer_pos: TitlePos,
+	pub footer_size: TextSize,
 	pub border: Option<Border>,  // None: the one of :set winborder
+	pub movable: bool,           // the user may drag it to another place
+	pub resizable: bool,         // ... and make it larger or smaller
+	pub external: Option<External>,      // it is a window of the system, outside of Jot
 	pub colors: [Option<Rgba>; 5],       // in the order of COLORS; None: the one of the theme
 	pub input: bool,             // a line to type in
 	pub multiline: bool,         // ... or a box for a longer text; `input` is set too
@@ -108,6 +193,22 @@ pub struct Win {
 	newest: Arc<AtomicU64>,      // the number of that, to skip the ones before it
 	pub hover: Option<usize>,    // the line under the pointer, from 1
 	pub wheel_rest: f32,         // the part of a line that the wheel has moved
+}
+
+// The window of the system that a window has (view/external.rs). There the system draws the frame and moves it.
+#[derive(Clone, Copy)]
+pub struct External {
+	pub size: (usize, usize),    // in cells, with the padding
+	pub opened: bool,
+	pub resize: bool,            // the plugin wants the size above, and it does not have it yet
+}
+
+// What the user has got hold of: the window, or some of its edges. A resize has -1 for the left edge and 1 for the right
+// one, and whether the lower edge moves too.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Grab {
+	Move,
+	Resize(i64, bool),
 }
 
 // a file that a thread has read for a window
@@ -160,29 +261,52 @@ pub struct Windows {
 	pub focus: Option<i64>,      // the call with the kept windows that the user is in
 	pub border: Border,          // of the windows that do not say which one they want
 	size: (usize, usize),        // columns and rows of Jot, as of the last frame
+	drawn: bool,                 // there was one, so `size` is not made up
 	side_rows: usize,            // how many rows there are beside the text
 }
 
 impl Default for Windows {
 	fn default() -> Self {
-		Self { list: Vec::new(), lists: Vec::new(), holders: Vec::new(), closed: Vec::new(), focus: None, border: Border::Rounded, size: (80, 24), side_rows: 24 }
+		Self { list: Vec::new(), lists: Vec::new(), holders: Vec::new(), closed: Vec::new(), focus: None, border: Border::Rounded, size: (80, 24), drawn: false, side_rows: 24 }
 	}
 }
 
 impl Win {
+	// A large title or footer needs a row of the inside too.
+	fn padding(&self, border: Border) -> [i64; 4] {
+		let mut p = self.wish.padding;
+		for (i, text, size) in [(0, &self.title, self.title_size), (2, &self.footer, self.footer_size)] {
+			if border != Border::None && !text.is_empty() && size.is_large() {
+				p[i] = p[i].max(1);
+			}
+		}
+		p
+	}
+
 	// The frame around the text takes a cell on each side, unless there is no border. x and y are where the text starts without margin and padding,
 	// which move it from there. When there is no room for them they are left out, so that some of the text can be seen.
+	// In percent all of them are about the whole box, with frame, margin and padding: 0% and 50%, each 50% wide, are side by side.
 	fn place(&self, (cols, rows): (usize, usize), border: Border) -> Place {
 		let frame = (border != Border::None) as i64;
-		let w = &self.wish;
+		let (w, padding) = (&self.wish, self.padding(border));
 		// `a` and `b`: the side where the window starts, and the opposite one
-		let fit = |at: Option<i64>, len: i64, all: usize, a: usize, b: usize| {
+		let fit = |at: Option<Len>, len: Len, all: usize, a: usize, b: usize| {
 			let all = all.max(3) as i64;
 			let or_none = |s: [i64; 4], room: i64| if s[a] + s[b] <= room { (s[a], s[b]) } else { (0, 0) };
-			let (pa, pb) = or_none(w.padding, all - 2 * frame - 1);
+			let (pa, pb) = or_none(padding, all - 2 * frame - 1);
 			let (ma, mb) = or_none(w.margin, all - 2 * frame - 1 - pa - pb);
 			let (before, after) = (ma + pa, mb + pb);
+			let len = match (len, at) {
+				(Len::Cells(n), _) => n,
+				// up to where the next one starts, so that rounding leaves no gap
+				(Len::Part(p), Some(Len::Part(from))) => part(from + p, all) - part(from, all) - 2 * frame - before - after,
+				(Len::Part(p), _) => part(p, all) - 2 * frame - before - after,
+			};
 			let len = len.clamp(1, all - 2 * frame - before - after);
+			let at = at.map(|at| match at {
+				Len::Cells(n) => n,
+				Len::Part(p) => part(p, all) + frame,
+			});
 			let at = at.map_or((all - len - before - after) / 2, |at| at.max(0)) + before;
 			(at.clamp(frame + before, all - frame - len - after) as usize, len as usize, pa as usize, pb as usize)
 		};
@@ -196,16 +320,56 @@ impl Win {
 	// ponytail: at most 4 of 10 columns for each, so a few on one side can leave no room for the text
 	fn place_beside(&self, cols: usize, rows: usize, border: Border) -> Place {
 		let frame = (border != Border::None) as i64;
-		let (cols, rows) = (cols as i64 * 4 / 10 - 2 * frame, rows as i64 - 2 * frame);
+		let all = cols as i64;
+		let (cols, rows) = (all * 4 / 10 - 2 * frame, rows as i64 - 2 * frame);
 		let or_none = |s: [i64; 4]| if s[1] + s[3] < cols && s[0] + s[2] < rows { s } else { [0; 4] };
-		let p = or_none(self.wish.padding);
+		let p = or_none(self.padding(border));
+		let wish = match self.wish.cols {
+			Len::Cells(n) => n,
+			Len::Part(percent) => part(percent, all) - 2 * frame - p[1] - p[3],
+		};
 		Place {
 			x: (frame + p[3]) as usize,
 			y: (frame + p[0]) as usize,
-			cols: self.wish.cols.min(cols - p[1] - p[3]).max(1) as usize,
+			cols: wish.min(cols - p[1] - p[3]).max(1) as usize,
 			rows: (rows - p[0] - p[2]).max(1) as usize,
 			padding: p.map(|n| n as usize),
 		}
+	}
+
+	// Its new place, dragged from `start` by so many cells, in a room of `all`. After that nothing of it is in percent or in
+	// the middle any more: it stays where the user has put it.
+	fn drag(&mut self, grab: Grab, start: Place, (dx, dy): (i64, i64), all: (usize, usize), border: Border) {
+		let frame = (border != Border::None) as i64;
+		let [top, right, bottom, left] = start.padding.map(|n| n as i64);
+		let (x, y, cols, rows) = (start.x as i64, start.y as i64, start.cols as i64, start.rows as i64);
+		if let (Some(_), Grab::Resize(side, _)) = (self.side, grab) {
+			self.wish.cols = Len::Cells(cols + side * dx);
+			return;
+		}
+		// the first and the last cell that the text can have
+		let (x0, x1) = (frame + left, all.0 as i64 - frame - right);
+		let (y0, y1) = (frame + top, all.1 as i64 - frame - bottom);
+		let (x, y, cols, rows) = match grab {
+			Grab::Move => ((x + dx).min(x1 - cols).max(x0), (y + dy).min(y1 - rows).max(y0), cols, rows),
+			Grab::Resize(side, lower) => {
+				let to = if side < 0 { (x + dx).min(x + cols - 1).max(x0) } else { x };
+				let cols = if side > 0 { (cols + dx).min(x1 - x) } else { x + cols - to };
+				(to, y, cols.max(1), if lower { (rows + dy).min(y1 - y).max(1) } else { rows })
+			}
+		};
+		let cells = |n| Some(Len::Cells(n));
+		self.wish = Wish { x: cells(x - left), y: cells(y - top), cols: Len::Cells(cols), rows: Len::Cells(rows), margin: [0; 4], ..self.wish };
+	}
+
+	// how large the window of the system has to be for what the plugin wants, when Jot has `all`
+	fn external_size(&self, all: (usize, usize)) -> (usize, usize) {
+		let [top, right, bottom, left] = self.wish.padding;
+		let cells = |len: Len, pad: i64, all: usize| match len {
+			Len::Cells(n) => n.clamp(1, 1000) + pad.min(100),
+			Len::Part(p) => part(p, all as i64).clamp(1, 1000),
+		} as usize;
+		(cells(self.wish.cols, left + right, all.0), cells(self.wish.rows, top + bottom, all.1))
 	}
 
 	pub fn text(&self) -> String {
@@ -313,6 +477,72 @@ impl Win {
 		self.ed.colors = colors;
 	}
 
+	// What w:set and the others change. `first` and `b` are the texts of window_host, and `color` is the one that `b` names;
+	// `cols` is how wide the window is.
+	fn change(&mut self, what: &str, n: &Numbers, first: &str, b: &str, color: Option<Rgba>, cols: usize) -> Result<(), String> {
+		// w:put has the text after the color
+		let (name, text) = b.split_once('\0').unwrap_or((b, ""));
+		let no_color = || format!("'{name}' is not a color: a name of jot.color, or \"#282a36\"");
+		match what {
+			"keep" => (self.keep, self.owner) = (true, b.to_owned()),
+			"set" if self.input => self.set_input(b),
+			"set" => self.set(b),
+			"select" => match &mut self.coming {
+				Some((_, line)) => *line = n.get(0).map(|l| l.max(1) as usize),
+				None => self.select(n.get(0).map(|l| (l.max(1) - 1) as usize * self.step()), false),
+			},
+			"color" => {
+				let color = color.ok_or_else(no_color)?;
+				self.ed.colors.push(((n.from_1(0) - 1) * self.step(), n.from_1(1) - 1, n.get(2).map_or(usize::MAX, |to| to.max(0) as usize), color));
+			}
+			"put" if self.input => return Err("a window with input has only its text (w:set)".to_owned()),
+			"put" if color.is_none() && !name.is_empty() => return Err(no_color()),
+			"put" if n.from_1(0) > 100_000 || first.parse().is_ok_and(|col: usize| col > 10_000) => return Err("this place is too far away".to_owned()),
+			"put" => self.put(n.from_1(0) - 1, first, cols, text, color),
+			"move" => {
+				self.wish = self.wish.with(n, self.input && !self.multiline);
+				if n.get(12).is_some() {
+					self.title = one_line(b);
+				}
+			}
+			"look" => {
+				let Some(part) = first.strip_prefix("color ") else { return self.set_look(first, b) };
+				let i = COLORS.iter().position(|c| *c == part).ok_or_else(|| format!("a window has no color '{part}', only {}", COLORS.join(", ")))?;
+				if color.is_none() && b != "default" {
+					return Err(no_color());
+				}
+				self.colors[i] = color;             // "default": the one of the theme
+			}
+			other => unreachable!("prelude.lua asked for win {other}"),
+		}
+		Ok(())
+	}
+
+	// what jot.window and w:move say about how it looks, without the colors
+	fn set_look(&mut self, part: &str, value: &str) -> Result<(), String> {
+		let pos = || TitlePos::new(value).ok_or_else(|| format!("{part} can be left, center or right, not '{value}'"));
+		let size = || TextSize::new(value).ok_or_else(|| format!("{part} can be \"fit\", or \"50%\" to \"200%\" of the size of the text, not '{value}'"));
+		let flag = || value.parse().map_err(|_| format!("{part} can be true or false, not '{value}'"));
+		match part {
+			"side" if self.parent.is_some() => return Err("a window in another one has no side".to_owned()),
+			"side" => self.side = Some(match value {
+				"left" => Side::Left,
+				"right" => Side::Right,
+				_ => return Err(format!("side can be left or right, not '{value}'")),
+			}),
+			"border" => self.border = Some(Border::new(value).ok_or_else(|| format!("'{value}' is not a border: rounded, single, double, bold, solid or none"))?),
+			"footer" => self.footer = one_line(value),
+			"movable" => self.movable = flag()?,
+			"resizable" => self.resizable = flag()?,
+			"title_pos" => self.title_pos = pos()?,
+			"footer_pos" => self.footer_pos = pos()?,
+			"title_size" => self.title_size = size()?,
+			"footer_size" => self.footer_size = size()?,
+			other => unreachable!("prelude.lua asked for the look {other}"),
+		}
+		Ok(())
+	}
+
 	// A file that cannot be shown says so in its place: a list of files goes on to the next one.
 	fn show_file(&mut self, shown: Shown) {
 		let Some((path, line)) = self.coming.take() else { return };
@@ -378,22 +608,66 @@ impl Plugins {
 		if w.side.is_some() {
 			return w.place_beside(self.windows.size.0, self.windows.side_rows, border);
 		}
-		let Some(parent) = w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id)) else { return w.place(self.windows.size, border) };
-		let p = self.place(parent);
-		let own = w.place((p.cols, p.rows), border);
-		Place { x: p.x + own.x, y: p.y + own.y, ..own }
+		if let Some(e) = w.external {
+			let [top, right, bottom, left] = w.wish.padding.map(|n| n as usize);
+			let left_over = |all: usize, pad: usize| all.saturating_sub(pad).max(1);
+			return Place { x: left, y: top, cols: left_over(e.size.0, left + right), rows: left_over(e.size.1, top + bottom), padding: [top, right, bottom, left] };
+		}
+		let (x, y, all) = self.room(w);
+		let own = w.place(all, border);
+		Place { x: x + own.x, y: y + own.y, ..own }
+	}
+
+	// what the place of a window is about: the text of its parent, or all of Jot. Where that starts, and its size
+	fn room(&self, w: &Win) -> (usize, usize, (usize, usize)) {
+		let parent = w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id));
+		parent.map_or((0, 0, self.windows.size), |p| {
+			let p = self.place(p);
+			(p.x, p.y, (p.cols, p.rows))
+		})
+	}
+
+	// The user drags a window: `start` is where it was when that began. Its plugin is told about another size.
+	pub fn drag(&mut self, id: u64, grab: Grab, start: Place, by: (i64, i64)) {
+		let Some(w) = self.windows.list.iter().find(|w| w.id == id) else { return };
+		let (border, (x, y, all), old) = (self.border(w), self.room(w), self.place(w));
+		let start = Place { x: start.x.saturating_sub(x), y: start.y.saturating_sub(y), ..start };
+		let Some(w) = self.window(id) else { return };
+		w.drag(grab, start, by, all, border);
+		let call = w.call;
+		let new = self.windows.list.iter().find(|w| w.id == id).map(|w| self.place(w));
+		if new.is_some_and(|new| (new.cols, new.rows) != (old.cols, old.rows)) {
+			self.tell_size(|h| h.call == call);
+		}
+	}
+
+	// the window of the system has another size, in cells
+	pub fn set_external_size(&mut self, id: u64, size: (usize, usize)) -> bool {
+		let Some(w) = self.window(id) else { return false };
+		let Some(e) = w.external.as_mut().filter(|e| !e.resize && e.size != size) else { return false };
+		e.size = size;
+		// so that a w:move of only the columns leaves the rows as the user has made them
+		let (call, p) = (w.call, w.wish.padding);
+		w.wish.cols = Len::Cells(size.0 as i64 - p[1] - p[3]);
+		w.wish.rows = Len::Cells(size.1 as i64 - p[0] - p[2]);
+		self.tell_size(|h| h.call == call);
+		true
+	}
+
+	fn tell_size(&mut self, who: impl Fn(&Holder) -> bool) {
+		for h in self.windows.holders.iter_mut().filter(|h| who(h)) {
+			h.events.retain(|e| e.what != "size");          // only the size that it has now matters
+			h.events.push_back(WinEvent::new(0, "size"));
+		}
 	}
 
 	pub fn border(&self, w: &Win) -> Border {
-		w.border.unwrap_or(self.windows.border)
+		if w.external.is_some() { Border::None } else { w.border.unwrap_or(self.windows.border) }
 	}
 
-	// the window beside the text that this one is, or is in
-	pub fn beside(&self, w: &Win) -> Option<u64> {
-		match w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id)) {
-			Some(parent) => self.beside(parent),
-			None => w.side.map(|_| w.id),
-		}
+	// the window that this one is in, at the top: that is the one beside the text or outside of Jot
+	pub fn outermost<'a>(&'a self, w: &'a Win) -> &'a Win {
+		w.parent.and_then(|id| self.windows.list.iter().find(|w| w.id == id)).map_or(w, |parent| self.outermost(parent))
 	}
 
 	// a window goes with everything that is in it
@@ -404,17 +678,31 @@ impl Plugins {
 		}
 	}
 
+	// w:close: another call that waits for it has to know
+	pub fn close_and_tell(&mut self, id: u64) {
+		self.close_window(id);
+		for h in &mut self.windows.holders {
+			if let Some((n, _)) = h.waits.take_if(|(_, ids)| ids.contains(&id)) {
+				self.windows.closed.push((n, WinEvent::new(id, "closed")));
+			}
+		}
+		self.tidy_holders();
+	}
+
 	// the size of Jot, from the frame that is being drawn
 	pub fn set_size(&mut self, size: (usize, usize), side_rows: usize) -> bool {
 		if self.windows.size == size && self.windows.side_rows == side_rows {
 			return false;
 		}
+		let resized = std::mem::replace(&mut self.windows.drawn, true) && self.windows.size != size;
 		(self.windows.size, self.windows.side_rows) = (size, side_rows);
-		for h in &mut self.windows.holders {
-			h.events.retain(|e| e.what != "size");
-			h.events.push_back(WinEvent::new(0, "size"));
+		let told = resized && self.handlers.iter().any(|h| h.event == "resize");
+		if told {
+			self.events.retain(|e| e.what != "resize");          // only the size that it has now matters
+			self.events.push_back(super::Event { what: "resize", id: 0, path: String::new(), chain: ",".to_owned() });
 		}
-		!self.windows.holders.is_empty()
+		self.tell_size(|_| true);
+		told || !self.windows.holders.is_empty()
 	}
 
 	pub fn size(&self) -> (usize, usize) {
@@ -573,148 +861,103 @@ impl Jot {
 		true
 	}
 
-	// `a` starts with the number of the window, or of the call for "open" and "end". The prelude has checked the rest.
+	// `a` is the number of the window, or of the call for "open" and "end", then what the plugin gave as numbers, and up to
+	// two texts. The prelude has checked the rest.
 	pub fn window_host(&mut self, what: &str, a: &str, b: &str) -> Result<String, String> {
 		let mut parts = a.split('\0');
-		let id = parts.next().unwrap_or("");
-		if what == "open?" {
-			return Ok(if self.plugins.windows.list.iter().any(|w| w.id.to_string() == id) { "yes" } else { "" }.to_owned());
-		}
-		let n: Vec<Option<i64>> = parts.next().unwrap_or("").split_whitespace().map(|d| d.parse().ok()).collect();
-		// four numbers from the one with index `i`, or what it was
-		let sides = |i: usize, old: [i64; 4]| std::array::from_fn(|k| n.get(i + k).copied().flatten().map_or(old[k], |v| v.clamp(0, 10_000)));
+		let (id, n) = (parts.next().unwrap_or(""), Numbers(parts.next().unwrap_or("").split_whitespace().collect()));
+		let first = parts.next().unwrap_or("");
 		match what {
-			"open" => {
-				let parent = parts.next().and_then(|p| p.parse().ok());
-				if parent.is_some_and(|p| self.plugins.window(p).is_none()) {
-					return Err("the parent window is closed".to_owned());
-				}
-				// "i" or "m" (more than one line) in front of its text
-				let input = parts.next();
-				let multiline = input.is_some_and(|t| t.starts_with('m'));
-				let mut ed = Editor::new();
-				ed.boxed = true;
-				let wish = Wish { x: n[0], y: n[1], cols: n[2].unwrap_or(40), rows: if input.is_some() && !multiline { 1 } else { n[3].unwrap_or(10) }, margin: sides(4, [0; 4]), padding: sides(8, [0; 4]) };
-				let (owner, keep) = parent.and_then(|p| self.plugins.window(p)).map_or((String::new(), false), |p| (p.owner.clone(), p.keep));
-				let mut w = Win { id: crate::new_id(), call: id.parse().unwrap_or(0), owner, keep, over: false, side: None, parent, wish, title: one_line(b), title_pos: TitlePos::Left, footer: String::new(), footer_pos: TitlePos::Left, border: None, colors: [None; 5], input: input.is_some(), multiline, chosen: false, gap: if input.is_some() { 0 } else { n[12].unwrap_or(0).clamp(0, 100) as usize }, ed, selected: None, file: None, stamp: None, coming: None, newest: Arc::default(), hover: None, wheel_rest: 0.0 };
-				if let Some(text) = input {
-					w.set_input(&text[1..]);
-				}
-				let id = w.id.to_string();
-				self.plugins.windows.list.push(w);
-				return Ok(id);
-			}
+			"open" => return self.open_window(id.parse().unwrap_or(0), &n, first, parts.next(), b),
 			"end" => {
 				self.plugins.end_windows(id.parse().unwrap_or(0), b == "failed");
 				return Ok(String::new());
 			}
 			_ => {}
 		}
-
-		let path = self.resolve(b);
-		// w:put has the text after the color
-		let (name, rest) = b.split_once('\0').unwrap_or((b, ""));
-		let color = self.theme_color(name);
 		let id: u64 = id.parse().unwrap_or(0);
-		let place = self.plugins.windows.list.iter().find(|w| w.id == id).map(|w| self.plugins.place(w));
-		let (Some(w), Some(p)) = (self.plugins.windows.list.iter_mut().find(|w| w.id == id), place) else { return Err("this window is closed".to_owned()) };
-		let no_color = || format!("'{name}' is not a color: a name of jot.color, or \"#282a36\"");
-		let number = |i: usize| n[i].unwrap_or(1).max(1) as usize;
+		let Some(i) = self.plugins.windows.list.iter().position(|w| w.id == id) else {
+			return if what == "open?" { Ok(String::new()) } else { Err("this window is closed".to_owned()) };
+		};
+		let place = self.plugins.place(&self.plugins.windows.list[i]);
 		match what {
-			"size" => return Ok(format!("{} {}", p.cols, p.rows)),
-			"keep" => (w.keep, w.owner) = (true, b.to_owned()),
+			"open?" => return Ok("yes".to_owned()),
+			"size" => return Ok(format!("{} {}", place.cols, place.rows)),
+			"text" => return Ok(self.plugins.windows.list[i].text()),
+			"file" => self.read_for_window(i, self.resolve(b), n.get(0).map(|l| l.max(1) as usize)),
+			"external" => {
+				let w = &mut self.plugins.windows.list[i];
+				w.external = Some(External { size: w.external_size(self.plugins.windows.size), opened: false, resize: false });
+				w.resizable = true;         // like other windows of the system, unless the plugin says false
+			}
 			"focus" => {
-				if w.keep && !self.go_to_window(id) {
+				if self.plugins.is_kept(id) && !self.go_to_window(id) {
 					return Err("the function that opened this window has ended, so nobody waits for its keys (jot.wait)".to_owned());
 				}
 				self.plugins.choose_window(id);
 			}
-			"text" => return Ok(w.text()),
-			"set" if w.input => w.set_input(b),
-			"set" => w.set(b),
-			"select" => {
-				if let Some(c) = &mut w.coming {
-					c.1 = n[0].map(|l| l.max(1) as usize);
-				} else {
-					w.select(n[0].map(|l| (l.max(1) - 1) as usize * w.step()), false);
-				}
-			}
-			"file" => {
-				w.ed.colors.clear();
-				let has = w.stamp.filter(|_| w.file.as_ref() == Some(&path));
-				w.coming = Some((path.clone(), n[0].map(|l| l.max(1) as usize)));
-				let n = w.newest.fetch_add(1, Relaxed) + 1;
-				let (newest, tx, wake) = (w.newest.clone(), self.plugins.shown_tx.clone(), self.wake.clone());
-				self.plugins.reader.run(move || {
-					if newest.load(Relaxed) == n {
-						let (stamp, read) = read_file(&path, has);
-						let _ = tx.send(Shown { win: id, n, stamp, read });
-						wake.now();
-					}
-				});
-			}
-			"color" => {
-				let color = color.ok_or_else(no_color)?;
-				w.ed.colors.push(((number(0) - 1) * w.step(), number(1) - 1, n[2].map_or(usize::MAX, |to| to.max(0) as usize), color));
-			}
-			"put" => {
-				if w.input {
-					return Err("a window with input has only its text (w:set)".to_owned());
-				}
-				if color.is_none() && !name.is_empty() {
-					return Err(no_color());
-				}
-				let col = parts.next().unwrap_or("");
-				if number(0) > 100_000 || col.parse().is_ok_and(|c: usize| c > 10_000) {
-					return Err("this place is too far away".to_owned());
-				}
-				w.put(number(0) - 1, col, p.cols, rest, color);
-			}
-			"move" => {
-				let old = w.wish;
-				w.wish = Wish { x: n[0].or(old.x), y: n[1].or(old.y), cols: n[2].unwrap_or(old.cols), rows: if w.input && !w.multiline { 1 } else { n[3].unwrap_or(old.rows) }, margin: sides(4, old.margin), padding: sides(8, old.padding) };
-				if n[12].is_some() {
-					w.title = one_line(b);
-				}
-			}
-			"look" => match parts.next().unwrap_or("") {
-				"side" if w.parent.is_some() => return Err("a window in another one has no side".to_owned()),
-				"side" => w.side = Some(match b {
-					"left" => Side::Left,
-					"right" => Side::Right,
-					_ => return Err(format!("side can be left or right, not '{b}'")),
-				}),
-				"border" => w.border = Some(Border::new(b).ok_or_else(|| format!("'{b}' is not a border: rounded, single, double, bold, solid or none"))?),
-				"footer" => w.footer = one_line(b),
-				part @ ("title_pos" | "footer_pos") => {
-					let pos = TitlePos::new(b).ok_or_else(|| format!("{part} can be left, center or right, not '{b}'"))?;
-					*(if part == "title_pos" { &mut w.title_pos } else { &mut w.footer_pos }) = pos;
-				}
-				part => {
-					let part = part.strip_prefix("color ").expect("the prelude sends nothing else");
-					let i = COLORS.iter().position(|c| *c == part).ok_or_else(|| format!("a window has no color '{part}', only {}", COLORS.join(", ")))?;
-					if b != "default" && color.is_none() {
-						return Err(no_color());
-					}
-					w.colors[i] = color;             // "default": the one of the theme
-				}
-			},
 			"close" => {
-				self.plugins.close_window(id);
-				// another call waits for it: it has to know
-				let Windows { list, holders, closed, .. } = &mut self.plugins.windows;
-				for h in holders {
-					let gone = |(_, ids): &(i64, Vec<u64>)| ids.contains(&id) && !list.iter().any(|w| w.id == id);
-					if let Some((n, _)) = h.waits.take_if(|w| gone(w)) {
-						closed.push((n, WinEvent::new(id, "closed")));
-					}
-				}
-				self.plugins.tidy_holders();
+				self.plugins.close_and_tell(id);
 				self.wake.now();
 			}
-			other => unreachable!("prelude.lua asked for win {other}"),
+			_ => {
+				let color = self.theme_color(b.split('\0').next().unwrap_or(""));
+				let w = &mut self.plugins.windows.list[i];
+				w.change(what, &n, first, b, color, place.cols)?;
+				if what == "move" && n.len(2).or(n.len(3)).is_some() && w.external.is_some() {
+					let size = w.external_size(self.plugins.windows.size);
+					w.external = Some(External { size, opened: true, resize: true });
+				}
+			}
 		}
 		Ok(String::new())
+	}
+
+	// `input`: "i" or "m" (more than one line) in front of its text. The answer is the number of the window.
+	fn open_window(&mut self, call: i64, n: &Numbers, parent: &str, input: Option<&str>, title: &str) -> Result<String, String> {
+		let parent = parent.parse().ok();
+		let (owner, keep) = match parent {
+			Some(p) => self.plugins.window(p).map(|p| (p.owner.clone(), p.keep)).ok_or("the parent window is closed")?,
+			None => (String::new(), false),
+		};
+		let multiline = input.is_some_and(|t| t.starts_with('m'));
+		let wish = Wish { x: None, y: None, cols: Len::Cells(40), rows: Len::Cells(10), margin: [0; 4], padding: [0; 4] };
+		let mut w = Win {
+			id: crate::new_id(), call, owner, keep, over: false, side: None, parent,
+			wish: wish.with(n, input.is_some() && !multiline),
+			title: one_line(title), title_pos: TitlePos::Left, title_size: TextSize::Part(1.0),
+			footer: String::new(), footer_pos: TitlePos::Left, footer_size: TextSize::Part(1.0),
+			border: None, movable: false, resizable: false, external: None, colors: [None; 5],
+			input: input.is_some(), multiline, chosen: false,
+			gap: if input.is_some() { 0 } else { n.get(12).unwrap_or(0).clamp(0, 100) as usize },
+			ed: Editor::new(), selected: None,
+			file: None, stamp: None, coming: None, newest: Arc::default(),
+			hover: None, wheel_rest: 0.0,
+		};
+		w.ed.boxed = true;
+		if let Some(text) = input {
+			w.set_input(&text[1..]);
+		}
+		let id = w.id.to_string();
+		self.plugins.windows.list.push(w);
+		Ok(id)
+	}
+
+	// w:file: a thread reads it, and poll_shown gets it. `line`, from 1, is highlighted then.
+	fn read_for_window(&mut self, i: usize, path: PathBuf, line: Option<usize>) {
+		let w = &mut self.plugins.windows.list[i];
+		w.ed.colors.clear();
+		let has = w.stamp.filter(|_| w.file.as_ref() == Some(&path));
+		w.coming = Some((path.clone(), line));
+		let n = w.newest.fetch_add(1, Relaxed) + 1;
+		let (win, newest, tx, wake) = (w.id, w.newest.clone(), self.plugins.shown_tx.clone(), self.wake.clone());
+		self.plugins.reader.run(move || {
+			if newest.load(Relaxed) == n {
+				let (stamp, read) = read_file(&path, has);
+				let _ = tx.send(Shown { win, n, stamp, read });
+				wake.now();
+			}
+		});
 	}
 
 	// the files that are ready

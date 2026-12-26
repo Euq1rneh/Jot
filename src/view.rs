@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-	App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+	AnyWindowHandle, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler,
 	FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, Modifiers, MouseButton, MouseDownEvent,
 	MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, ScrollEvent, Style, Task, TitlebarOptions, UTF16Selection,
 	Window, WindowOptions, div, px, relative, size,
@@ -35,6 +35,8 @@ use crate::editor::{self, Editor, EditorStyle, Event, Paint};
 use crate::wake::Wake;
 use crate::{Error, Jot, LANGUAGES_DIR_NAME, Message, Mode, WHEEL_GAIN, instance, is_page, key_label};
 
+mod drag;
+mod external;
 mod placement;
 mod terminal;
 mod window;
@@ -62,6 +64,9 @@ pub struct JotView {
 	in_chord: bool,                          // the last key that went down was a step of a chord
 	placement: Rc<RefCell<Option<Placement>>>,   // where the window is, for the next start
 	wheel_rest: f32,                         // the part of a line the wheel has moved over a terminal
+	drag: Option<drag::Drag>,                // the window of a plugin that the user moves or resizes
+	main: AnyWindowHandle,                   // Jot's own window: those of plugins can be outside of it (view/external.rs)
+	has_keys: bool,                          // the keyboard is for something in that one
 }
 
 // Open the window and run until it is closed. `server` receives the files of Jots that are started later.
@@ -71,6 +76,9 @@ pub fn open(mut jot: Jot, server: Option<(TcpListener, String)>) {
 		let (window_bounds, display_id) = placement::load(&config, cx);
 		let last = placement.clone();
 		cx.on_window_closed(move |cx, _| {
+			if cx.windows().iter().any(|w| w.downcast::<JotView>().is_some()) {
+				return;              // it was one of a plugin
+			}
 			if let Some(p) = &*last.borrow() {
 				p.save(&config);
 			}
@@ -227,6 +235,15 @@ impl Jot {
 		self.font_px = (self.font_px * (dy / 200.0).exp().powf(WHEEL_GAIN)).clamp(8.0, 72.0);
 	}
 
+	fn text_wheel(&mut self, ev: &ScrollEvent) {
+		let row = (self.font_px * 1.2).round();
+		if editor::command(&ev.modifiers) {
+			return self.wheel_zoom(f32::from(ev.delta.pixel_delta(px(row)).y));
+		}
+		let (dx, dy) = wheel_delta(ev, row);
+		self.ed.scroll_by(dx, dy);
+	}
+
 	// what :map says about a key: the shortcut it is, or the chord it goes on with (after the steps in `pending`).
 	// Shift and Alt that a shortcut does not ask for are ignored
 	fn shortcut(&self, key: &str, m: Modifiers) -> Option<(Vec<Keystroke>, String)> {
@@ -253,6 +270,42 @@ impl Jot {
 		true
 	}
 
+	// The keys that work in the text, in the command bar and in a kept window of a plugin (`in_window`): the zoom, the
+	// next buffer or terminal, the next match, and the shortcuts of :map.
+	fn shortcut_key(&mut self, key: &str, m: Modifiers, in_window: bool) -> bool {
+		if editor::command(&m) && !m.alt {
+			match key {
+				"=" | "+" => { self.zoom(1.0); return true; }
+				"-" => { self.zoom(-1.0); return true; }
+				"0" => { self.font_px = 16.0; return true; }
+				_ => {}
+			}
+		}
+		// Ctrl+Tab / Ctrl+Shift+Tab: next / previous buffer
+		if key == "tab" && m.control {
+			if self.mode == Mode::Edit && self.panel.focused().is_some() {
+				self.panel.cycle(!m.shift);          // in the panel: next / previous terminal
+			} else if self.docs.len() > 1 {
+				self.set_mode(Mode::Edit);
+				self.buffer_step(if m.shift { -1 } else { 1 });
+			}
+			return true;
+		}
+		// F3 repeats the search (n), Shift+F3 reverses it (N)
+		if key == "f3" && !in_window && !m.control && !m.alt && !m.platform {
+			let typed = self.typed();
+			self.search_again(!m.shift);
+			self.keep_typed(typed);
+			return true;
+		}
+		// the shortcuts of :map (they win over the built-in ones)
+		if let Some((_, text)) = self.shortcut(key, m) && (!in_window || !changes_lines(&text)) {
+			self.apply_key(&text);
+			return true;
+		}
+		false
+	}
+
 	// Esc stops or closes something. It does not switch modes: that is what the :mode shortcuts are for.
 	pub fn escape(&mut self) {
 		let in_text = self.mode == Mode::Edit && self.term().is_none();
@@ -276,6 +329,8 @@ impl Jot {
 			// the first Esc closes the completion list, the next one gives up the placeholders
 		} else if in_text && !self.ed.extra.is_empty() {
 			self.ed.extra.clear();
+		} else if in_text && self.in_folder() {
+			self.leave_folder();
 		}
 	}
 
@@ -346,8 +401,14 @@ impl JotView {
 				false
 			}).unwrap_or(true)
 		});
+		cx.observe_window_activation(window, |this, window, cx| {
+			if window.is_window_active() && this.keys_outside().is_some() {
+				this.jot.focus_text();
+				cx.notify();
+			}
+		}).detach();
 		jot.wake = wake.clone();
-		Self { jot, bar: Editor::new(), focus, wake, alarm: None, tabs: ScrollHandle::new(), held: None, resizing: None, typed: VecDeque::new(), in_chord: false, placement: Rc::default(), wheel_rest: 0.0 }
+		Self { jot, bar: Editor::new(), focus, wake, alarm: None, tabs: ScrollHandle::new(), held: None, resizing: None, typed: VecDeque::new(), in_chord: false, placement: Rc::default(), wheel_rest: 0.0, drag: None, main: window.window_handle(), has_keys: true }
 	}
 
 	// one alarm at a time, the earliest: every frame may ask again
@@ -374,6 +435,16 @@ impl JotView {
 
 	fn begin_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		Placement::update(&mut self.placement.borrow_mut(), window, cx);
+		self.tick(window, cx);
+		let keys = self.keys_outside().is_none();
+		if keys && !self.has_keys {
+			window.activate_window();       // it was in a window outside of Jot
+		}
+		self.has_keys = keys;
+	}
+
+	// also for the frames of windows outside of Jot: a minimized Jot draws none
+	fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let j = &mut self.jot;
 		j.take_requests();              // before the tutor's flags are cleared: edits to it never count
 		if is_page(&j.filename) {
@@ -402,11 +473,12 @@ impl JotView {
 		}
 		j.keep_typed(typed);
 		j.poll_plugins();
-		self.type_ahead(cx);
-		let j = &mut self.jot;
-		if j.close && j.may_close() {
-			window.remove_window();
+		if !j.frozen() {
+			j.close_left_lists();
 		}
+		self.type_ahead(cx);
+		self.close_if_asked(window, cx);
+		let j = &mut self.jot;
 
 		// the line count of a large file is done: replace the "still counting" message (unless something else is shown by now)
 		if let Some(msg) = j.loading.clone() {
@@ -421,6 +493,7 @@ impl JotView {
 		j.take_requests();
 		j.update_splash();
 		self.sync_bar();
+		self.open_external(window, cx);
 	}
 
 	// The command bar shows jot.cmd, whoever wrote it. The caret goes to its end while a command is typed; a message is
@@ -628,50 +701,45 @@ impl JotView {
 			return self.window_key(id, key, m, cx);
 		}
 		// these go first: they work everywhere, on any key, also while a program runs
-		if self.jot.chord_key(key, m) {
-			return true;
-		}
-		if self.panel_key(key, m) {
+		if self.jot.chord_key(key, m) || self.panel_key(key, m) {
 			return true;
 		}
 		if let Some(used) = self.terminal_key(key, m, cx) {
 			return used;
 		}
-		let j = &mut self.jot;
-		if editor::command(&m) && !m.alt {
-			match key {
-				"=" | "+" => { j.zoom(1.0); return true; }
-				"-" => { j.zoom(-1.0); return true; }
-				"0" => { j.font_px = 16.0; return true; }
-				_ => {}
-			}
-		}
-		// Ctrl+Tab / Ctrl+Shift+Tab: next / previous buffer
-		if key == "tab" && m.control {
-			if j.mode == Mode::Edit && j.panel.focused().is_some() {
-				j.panel.cycle(!m.shift);          // in the panel: next / previous terminal
-			} else if j.docs.len() > 1 {
-				j.set_mode(Mode::Edit);
-				j.buffer_step(if m.shift { -1 } else { 1 });
-			}
-			return true;
-		}
-		// F3 repeats the search (n), Shift+F3 reverses it (N)
-		if key == "f3" && window.is_none() && !m.control && !m.alt && !m.platform {
-			let typed = j.typed();
-			j.search_again(!m.shift);
-			j.keep_typed(typed);
-			return true;
-		}
-		// the shortcuts of :map (they win over the built-in ones)
-		if let Some((_, text)) = j.shortcut(key, m) && (window.is_none() || !changes_lines(&text)) {
-			j.apply_key(&text);
+		if self.jot.shortcut_key(key, m, window.is_some()) {
 			return true;
 		}
 		if let Some(id) = window {
 			return self.window_key(id, key, m, cx);
 		}
-		if j.mode == Mode::Command && !m.modified() && self.bar.completing() {
+		if self.jot.mode == Mode::Command && self.command_key(key, m, cx) {
+			return true;
+		}
+		let j = &mut self.jot;
+		if !m.modified() {
+			let in_list = j.mode == Mode::Edit && j.in_folder();
+			match key {
+				"escape" => { j.escape(); return true; }
+				"enter" if in_list => { j.open_entry(); return true; }
+				"backspace" | "-" if in_list => { j.folder_up(); return true; }
+				_ => {}
+			}
+		}
+		if self.clipboard_key(key, m, cx) {
+			return true;
+		}
+		let named = matches!(key, "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter" | "tab" | "backspace" | "delete");
+		if !named && !m.control && !m.platform {
+			return false;        // a character
+		}
+		self.send(Event::Key(key.to_owned(), m), cx);
+		true
+	}
+
+	// The keys that the command bar has for itself. False: it is one that edits its text, or Esc.
+	fn command_key(&mut self, key: &str, m: Modifiers, cx: &mut Context<Self>) -> bool {
+		if !m.modified() && self.bar.completing() {
 			match key {
 				"escape" => { self.bar.close_completion(); return true; }
 				"up" | "down" | "enter" | "tab" => { self.send(Event::Key(key.to_owned(), m), cx); return true; }
@@ -679,50 +747,33 @@ impl JotView {
 			}
 		}
 		let j = &mut self.jot;
-		if key == "escape" && !m.modified() {
-			j.escape();
-			return true;
+		let plain = !m.control && !m.alt && !m.platform;
+		match key {
+			"enter" => j.enter(),
+			"tab" if plain => self.complete(!m.shift),
+			// an answer to a question has no history
+			"up" | "down" if plain => if j.question().is_none() && j.recall(key == "up") {
+				j.cmd_edited();
+			},
+			_ => return false,
 		}
-		if j.mode == Mode::Edit && j.in_folder() && !m.modified() {
-			match key {
-				"enter" => { j.open_entry(); return true; }
-				"backspace" | "-" => { j.folder_up(); return true; }
-				_ => {}
-			}
-		}
-		if j.mode == Mode::Command {
-			let plain = !m.control && !m.alt && !m.platform;
-			match key {
-				"enter" => { j.enter(); return true; }
-				"up" | "down" if plain && j.question().is_some() => return true,
-				"tab" if plain => {
-					self.complete(!m.shift);
-					return true;
-				}
-				"up" | "down" if plain => {
-					if j.recall(key == "up") {
-						j.cmd_edited();
-					}
-					return true;
-				}
-				_ => {}
-			}
-		}
+		true
+	}
+
+	// copy, cut and paste, wherever the keyboard is
+	fn clipboard_key(&mut self, key: &str, m: Modifiers, cx: &mut Context<Self>) -> bool {
 		let cmd = editor::command(&m) && !m.alt;
-		let ev = match key {
-			"copy" => Event::Copy,
-			"cut" => Event::Cut,
-			"c" | "insert" if cmd => Event::Copy,
-			"x" if cmd => Event::Cut,
-			"delete" if m.shift && !cmd => Event::Cut,
+		match key {
+			"copy" => self.send(Event::Copy, cx),
+			"cut" => self.send(Event::Cut, cx),
+			"c" | "insert" if cmd => self.send(Event::Copy, cx),
+			"x" if cmd => self.send(Event::Cut, cx),
+			"delete" if m.shift && !cmd => self.send(Event::Cut, cx),
 			"v" if cmd => return self.paste(cx),
 			"paste" => return self.paste(cx),
 			"insert" if m.shift => return self.paste(cx),
-			"left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter" | "tab" | "backspace" | "delete" => Event::Key(key.to_owned(), m),
-			_ if m.control || m.platform => Event::Key(key.to_owned(), m),
-			_ => return false,        // a character
-		};
-		self.send(ev, cx);
+			_ => return false,
+		}
 		true
 	}
 
@@ -741,18 +792,9 @@ impl JotView {
 		let mut copied = None;
 		if self.jot.mode == Mode::Command {
 			self.sync_bar();
-			let ev = match ev {
-				Event::Paste(t) => Event::Paste(t.trim_end_matches(['\n', '\r']).replace("\r\n", " ").replace(['\n', '\r'], " ")),
-				ev => ev,
-			};
-			self.bar.handle_event(&ev, &mut copied);
+			self.bar.handle_event(&ev.in_one_line(), &mut copied);
 			let asked = self.bar.comp_request.take() == Some(true);        // Ctrl+Space
-			let text = self.bar.buf.slice_string(0, self.bar.buf.len_chars());
-			if std::mem::take(&mut self.bar.changed) {
-				self.jot.cmd = text;
-				self.jot.hist_pos = None;        // typing makes the text the user's own again
-				self.jot.cmd_edited();
-			}
+			self.bar_typed();
 			if asked {
 				self.complete(true);
 			}
@@ -772,6 +814,15 @@ impl JotView {
 		}
 	}
 
+	// the command is what the bar has now
+	fn bar_typed(&mut self) {
+		if std::mem::take(&mut self.bar.changed) {
+			self.jot.cmd = self.bar.buf.slice_string(0, self.bar.buf.len_chars());
+			self.jot.hist_pos = None;        // typing makes the text the user's own again
+			self.jot.cmd_edited();
+		}
+	}
+
 	// Tab in the command bar: the next one of the status bar, or the list of the text when a plugin wants that
 	fn complete(&mut self, forward: bool) {
 		self.jot.complete(forward);
@@ -779,19 +830,27 @@ impl JotView {
 		self.sync_bar();
 		self.bar.popup_colors = self.jot.theme.popup;
 		self.bar.open_texts(texts, head.chars().count());
-		if std::mem::take(&mut self.bar.changed) {
-			self.jot.cmd = self.bar.buf.slice_string(0, self.bar.buf.len_chars());
-			self.jot.hist_pos = None;
-			self.jot.cmd_edited();
-		}
+		self.bar_typed();
 	}
 
 	fn after_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.jot.take_requests();
-		if self.jot.close && self.jot.may_close() {
-			window.remove_window();
-		}
+		self.close_if_asked(window, cx);
 		cx.notify();
+	}
+
+	// `window` can be one of a plugin, outside of Jot
+	fn close_if_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		if !self.jot.close || !self.jot.may_close() {
+			return;
+		}
+		if window.window_handle() == self.main {
+			return window.remove_window();
+		}
+		let main = self.main;
+		cx.defer(move |cx| {
+			let _ = main.update(cx, |_, window, _| window.remove_window());     // an error: it is closed already
+		});
 	}
 
 	fn active(&mut self) -> &mut Editor {
@@ -807,6 +866,28 @@ impl JotView {
 	// the keyboard is for the text: not for the command bar, a terminal or a window of a plugin
 	fn typing_in_text(&self) -> bool {
 		self.jot.mode == Mode::Edit && self.jot.term().is_none() && self.jot.window_keyboard().is_none()
+	}
+
+	fn bar_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window) {
+		if self.jot.mode == Mode::Command {
+			self.bar.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
+		}
+	}
+
+	fn text_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window) {
+		let j = &mut self.jot;
+		j.focus_text();
+		if j.mode == Mode::Command {
+			j.inc_stay();                  // the click is on what the window shows now
+			j.set_mode(Mode::Edit);        // the keyboard goes where the click went
+		}
+		let caret = (j.ed.caret, j.ed.anchor);
+		j.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
+		// it selected a word, so the click was on a name and not on a scroll bar
+		if ev.click_count == 2 && j.in_folder() && j.ed.caret != j.ed.anchor {
+			j.open_entry();
+		}
+		self.moved(caret);
 	}
 }
 
@@ -832,7 +913,8 @@ impl Render for JotView {
 		let panel = self.jot.panel.is_visible().then(|| self.render_panel(bottom, status_h, text_h, cx));
 		let top = if self.jot.showtabs { status_h + 12.0 } else { 2.0 };
 		let beside = (top, bottom - self.panel_height(status_h, text_h) - 2.0);
-		let (windows, (left, right)) = self.render_windows(width, bottom, beside, (text_w, text_h), cx);
+		let (windows, (left, right)) = self.render_windows(width, bottom, beside, (text_w, text_h), window, cx);
+		cx.emit(external::Drawn);
 		let (j, view) = (&self.jot, cx.entity());
 		let t = &j.theme;
 		div().relative().size_full().flex().flex_col().bg(t.border).font(font).text_color(t.font).whitespace_nowrap()
@@ -863,6 +945,7 @@ impl Render for JotView {
 					.child(div().flex_1().min_w_0().h_full().child(TextArea { view: view.clone(), bar: true }))))
 			.children(windows)
 			.child(gpui::canvas(|_, _, _| (), move |_, _, window, cx| view.update(cx, |this, cx| paint_all(&mut this.bar.popup, window, cx))).absolute().size_full())
+			.children(self.render_drag((text_w, text_h), cx))
 			.children(j.frozen().then(|| div().absolute().inset_0().occlude()))      // no mouse either
 	}
 }
@@ -928,6 +1011,30 @@ fn paint_all(list: &mut Vec<Paint>, window: &mut Window, cx: &mut App) {
 	}
 }
 
+// a layout that is as large as what the element is in
+fn fill_parent(window: &mut Window, cx: &mut App) -> LayoutId {
+	let mut style = Style::default();
+	style.size = size(relative(1.0).into(), relative(1.0).into());
+	window.request_layout(style, [], cx)
+}
+
+// `f` gets what the mouse does, wherever it is
+fn on_mouse<E: gpui::MouseEvent>(view: &Entity<JotView>, window: &mut Window, f: impl Fn(&mut JotView, &E, &mut Window, &mut Context<JotView>) + 'static) {
+	let view = view.clone();
+	window.on_mouse_event(move |ev: &E, phase, window, cx| {
+		if phase == DispatchPhase::Bubble {
+			view.update(cx, |this, cx| f(this, ev, window, cx));
+		}
+	});
+}
+
+// how far the wheel goes, in pixels: right and down. Shift + wheel scrolls sideways
+fn wheel_delta(ev: &ScrollEvent, row_h: f32) -> (f32, f32) {
+	let d = ev.delta.pixel_delta(px(row_h));
+	let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+	if ev.modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) }
+}
+
 struct TextArea {
 	view: Entity<JotView>,
 	bar: bool,
@@ -946,9 +1053,7 @@ impl Element for TextArea {
 	}
 
 	fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
-		let mut style = Style::default();
-		style.size = size(relative(1.0).into(), relative(1.0).into());
-		(window.request_layout(style, [], cx), ())
+		(fill_parent(window, cx), ())
 	}
 
 	fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Self::PrepaintState {
@@ -976,86 +1081,37 @@ impl Element for TextArea {
 		if active || !bar {
 			window.set_cursor_style(CursorStyle::IBeam, hitbox);
 		}
-		window.with_content_mask(Some(ContentMask { bounds }), |window| {
-			paint_all(list, window, cx);
-		});
+		window.with_content_mask(Some(ContentMask { bounds }), |window| paint_all(list, window, cx));
 
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !hit.is_hovered(window) {
-				return;
-			}
-			view.update(cx, |this, cx| {
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &MouseDownEvent, window, cx| {
+			if ev.button == MouseButton::Left && hit.is_hovered(window) {
 				focus.focus(window, cx);
-				if bar {
-					if this.jot.mode == Mode::Command {
-						this.bar.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
-					}
-				} else {
-					this.jot.focus_text();
-					if this.jot.mode == Mode::Command {
-						this.jot.inc_stay();                  // the click is on what the window shows now
-						this.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
-					}
-					let caret = (this.jot.ed.caret, this.jot.ed.anchor);
-					this.jot.ed.mouse_down(ev.position, ev.click_count, ev.modifiers, window);
-					// it selected a word, so the click was on a name and not on a scroll bar
-					if ev.click_count == 2 && this.jot.in_folder() && this.jot.ed.caret != this.jot.ed.anchor {
-						this.jot.open_entry();
-					}
-					this.moved(caret);
-				}
+				if bar { this.bar_mouse_down(ev, window) } else { this.text_mouse_down(ev, window) }
 				this.after_input(window, cx);
-			});
-		});
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble {
-				return;
-			}
-			let (pressed, over) = (ev.pressed_button == Some(MouseButton::Left), hit.is_hovered(window));
-			view.update(cx, |this, cx| {
-				let ed = if bar { &mut this.bar } else { &mut this.jot.ed };
-				let mut redraw = ed.mouse_move(ev.position, pressed, window);
-				if !over && ed.hover_pos.take().is_some() {
-					redraw = true;
-				}
-				if redraw {
-					cx.notify();
-				}
-			});
-		});
-		let view = self.view.clone();
-		window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-			if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-				view.update(cx, |this, cx| {
-					if bar { this.bar.mouse_up() } else { this.jot.ed.mouse_up() }
-					cx.notify();
-				});
 			}
 		});
-		if bar {
-			return;
-		}
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble || !hit.should_handle_scroll(window) {
-				return;
-			}
-			view.update(cx, |this, cx| {
-				let j = &mut this.jot;
-				let d = ev.delta.pixel_delta(px((j.font_px * 1.2).round()));
-				let (mut dx, mut dy) = (f32::from(d.x), f32::from(d.y));
-				if editor::command(&ev.modifiers) {
-					j.wheel_zoom(dy);
-				} else {
-					if ev.modifiers.shift && dx == 0.0 {
-						(dx, dy) = (dy, 0.0);      // Shift + wheel scrolls sideways
-					}
-					j.ed.scroll_by(dx, dy);
-				}
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &MouseMoveEvent, window, cx| {
+			let ed = if bar { &mut this.bar } else { &mut this.jot.ed };
+			let moved = ed.mouse_move(ev.position, ev.pressed_button == Some(MouseButton::Left), window);
+			let left = !hit.is_hovered(window) && ed.hover_pos.take().is_some();
+			if moved || left {
 				cx.notify();
-			});
+			}
+		});
+		on_mouse(&self.view, window, move |this, ev: &MouseUpEvent, _, cx| {
+			if ev.button == MouseButton::Left {
+				if bar { this.bar.mouse_up() } else { this.jot.ed.mouse_up() }
+				cx.notify();
+			}
+		});
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &ScrollEvent, window, cx| {
+			if !bar && hit.should_handle_scroll(window) {
+				this.jot.text_wheel(ev);
+				cx.notify();
+			}
 		});
 	}
 }

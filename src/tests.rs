@@ -664,78 +664,93 @@ fn autosave_writes_a_changed_named_file() {
 	assert_eq!(fs::read_to_string(dir.join("new.txt")).unwrap(), "Atext");
 }
 
-#[test]
-fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
-	let dir = std::env::temp_dir().join("jot_outside_test");
+fn read_text(p: &Path) -> String {
+	fs::read_to_string(p).unwrap()
+}
+
+fn type_text(j: &mut Jot, t: &str) {
+	j.ed.buf.edit(0, 0, t, 0, t.len(), buffer::EditKind::Other);
+	j.dirty = true;
+}
+
+// f.txt is open, and only "x" is in it
+fn outside(name: &str) -> (Jot, PathBuf) {
+	let dir = std::env::temp_dir().join(name);
 	let _ = fs::remove_dir_all(&dir);
 	fs::create_dir_all(&dir).unwrap();
-	let (f, g) = (dir.join("f.txt"), dir.join("g.txt"));
-	let read = |p: &Path| fs::read_to_string(p).unwrap();
-	let edit = |j: &mut Jot, t: &str| {
-		j.ed.buf.edit(0, 0, t, 0, t.len(), buffer::EditKind::Other);
-		j.dirty = true;
-	};
-	fs::write(&f, "x\n").unwrap();
+	fs::write(dir.join("f.txt"), "x\n").unwrap();
 	let mut j = new_jot();
 	j.config_dir = dir.join("cfg");
 	j.work_dir = slash_path(&dir);
 	j.run(":e f.txt");
+	(j, dir)
+}
+
+#[test]
+fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
+	let (mut j, dir) = outside("jot_outside_test");
+	let (f, g) = (dir.join("f.txt"), dir.join("g.txt"));
 	for t in ["a", "b"] {                             // Jot's own saves are not outside changes
-		edit(&mut j, t);
+		type_text(&mut j, t);
 		j.run(":w");
 		assert!(!j.dirty, "{}", j.cmd);
 	}
-	assert_eq!(read(&f), "bax\n");
+	assert_eq!(read_text(&f), "bax\n");
 
 	// every way to save refuses, and leaves the file, the text and the buffer alone
 	fs::write(&f, "from outside\n").unwrap();
-	edit(&mut j, "c");
+	type_text(&mut j, "c");
 	j.autosave = Some(5);
 	for cmd in [":w", ":w f.txt", ":wq", ":wa", ":wqa", ":xa", "autosave"] {
 		j.cmd.clear();
 		if cmd == "autosave" { j.autosave_now(); j.poll_save(true) } else { j.run(cmd) }
 		assert!(j.cmd.starts_with("E: not saved, another program changed it") && j.cmd.ends_with("\"f.txt\""), "{cmd}: {}", j.cmd);
 		assert!(j.dirty && !j.close && j.docs.len() == 1, "{cmd}");
-		assert_eq!((read(&f).as_str(), j.ed.buf.slice_string(0, 99).as_str()), ("from outside\n", "cbax\n"), "{cmd}");
+		assert_eq!((read_text(&f).as_str(), j.ed.buf.slice_string(0, 99).as_str()), ("from outside\n", "cbax\n"), "{cmd}");
 	}
 	assert_eq!(j.autosave, Some(5), "autosave goes on for the other files");
 	j.run(":w g.txt");                                // a copy is fine, and does not count as saving f.txt
-	assert_eq!(read(&g), "cbax\n");
+	assert_eq!(read_text(&g), "cbax\n");
 	j.run(":w");
-	assert!(j.cmd.starts_with("E:") && read(&f) == "from outside\n");
+	assert!(j.cmd.starts_with("E:") && read_text(&f) == "from outside\n");
 	j.run(":w!");
-	assert!(!j.dirty && read(&f) == "cbax\n", "{}", j.cmd);
-	edit(&mut j, "d");
+	assert!(!j.dirty && read_text(&f) == "cbax\n", "{}", j.cmd);
+	type_text(&mut j, "d");
 	j.run(":w");                                      // and from then on it is an ordinary file again
-	assert_eq!(read(&f), "dcbax\n");
+	assert_eq!(read_text(&f), "dcbax\n");
 
 	// the other forced ones, and :e! which takes the version on disk
 	for cmd in [":wa!", ":e!"] {
 		fs::write(&f, "outside, once more\n").unwrap();
-		edit(&mut j, "e");
+		type_text(&mut j, "e");
 		j.run(cmd);
 		assert!(!j.dirty, "{cmd}: {}", j.cmd);
-		edit(&mut j, "f");
+		type_text(&mut j, "f");
 		j.run(":w");
 		assert!(!j.dirty, "{cmd}: {}", j.cmd);
 	}
-	assert_eq!(read(&f), "foutside, once more\n");
+	assert_eq!(read_text(&f), "foutside, once more\n");
 	fs::remove_file(&f).unwrap();                     // deleted: nothing to lose, it is written again
 	j.run(":w");
-	assert_eq!(read(&f), "foutside, once more\n");
+	assert_eq!(read_text(&f), "foutside, once more\n");
+}
 
+#[test]
+fn a_file_that_another_program_made_or_wrote_since_is_not_overwritten() {
+	let (mut j, dir) = outside("jot_outside_new_test");
+	let f = dir.join("f.txt");
 	// a new file that somebody else made first
 	j.run(":e new.txt");
-	edit(&mut j, "mine");
+	type_text(&mut j, "mine");
 	fs::write(dir.join("new.txt"), "theirs").unwrap();
 	j.run(":w");
-	assert!(j.cmd.starts_with("E:") && read(&dir.join("new.txt")) == "theirs", "{}", j.cmd);
+	assert!(j.cmd.starts_with("E:") && read_text(&dir.join("new.txt")) == "theirs", "{}", j.cmd);
 	j.run(":wq!");
-	assert!(j.docs.len() == 1 && read(&dir.join("new.txt")) == "mine", "{}", j.cmd);
+	assert!(j.docs.len() == 1 && read_text(&dir.join("new.txt")) == "mine", "{}", j.cmd);
 
 	// text recovered after a crash, when the file was written after the recovery file
 	j.swap = Some(SWAP_DEFAULT);
-	edit(&mut j, "lost ");
+	type_text(&mut j, "lost ");
 	j.swap_stale = true;
 	j.write_swap(); j.disk.wait();
 	std::thread::sleep(Duration::from_millis(50));
@@ -744,7 +759,7 @@ fn saving_never_overwrites_what_another_program_wrote_unless_forced() {
 	k.config_dir = dir.join("cfg");
 	k.run(":recover");
 	k.run(":w");
-	assert!(k.dirty && k.cmd.starts_with("E: not saved, another program") && read(&f) == "later", "{}", k.cmd);
+	assert!(k.dirty && k.cmd.starts_with("E: not saved, another program") && read_text(&f) == "later", "{}", k.cmd);
 }
 
 #[test]
@@ -807,7 +822,7 @@ fn pairs_are_parsed() {
 }
 
 #[test]
-fn the_language_server_follows_the_buffer_and_answers_the_commands() {
+fn the_language_server_follows_the_buffer() {
 	use serde_json::{json, Value};
 	let wake = Wake::default();
 	let mut j = new_jot();
@@ -842,6 +857,37 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	assert_eq!(j.cmd, "2:13 no\nemoji");
 	assert_eq!(j.ed.buf.line_col(j.ed.caret), (1, 12));
 
+	// :diag lists in the output buffer, which is not followed
+	j.run(":diag");
+	assert!(j.ed.buf.slice_string(0, 999).contains("a.rs:2:13: E no emoji"));
+	j.poll_lsp(&wake);
+	assert!(sent().iter().all(|m| m["method"] != "textDocument/didClose"));   // [No Name] was never opened; a.rs is parked, still open
+
+	// :lsp, and off: the servers are stopped and the problems go
+	j.run(":lsp");
+	assert!(j.cmd.contains("fake") || j.cmd.contains("followed") || j.cmd.contains("no language"), "{}", j.cmd);
+	j.run(":set nolsp");
+	j.poll_lsp(&wake);
+	assert!(j.docs.iter().flatten().all(|d| d.ed.diagnostics.is_empty()) && !j.docs.iter().flatten().any(|d| d.ed.buf.tracking()));
+	j.run(":def");
+	assert!(j.cmd.starts_with("E: lsp:"));
+	j.run(":lsp nonsense");
+	assert!(j.cmd.starts_with("E: Wrong argument"));
+}
+
+#[test]
+fn the_language_server_answers_the_commands() {
+	use serde_json::{json, Value};
+	let wake = Wake::default();
+	let mut j = new_jot();
+	let path = std::env::temp_dir().join("jot_lsp_answers").join("a.rs").to_string_lossy().replace('\\', "/");
+	let (out, input) = j.lsp.attach_fake("lsp rs fakels\n");
+	let sent = || -> Vec<Value> { out.try_iter().filter_map(|o| Some(serde_json::from_str(&o.body()?).unwrap())).filter(|m: &Value| m["method"] != "workspace/didChangeConfiguration").collect() };
+	j.filename = path.clone();
+	j.ed.load(Buffer::from_text("//fn main() {\n    let x = \u{1F600};\n}\n"));
+	j.poll_lsp(&wake);
+	j.ed.jump_to(j.ed.buf.idx_at(1, 12));
+
 	// :hover answers into the command bar
 	j.run(":hover");
 	let m = sent();
@@ -871,23 +917,6 @@ fn the_language_server_follows_the_buffer_and_answers_the_commands() {
 	assert_eq!(j.cmd, "formatted");
 	j.ed.buf.undo();
 	assert!(j.ed.buf.slice_string(0, 9).starts_with("//fn main"));
-
-	// :diag lists in the output buffer, which is not followed
-	j.run(":diag");
-	assert!(j.ed.buf.slice_string(0, 999).contains("a.rs:2:13: E no emoji"));
-	j.poll_lsp(&wake);
-	assert!(sent().iter().all(|m| m["method"] != "textDocument/didClose"));   // [No Name] was never opened; a.rs is parked, still open
-
-	// :lsp, and off: the servers are stopped and the problems go
-	j.run(":lsp");
-	assert!(j.cmd.contains("fake") || j.cmd.contains("followed") || j.cmd.contains("no language"), "{}", j.cmd);
-	j.run(":set nolsp");
-	j.poll_lsp(&wake);
-	assert!(j.docs.iter().flatten().all(|d| d.ed.diagnostics.is_empty()) && !j.docs.iter().flatten().any(|d| d.ed.buf.tracking()));
-	j.run(":def");
-	assert!(j.cmd.starts_with("E: lsp:"));
-	j.run(":lsp nonsense");
-	assert!(j.cmd.starts_with("E: Wrong argument"));
 }
 
 #[test]
@@ -1243,8 +1272,18 @@ fn a_rename_can_move_files_and_does_nothing_when_a_part_is_impossible() {
 	let _ = fs::remove_dir_all(dir);
 }
 
+// what a server may offer for the file `a`
+fn actions(a: &str) -> serde_json::Value {
+	serde_json::json!([
+		{"title": "with an edit", "kind": "quickfix", "edit": {"changes": {a: [{"range": range(0, 0, 0), "newText": "// 1\n"}]}}, "command": {"title": "c", "command": "then.this", "arguments": [7]}},
+		{"title": "not possible", "disabled": {"reason": "x"}},
+		{"title": "to be completed", "kind": "refactor.extract", "data": 5},
+		{"title": "only a command", "command": "do.it"},
+	])
+}
+
 #[test]
-fn code_actions_are_listed_picked_completed_and_run() {
+fn code_actions_are_listed_picked_and_completed() {
 	use serde_json::json;
 	use crate::editor::Event;
 	let wake = Wake::default();
@@ -1264,12 +1303,7 @@ fn code_actions_are_listed_picked_completed_and_run() {
 	let m = asked(&out, "textDocument/codeAction");
 	assert_eq!(m["params"]["context"]["diagnostics"], json!([near]));
 	assert_eq!(m["params"]["range"], range(1, 17, 17));
-	let list = json!([
-		{"title": "with an edit", "kind": "quickfix", "edit": {"changes": {a.clone(): [{"range": range(0, 0, 0), "newText": "// 1\n"}]}}, "command": {"title": "c", "command": "then.this", "arguments": [7]}},
-		{"title": "not possible", "disabled": {"reason": "x"}},
-		{"title": "to be completed", "kind": "refactor.extract", "data": 5},
-		{"title": "only a command", "command": "do.it"},
-	]);
+	let list = actions(&a);
 	input.send(json!({"id": m["id"], "result": list})).unwrap();
 	j.poll_lsp(&wake);
 	assert!(j.cmd.starts_with("code actions:"), "{}", j.cmd);
@@ -1281,11 +1315,14 @@ fn code_actions_are_listed_picked_completed_and_run() {
 	assert_eq!(methods, ["textDocument/didChange", "workspace/executeCommand"], "the command comes after the edit");
 	assert_eq!(sent[1]["params"], json!({"command": "then.this", "arguments": [7]}));
 
+	let offer = |j: &mut Jot, cmd: &str| {
+		j.run(cmd);
+		let m = asked(&out, "textDocument/codeAction");
+		input.send(json!({"id": m["id"], "result": list})).unwrap();
+		j.poll_lsp(&wake);
+	};
 	// the second one of the list: the server is asked for its edit
-	j.run(":ca");
-	let m = asked(&out, "textDocument/codeAction");
-	input.send(json!({"id": m["id"], "result": list})).unwrap();
-	j.poll_lsp(&wake);
+	offer(&mut j, ":ca");
 	key(&mut j, "down");
 	key(&mut j, "enter");
 	let m = asked(&out, "codeAction/resolve");
@@ -1298,11 +1335,26 @@ fn code_actions_are_listed_picked_completed_and_run() {
 	assert_eq!(j.cmd, "to be completed: 1 change in 1 file, :wa saves it");
 	j.run(":wa");
 	assert_eq!(fs::read_to_string(dir.join("new/n.rs")).unwrap(), "fn n() {}\n");
+	let _ = fs::remove_dir_all(dir);
+}
 
-	// only a command: the change comes as a request of the server, which hears that it was made
+#[test]
+fn a_code_action_can_be_only_a_command() {
+	use serde_json::json;
+	use crate::editor::Event;
+	let wake = Wake::default();
+	let (mut j, dir, out, input) = with_server("jot_actions_command");
+	let a = uri(&dir.join("a.rs"));
+	let key = |j: &mut Jot, k: &str| {
+		j.ed.handle_event(&Event::Key(k.to_owned(), Modifiers::default()), &mut None);
+		if let Some(i) = j.ed.picked.take() {
+			j.act(i);
+		}
+	};
+	// the change comes as a request of the server, which hears that it was made
 	j.run(":action");
 	let m = asked(&out, "textDocument/codeAction");
-	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	input.send(json!({"id": m["id"], "result": actions(&a)})).unwrap();
 	j.poll_lsp(&wake);
 	key(&mut j, "up");
 	key(&mut j, "enter");
@@ -1310,14 +1362,22 @@ fn code_actions_are_listed_picked_completed_and_run() {
 	assert_eq!(asked(&out, "workspace/executeCommand")["params"]["command"], "do.it");
 	input.send(json!({"id": "s1", "method": "workspace/applyEdit", "params": {"edit": {"changes": {a: [{"range": range(0, 3, 4), "newText": "2"}]}}}})).unwrap();
 	j.poll_lsp(&wake);
-	assert!(text(&j).starts_with("// 2\n"));
+	assert!(text(&j).starts_with("mod2b;"));
 	let answers: Vec<serde_json::Value> = out.try_iter().filter_map(|o| serde_json::from_str(&o.body()?).ok()).collect();
 	assert!(answers.iter().any(|m| m["id"] == "s1" && m["result"]["applied"] == true));
+	let _ = fs::remove_dir_all(dir);
+}
 
+#[test]
+fn a_list_of_code_actions_is_closed_by_any_other_key() {
+	use serde_json::json;
+	use crate::editor::Event;
+	let wake = Wake::default();
+	let (mut j, dir, out, input) = with_server("jot_actions_closed");
 	// any other key closes the list and does what it always does; none at all says so
 	j.run(":action");
 	let m = asked(&out, "textDocument/codeAction");
-	input.send(json!({"id": m["id"], "result": list})).unwrap();
+	input.send(json!({"id": m["id"], "result": actions(&uri(&dir.join("a.rs")))})).unwrap();
 	j.poll_lsp(&wake);
 	j.ed.handle_event(&Event::Text("x".to_owned()), &mut None);
 	assert!(!j.ed.close_completion());
@@ -1385,7 +1445,11 @@ fn files_keep_their_encoding_until_it_is_set() {
 	j.run(":set nobomb");
 	j.poll_save(true);
 	assert!(j.dirty);
+}
 
+#[test]
+fn a_wrong_encoding_or_line_ending_is_refused() {
+	let mut j = new_jot();
 	for wrong in ["fenc=latin9", "ff=mac", "ff="] {
 		j.run(&format!(":set {wrong}"));
 		assert!(j.cmd.starts_with("E: "), "{wrong}: {}", j.cmd);

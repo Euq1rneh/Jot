@@ -19,6 +19,17 @@ pub struct Grid {
 }
 
 impl Grid {
+	// the top left corner of a cell
+	fn at(&self, row: usize, col: usize) -> (f32, f32) {
+		(self.x + col as f32 * self.cell_w, self.y + row as f32 * self.cell_h)
+	}
+
+	// one run of text at that corner, and how wide it is; `force`: the width of every char
+	fn text(&self, (x, y): (f32, f32), text: &str, run: gpui::TextRun, font_px: f32, force: Option<Pixels>, window: &Window) -> (f32, Paint) {
+		let line = window.text_system().shape_line(text.to_owned().into(), px(font_px), &[run], force);
+		(f32::from(line.width()), Paint::Text(point(px(x), px(y)), line, px(self.cell_h)))
+	}
+
 	// (row, column, in the right half of the cell); outside the view it is the nearest cell
 	fn cell(&self, p: Point<Pixels>) -> (usize, usize, bool) {
 		let col = ((f32::from(p.x) - self.x) / self.cell_w).max(0.0);
@@ -199,6 +210,64 @@ impl JotView {
 		Some(t.key(key, mods(&m)))
 	}
 
+	fn terminal_mouse_down(&mut self, n: usize, b: u8, ev: &MouseDownEvent, grid: &Grid, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+		if self.jot.mode == Mode::Command {
+			self.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
+		}
+		self.jot.panel.go_to(n);
+		let Some(t) = self.jot.term() else { return };
+		let (row, col, right) = grid.cell(ev.position);
+		let (h, history) = (f32::from(bounds.size.height), t.history());
+		if b == 0 && ev.position.x > bounds.right() - px(BAR) && history.0 > 0 {
+			let (top, len) = thumb(h, t.size().rows as usize, history);
+			let on = f32::from(ev.position.y - bounds.top()) - top;
+			let grab = if (0.0..=len).contains(&on) { on } else { len / 2.0 };      // beside the thumb: it jumps there
+			self.held = Some(Held { pane: n, button: b, bar: Some(grab), to_program: false, cell: (row, col) });
+			self.drag_bar(f32::from(ev.position.y - bounds.top()), h);
+			return cx.notify();
+		}
+		let to_program = t.mouse(Mouse::Press(b), row, col, mods(&ev.modifiers));
+		if to_program || b == 0 {
+			if !to_program {
+				t.select_start(row, col, right, ev.click_count);
+			}
+			self.held = Some(Held { pane: n, button: b, bar: None, to_program, cell: (row, col) });
+		}
+		self.after_input(window, cx);
+	}
+
+	fn terminal_mouse_drag(&mut self, n: usize, at: Point<Pixels>, grid: &Grid, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+		let Some(held) = self.held.as_mut().filter(|h| h.pane == n) else { return };
+		if held.bar.is_some() {
+			self.drag_bar(f32::from(at.y - bounds.top()), f32::from(bounds.size.height));
+			return cx.notify();
+		}
+		let Some(t) = self.jot.panel.get(n).map(|p| &p.term) else { return };
+		let (row, col, right) = grid.cell(at);
+		if !held.to_program {
+			t.select_to(row, col, right);
+		} else if held.cell != (row, col) {
+			held.cell = (row, col);
+			t.mouse(Mouse::Drag(held.button), row, col, Mods::default());
+		}
+		cx.notify();
+	}
+
+	fn terminal_wheel(&mut self, n: usize, ev: &ScrollEvent, grid: &Grid) {
+		let dy = f32::from(ev.delta.pixel_delta(px(grid.cell_h)).y);
+		if editor::command(&ev.modifiers) {
+			return self.jot.wheel_zoom(dy);
+		}
+		let Some(t) = self.jot.panel.get(n).map(|p| &p.term) else { return };
+		self.wheel_rest += dy / grid.cell_h;      // a touchpad moves by less than a line at a time
+		let lines = self.wheel_rest.trunc();
+		self.wheel_rest -= lines;
+		let (row, col, _) = grid.cell(ev.position);
+		if lines != 0.0 {
+			t.wheel(lines as i32, row, col);
+		}
+	}
+
 	fn terminal_copy(&self, cx: &mut Context<Self>) -> bool {
 		if let Some(text) = self.jot.term().and_then(|t| t.selected_text()) {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -231,53 +300,52 @@ impl TerminalArea {
 		t.resize(term_size);
 		let Frame { rows, cursor, offset, history } = t.frame(&palette);
 		let color = |c: [u8; 3]| rgb(u32::from_be_bytes([0, c[0], c[1], c[2]]));
-		let at = |row: usize, col: usize| (grid.x + col as f32 * cell_w, grid.y + row as f32 * cell_h);
-
 		for (row, spans) in rows.iter().enumerate() {
 			for s in spans {
-				let (sx, sy) = at(row, s.col);
+				let (sx, sy) = grid.at(row, s.col);
 				if let Some(bg) = if s.selected { Some(j.theme.selection) } else { s.bg.map(color) } {
 					out.push(quad(sx, sy, s.cells as f32 * cell_w, cell_h, bg));
 				}
 			}
 			for s in spans.iter().filter(|s| s.underline || s.strike || !s.text.trim().is_empty()) {
-				let (sx, sy) = at(row, s.col);
-				let run = text_run(s, &font, color(s.fg));
 				// every char at its own cell, also when it comes from another font; a wide char is alone in its span
 				let force = (s.cells == s.text.chars().count()).then_some(px(cell_w));
-				let line = window.text_system().shape_line(s.text.clone().into(), px(j.font_px), &[run], force);
-				out.push(Paint::Text(point(px(sx), px(sy)), line, px(cell_h)));
+				out.push(grid.text(grid.at(row, s.col), &s.text, text_run(s, &font, color(s.fg)), j.font_px, force, window).1);
 			}
 		}
-
-		if let Some((row, col, shape)) = cursor {
-			let (cx, cy) = at(row, col);
-			let c = j.theme.caret;
-			let cell = Bounds::new(point(px(cx), px(cy)), size(px(cell_w), px(cell_h)));
-			if active {
-				j.ed.caret_bounds = cell;      // for input methods
-			}
-			match shape {
-				_ if !active => out.push(Paint::Quad(gpui::outline(cell, c.opacity(0.5), gpui::BorderStyle::Solid))),
-				CursorShape::Beam => out.push(quad(cx, cy, 2.0, cell_h, c)),
-				CursorShape::Underline => out.push(quad(cx, cy + cell_h - 2.0, cell_w, 2.0, c)),
-				_ => out.push(quad(cx, cy, cell_w, cell_h, c.opacity(0.5))),
-			}
-			if active && !j.ed.composing.is_empty() {
-				let mut run = crate::syntax::run(&font, j.ed.composing.len(), j.theme.font);
-				run.underline = Some(UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
-				let line = window.text_system().shape_line(j.ed.composing.clone().into(), px(j.font_px), &[run], None);
-				out.push(quad(cx, cy, f32::from(line.width()), cell_h, background));
-				out.push(Paint::Text(point(px(cx), px(cy)), line, px(cell_h)));
-			}
+		if let Some(cursor) = cursor {
+			draw_cursor(j, &grid, cursor, active, background, &font, window, &mut out);
 		}
-
 		if history > 0 {
 			let (top, len) = thumb(h, rows.len(), (history, offset));
 			let held = this.held.is_some_and(|h| h.pane == n && h.bar.is_some());
 			out.push(quad(x + w - BAR + 2.0, y + top, BAR - 4.0, len, j.theme.font.opacity(if held { 0.6 } else { 0.35 })));
 		}
 		(grid, out)
+	}
+}
+
+// The caret of the program, and at it what an input method is composing.
+fn draw_cursor(j: &mut Jot, grid: &Grid, (row, col, shape): (usize, usize, CursorShape), active: bool, background: Rgba, font: &gpui::Font, window: &Window, out: &mut Vec<Paint>) {
+	let (x, y) = grid.at(row, col);
+	let Grid { cell_w, cell_h, .. } = *grid;
+	let c = j.theme.caret;
+	let cell = Bounds::new(point(px(x), px(y)), size(px(cell_w), px(cell_h)));
+	if !active {
+		return out.push(Paint::Quad(gpui::outline(cell, c.opacity(0.5), gpui::BorderStyle::Solid)));
+	}
+	j.ed.caret_bounds = cell;      // for input methods
+	out.push(match shape {
+		CursorShape::Beam => quad(x, y, 2.0, cell_h, c),
+		CursorShape::Underline => quad(x, y + cell_h - 2.0, cell_w, 2.0, c),
+		_ => quad(x, y, cell_w, cell_h, c.opacity(0.5)),
+	});
+	if !j.ed.composing.is_empty() {
+		let mut run = crate::syntax::run(font, j.ed.composing.len(), j.theme.font);
+		run.underline = Some(UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
+		let (width, text) = grid.text((x, y), &j.ed.composing, run, j.font_px, None, window);
+		out.push(quad(x, y, width, cell_h, background));
+		out.push(text);
 	}
 }
 
@@ -311,9 +379,7 @@ impl Element for TerminalArea {
 	}
 
 	fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
-		let mut style = Style::default();
-		style.size = size(relative(1.0).into(), relative(1.0).into());
-		(window.request_layout(style, [], cx), ())
+		(fill_parent(window, cx), ())
 	}
 
 	fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Self::PrepaintState {
@@ -333,94 +399,32 @@ impl Element for TerminalArea {
 		window.set_cursor_style(CursorStyle::IBeam, hitbox);
 		window.with_content_mask(Some(ContentMask { bounds }), |window| paint_all(list, window, cx));
 
-		let grid = *grid;
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-			let Some(b) = button(ev.button).filter(|_| phase == DispatchPhase::Bubble && hit.is_hovered(window)) else { return };
-			view.update(cx, |this, cx| {
+		let (grid, hit) = (*grid, hitbox.clone());
+		on_mouse(&self.view, window, move |this, ev: &MouseDownEvent, window, cx| {
+			if let Some(b) = button(ev.button) && hit.is_hovered(window) {
 				focus.focus(window, cx);
-				if this.jot.mode == Mode::Command {
-					this.jot.set_mode(Mode::Edit);        // the keyboard goes where the click went
-				}
-				this.jot.panel.go_to(n);
-				let Some(t) = this.jot.term() else { return };
-				let (row, col, right) = grid.cell(ev.position);
-				let (h, history) = (f32::from(bounds.size.height), t.history());
-				if b == 0 && ev.position.x > bounds.right() - px(BAR) && history.0 > 0 {
-					let (top, len) = thumb(h, t.size().rows as usize, history);
-					let on = f32::from(ev.position.y - bounds.top()) - top;
-					let grab = if (0.0..=len).contains(&on) { on } else { len / 2.0 };      // beside the thumb: it jumps there
-					this.held = Some(Held { pane: n, button: b, bar: Some(grab), to_program: false, cell: (row, col) });
-					this.drag_bar(f32::from(ev.position.y - bounds.top()), h);
-					return cx.notify();
-				}
-				let to_program = t.mouse(Mouse::Press(b), row, col, mods(&ev.modifiers));
-				if to_program || b == 0 {
-					if !to_program {
-						t.select_start(row, col, right, ev.click_count);
-					}
-					this.held = Some(Held { pane: n, button: b, bar: None, to_program, cell: (row, col) });
-				}
-				this.after_input(window, cx);
-			});
-		});
-		let view = self.view.clone();
-		window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-			if phase != DispatchPhase::Bubble || ev.pressed_button.is_none() {
-				return;
+				this.terminal_mouse_down(n, b, ev, &grid, bounds, window, cx);
 			}
-			view.update(cx, |this, cx| {
-				if this.held.is_some_and(|h| h.pane == n && h.bar.is_some()) {
-					this.drag_bar(f32::from(ev.position.y - bounds.top()), f32::from(bounds.size.height));
-					return cx.notify();
-				}
-				let Some(held) = this.held.as_mut().filter(|h| h.pane == n) else { return };
-				let Some(t) = this.jot.panel.get(n).map(|p| &p.term) else { return };
-				let (row, col, right) = grid.cell(ev.position);
-				if !held.to_program {
-					t.select_to(row, col, right);
-				} else if held.cell != (row, col) {
-					held.cell = (row, col);
-					t.mouse(Mouse::Drag(held.button), row, col, Mods::default());
-				}
-				cx.notify();
-			});
 		});
-		let view = self.view.clone();
-		window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-			if phase != DispatchPhase::Bubble {
-				return;
+		on_mouse(&self.view, window, move |this, ev: &MouseMoveEvent, _, cx| {
+			if ev.pressed_button.is_some() {
+				this.terminal_mouse_drag(n, ev.position, &grid, bounds, cx);
 			}
-			view.update(cx, |this, cx| {
-				let Some(held) = this.held.filter(|h| h.pane == n && Some(h.button) == button(ev.button)) else { return };
-				this.held = None;
-				if let Some(t) = this.jot.panel.get(n).map(|p| &p.term).filter(|_| held.to_program) {
-					let (row, col, _) = grid.cell(ev.position);
-					t.mouse(Mouse::Release(held.button), row, col, Mods::default());
-				}
-				cx.notify();
-			});
 		});
-		let (view, hit) = (self.view.clone(), hitbox.clone());
-		window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-			if phase != DispatchPhase::Bubble || !hit.should_handle_scroll(window) {
-				return;
+		on_mouse(&self.view, window, move |this, ev: &MouseUpEvent, _, cx| {
+			let Some(held) = this.held.take_if(|h| h.pane == n && Some(h.button) == button(ev.button)) else { return };
+			if held.to_program && let Some(p) = this.jot.panel.get(n) {
+				let (row, col, _) = grid.cell(ev.position);
+				p.term.mouse(Mouse::Release(held.button), row, col, Mods::default());
 			}
-			view.update(cx, |this, cx| {
-				let dy = f32::from(ev.delta.pixel_delta(px(grid.cell_h)).y);
-				if editor::command(&ev.modifiers) {
-					this.jot.wheel_zoom(dy);
-				} else if let Some(t) = this.jot.panel.get(n).map(|p| &p.term) {
-					this.wheel_rest += dy / grid.cell_h;      // a touchpad moves by less than a line at a time
-					let lines = this.wheel_rest.trunc();
-					this.wheel_rest -= lines;
-					let (row, col, _) = grid.cell(ev.position);
-					if lines != 0.0 {
-						t.wheel(lines as i32, row, col);
-					}
-				}
+			cx.notify();
+		});
+		let hit = hitbox.clone();
+		on_mouse(&self.view, window, move |this, ev: &ScrollEvent, window, cx| {
+			if hit.should_handle_scroll(window) {
+				this.terminal_wheel(n, ev, &grid);
 				cx.notify();
-			});
+			}
 		});
 	}
 }

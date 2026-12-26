@@ -37,15 +37,18 @@ fn text(j: &Jot) -> String {
 	j.ed.buf.slice_string(0, 9999)
 }
 
+// the names that a function of main.rs has a match arm for
+fn names_in(function: &str) -> Vec<String> {
+	let source = include_str!("../main.rs").replace("\r\n", "\n");
+	let code = source.split(&format!("\tfn {function}(")).nth(1).unwrap().split("\n\t}\n").next().unwrap();
+	let patterns = code.lines().filter(|l| l.starts_with("\t\t\t\"")).map(|l| l.split(" => ").next().unwrap().split(" if ").next().unwrap());
+	patterns.flat_map(|p| p.split('"').skip(1).step_by(2)).map(str::to_owned).collect()
+}
+
 #[test]
 fn built_in_names_are_the_ones_that_run_knows() {
-	let source = include_str!("../main.rs").replace("\r\n", "\n");
-	let arms = source.split("\t\t\t_ if self.plugins.has_command").next().unwrap().rsplit("\t\tmatch name {\n").next().unwrap();
-	let mut names: Vec<&str> = vec!["mode"];
-	for l in arms.lines().filter(|l| l.starts_with("\t\t\t\"")) {
-		let pattern = l.split(" => ").next().unwrap().split(" if ").next().unwrap();
-		names.extend(pattern.split('"').skip(1).step_by(2).filter(|n| !n.ends_with('!')));
-	}
+	let mut names = [vec!["mode".to_owned()], names_in("run_command"), names_in("lsp_command")].concat();
+	names.retain(|n| !n.ends_with('!'));
 	names.sort();
 	names.dedup();
 	let mut list = BUILT_IN.to_vec();
@@ -260,10 +263,9 @@ fn options_and_colors_can_be_read() {
 		assert_eq!(get(&format!(":get {name}")), want, "{set}");
 	}
 	// every name that :set knows
-	let source = include_str!("../main.rs").replace("\r\n", "\n");
-	let set = source.split("\tfn set(&mut self, arg : &str) {").nth(1).unwrap().split("\n\t}\n").next().unwrap();
-	let names: Vec<&str> = set.lines().filter(|l| l.starts_with("\t\t\t\"")).flat_map(|l| l.split(" => ").next().unwrap().split('"').skip(1).step_by(2)).filter(|n| !n.ends_with('?')).collect();
-	let names: Vec<&str> = names.iter().copied().filter(|n| !n.strip_prefix("no").is_some_and(|m| names.contains(&m)) && *n != "font").collect();
+	let mut names = [names_in("flag"), names_in("set_option")].concat();
+	names.retain(|n| !n.starts_with("no") || n == "number");
+	names.retain(|n| n != "font");
 	assert!(names.len() > 30);
 	assert_eq!(get(&format!(":same {}", names.join(" "))), "same");
 	assert_eq!(get(":get nope"), "E: settings.lua:1: there is no option 'nope'");
@@ -359,29 +361,30 @@ fn undo(j: &mut Jot) {
 	j.ed.changed = false;
 }
 
+const BUF_COMMANDS: &[(&str, &str)] = &[
+	("read", "assert(b.path == nil and b:count() == 4)
+		assert(b:line(2) == 'Čaj a' and b:line(4) == '' and b:line(5) == nil)
+		assert(table.concat(b:lines(), '|') == 'c|Čaj a|b|' and table.concat(b:lines(2, 99), '|') == 'Čaj a|b|' and #b:lines(3, 2) == 0)
+		assert(b:text() == 'c\\nČaj a\\nb\\n' and b:text(1, 2, 2, 3) == '\\nČ' and b:text(2, 1, 2, 2) == '')      -- column 2 is inside of the Č
+		b:go(2, 3) local l, c = b:caret() assert(l == 2 and c == 3 and b:selection() == nil)
+		b:go(99, 99) l, c = b:caret() assert(l == 4 and c == 1)"),
+	("insert", "b:go(2, 3) b:insert('X\\nY')"),
+	("replace", "b:replace(1, 1, 2, 3, 'Z')"),
+	("sort", "local l1, c1, l2, c2 = b:selection() if c2 == 1 then l2 = l2 - 1 end
+		local lines = b:lines(l1, l2) table.sort(lines) b:set_lines(l1, l2, lines)"),
+	("add", "b:set_lines(1, 0, { 'top' }) b:set_lines(6, 5, { 'end', 'x' })"),
+	("del", "b:set_lines(1, 1, {}) b:set_lines(2, 3, {})"),
+	("all", "b:set_lines(1, b:count(), {})"),
+	("bad1", "b:replace(9, 1, 9, 1, 'x')"),
+	("bad2", "b:line(0)"),
+	("bad3", "b.line(1)"),
+	("bad4", "b:replace(2, 1, 1, 1, 'x')"),
+];
+
 #[test]
 fn a_plugin_reads_and_edits_the_text() {
 	let mut j = jot_go("text", "", &[]);
-	let pieces = [
-		("read", "assert(b.path == nil and b:count() == 4)
-			assert(b:line(2) == 'Čaj a' and b:line(4) == '' and b:line(5) == nil)
-			assert(table.concat(b:lines(), '|') == 'c|Čaj a|b|' and table.concat(b:lines(2, 99), '|') == 'Čaj a|b|' and #b:lines(3, 2) == 0)
-			assert(b:text() == 'c\\nČaj a\\nb\\n' and b:text(1, 2, 2, 3) == '\\nČ' and b:text(2, 1, 2, 2) == '')      -- column 2 is inside of the Č
-			b:go(2, 3) local l, c = b:caret() assert(l == 2 and c == 3 and b:selection() == nil)
-			b:go(99, 99) l, c = b:caret() assert(l == 4 and c == 1)"),
-		("insert", "b:go(2, 3) b:insert('X\\nY')"),
-		("replace", "b:replace(1, 1, 2, 3, 'Z')"),
-		("sort", "local l1, c1, l2, c2 = b:selection() if c2 == 1 then l2 = l2 - 1 end
-			local lines = b:lines(l1, l2) table.sort(lines) b:set_lines(l1, l2, lines)"),
-		("add", "b:set_lines(1, 0, { 'top' }) b:set_lines(6, 5, { 'end', 'x' })"),
-		("del", "b:set_lines(1, 1, {}) b:set_lines(2, 3, {})"),
-		("all", "b:set_lines(1, b:count(), {})"),
-		("bad1", "b:replace(9, 1, 9, 1, 'x')"),
-		("bad2", "b:line(0)"),
-		("bad3", "b.line(1)"),
-		("bad4", "b:replace(2, 1, 1, 1, 'x')"),
-	];
-	let code: String = pieces.iter().map(|(n, c)| format!("jot.command('{n}', function() local b = jot.buf() {} end)\n", c.replace('\n', " ").replace("-- column 2 is inside of the Č", ""))).collect();
+	let code: String = BUF_COMMANDS.iter().map(|(n, c)| format!("jot.command('{n}', function() local b = jot.buf() {} end)\n", c.replace('\n', " ").replace("-- column 2 is inside of the Č", ""))).collect();
 	fs::write(j.config_dir.join("plugins/a/init.lua"), code).unwrap();
 	j.run(":plugin reload a");
 	assert_eq!(j.cmd, "a is loaded again");
@@ -808,22 +811,23 @@ fn the_links_of_the_help_pages_work() {
 }
 
 // `sort` stands for a formatter
+const PRESAVE: &str = "local function format(wait, program) return function(buf)\n\
+	if not buf.path:find('%.srt$') then return end\n\
+	local r = jot.run(program or { 'sort' }, { stdin = buf:text(), wait = wait })\n\
+	if r.code ~= 0 then error('no: ' .. r.err, 0) end\n\
+	buf:replace(1, 1, buf:count(), #buf:line(buf:count()) + 1, r.out)\n\
+	end end\n\
+	jot.on('presave', format(true))\n\
+	jot.on('presave', function(buf) if buf.path:find('bad') then format(true, { 'sh', '-c', 'echo broken >&2; exit 1' })(buf) end if buf.path:find('slow') then jot.run({ 'sleep', '60' }, { wait = true }) end end)\n\
+	jot.on('presave', function(buf) jot.sleep(0) said = (said or '') .. 'late' end)\n\
+	jot.on('save', function(buf) said = (said or '') .. buf:line(1) .. ' ' end)\n\
+	jot.command('said', function() jot.print(said) said = nil end)\n\
+	jot.command('both', function() jot.cmd('w') jot.print(jot.read(jot.buf().path)) end)";
+
 #[test]
-#[cfg(unix)]
 fn a_plugin_changes_the_text_before_a_save() {
 	let mut j = jot_with("presave", "jot.plugin('a')", &[
-		("plugins/a/init.lua", "local function format(wait, program) return function(buf)\n\
-			if not buf.path:find('%.srt$') then return end\n\
-			local r = jot.run(program or { 'sort' }, { stdin = buf:text(), wait = wait })\n\
-			if r.code ~= 0 then error('no: ' .. r.err, 0) end\n\
-			buf:replace(1, 1, buf:count(), #buf:line(buf:count()) + 1, r.out)\n\
-			end end\n\
-			jot.on('presave', format(true))\n\
-			jot.on('presave', function(buf) if buf.path:find('bad') then format(true, { 'sh', '-c', 'echo broken >&2; exit 1' })(buf) end if buf.path:find('slow') then jot.run({ 'sleep', '60' }, { wait = true }) end end)\n\
-			jot.on('presave', function(buf) jot.sleep(0) said = (said or '') .. 'late' end)\n\
-			jot.on('save', function(buf) said = (said or '') .. buf:line(1) .. ' ' end)\n\
-			jot.command('said', function() jot.print(said) said = nil end)\n\
-			jot.command('both', function() jot.cmd('w') jot.print(jot.read(jot.buf().path)) end)"),
+		("plugins/a/init.lua", PRESAVE),
 		("one.srt", "b\na\n"), ("two.srt", "d\nc\n"), ("bad.srt", "f\ne\n"), ("slow.srt", "h\ng\n"), ("plain.txt", "z\ny\n"),
 	]);
 	let read = |j: &Jot, name: &str| fs::read_to_string(j.config_dir.join(name)).unwrap();

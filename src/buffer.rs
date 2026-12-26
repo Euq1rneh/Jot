@@ -842,78 +842,42 @@ impl Buffer {
 
 	// `find` that gives up (returning None) as soon as `stop` is set
 	pub fn find_until(&self, re: &Regex, caret: usize, forward: bool, stop: &AtomicBool) -> Option<(usize, usize, bool)> {
-		let stopped = || stop.load(Ordering::Relaxed);
 		let caret = self.normalize(caret);
-		let (caret_line, caret_col) = self.line_col(caret);
-		let caret_start = self.line_to_char(caret_line);
-		let span = |base: usize, text: &str, m: regex::Match<'_>| (self.to_idx(base, text, m.start()), self.to_idx(base, text, m.end()));
+		let (line, col) = self.line_col(caret);
+		let start = self.line_to_char(line);
+		let span = |base: usize, text: &str, m: regex::Match<'_>, wrapped| Some((self.to_idx(base, text, m.start()), self.to_idx(base, text, m.end()), wrapped));
 
 		if forward {
 			// start after the char under the caret, or we would find the match we are on
 			let (line, col) = self.line_col(self.next_idx(caret));
-			for (i, (base, text)) in self.lines_from(line).enumerate() {
-				if stopped() {
-					return None;
-				}
-				let found = if i == 0 {
-					let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
-					re.find_at(&text, byte)
-				} else {
-					re.find(&text)
-				};
-				if let Some(m) = found {
-					let (s, e) = span(base, &text, m);
-					return Some((s, e, false));
-				}
-			}
+			let ahead = self.lines_from(line).enumerate().map(|(i, l)| (l, if i == 0 { col } else { 0 }, false));
 			// wrapscan: from the top down to the caret line
-			for (base, text) in self.lines_from(0) {
-				if stopped() {
+			let round = self.lines_from(0).take_while(|l| l.0 <= start).map(|l| (l, 0, true));
+			for ((base, text), from, wrapped) in ahead.chain(round) {
+				if stop.load(Ordering::Relaxed) {
 					return None;
 				}
-				if base > caret_start {
-					break;
-				}
-				if let Some(m) = re.find(&text) {
-					let (s, e) = span(base, &text, m);
-					return Some((s, e, true));
+				let byte = text.char_indices().nth(from).map_or(text.len(), |(b, _)| b);
+				if let Some(m) = re.find_at(&text, byte) {
+					return span(base, &text, m, wrapped);
 				}
 			}
 			return None;
 		}
 
 		// backward: the last match starting before the caret
-		let last_in = |base: usize, text: &str, limit: Option<usize>| -> Option<(usize, usize)> {
-			let mut best = None;
-			for m in re.find_iter(text) {
-				if limit.is_some_and(|l| text[..m.start()].chars().count() >= l) {
-					break;
-				}
-				best = Some(span(base, text, m));
-			}
-			best
-		};
-
-		if let Some((s, e)) = last_in(caret_start, &self.line_text(caret_line), Some(caret_col)) {
-			return Some((s, e, false));
+		let text = self.line_text(line);
+		if let Some(m) = re.find_iter(&text).take_while(|m| text[..m.start()].chars().count() < col).last() {
+			return span(start, &text, m, false);
 		}
-		for (base, text) in self.rev_lines(caret_line) {
-			if stopped() {
+		let back = self.rev_lines(line).map(|l| (l, false));
+		let round = self.rev_lines(usize::MAX).take_while(|l| l.0 >= start).map(|l| (l, true));
+		for ((base, text), wrapped) in back.chain(round) {
+			if stop.load(Ordering::Relaxed) {
 				return None;
 			}
-			if let Some((s, e)) = last_in(base, &text, None) {
-				return Some((s, e, false));
-			}
-		}
-		for (base, text) in self.rev_lines(usize::MAX) {
-			if stopped() {
-				return None;
-			}
-			if base < caret_start {
-				break;
-			}
-			if let Some((s, e)) = last_in(base, &text, None) {
-				return Some((s, e, true));
+			if let Some(m) = re.find_iter(&text).last() {
+				return span(base, &text, m, wrapped);
 			}
 		}
 		None
