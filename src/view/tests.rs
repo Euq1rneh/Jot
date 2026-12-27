@@ -1477,6 +1477,86 @@ fn the_menu_of_the_tutor_works(cx: &mut TestAppContext) {
 	assert_eq!((text(&view, cx).as_str(), windows(&view, cx).len()), ("bananacherry", 0));
 }
 
+// the example of the tutor
+#[gpui::test]
+fn the_slider_of_the_tutor_follows_the_mouse(cx: &mut TestAppContext) {
+	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let start = tutor.find("\tjot.command(\"slider\"").unwrap();
+	let end = start + tutor[start..].find("\n\tend)\n").unwrap() + 6;
+	let j = jot_with_plugin("jot_slider_tutor", &tutor[start..end], &[]);
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":slider");
+	let id = windows(&view, cx)[0].0;
+	let p = in_window(&view, cx, id, 0.0);
+	let filled = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| {
+		let colors = &v.jot.plugins.windows.list[0].ed.colors;
+		assert!(colors.len() == 1 && colors[0].4);
+		colors[0].2
+	});
+	cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::none());
+	let first = filled(cx);
+	cx.simulate_mouse_move(point(p.x + px(60.0), p.y), MouseButton::Left, Modifiers::none());
+	assert!(filled(cx) > first && filled(cx) < 20, "{}", filled(cx));
+	// far beside and below the window it stays at the nearest place
+	cx.simulate_mouse_move(point(p.x + px(900.0), p.y + px(200.0)), MouseButton::Left, Modifiers::none());
+	assert_eq!(filled(cx), 20);
+	cx.simulate_mouse_move(point(px(1.0), px(1.0)), MouseButton::Left, Modifiers::none());
+	assert_eq!(filled(cx), 1);
+	cx.simulate_mouse_up(point(px(1.0), px(1.0)), MouseButton::Left, Modifiers::none());
+	cx.simulate_mouse_move(point(p.x + px(60.0), p.y), None, Modifiers::none());
+	assert_eq!(filled(cx), 1);
+}
+
+const DRAGS: &str = "
+		jot.command('drags', function()
+			local w = jot.window({ cols = 10, rows = 4, gap = 1 })
+			local v = jot.window({ x = 1, y = 1, cols = 5, rows = 1 })
+			w:set({ 'Čabcdefgh', 'two' })
+			w:color(1, 1, 2, nil, 'link')
+			w:color(1, 3, 3, 'keyword', '#ff0000')
+			w:put(2, 1, 't', nil, 'link')
+			local said = {}
+			while true do
+				local ev = jot.wait(w, v)
+				assert(ev.window == w)
+				if ev.key then break end
+				for _, k in ipairs({ 'click', 'drag', 'release', 'hover' }) do
+					if ev[k] then said[#said + 1] = k .. ' ' .. ev.line end
+				end
+			end
+			jot.copy(table.concat(said, ', '))
+		end)
+		jot.command('bad', function() jot.window({}):put(1, 1, 'x', nil, 'nocolor') end)
+		jot.command('bad2', function() jot.window({}):color(1, 1, 1, 'keyword', 'nocolor') end)
+		jot.command('bad3', function() jot.window({}):color(1, 1, 1) end)
+		jot.command('bad4', function() jot.copy() end)";
+
+#[gpui::test]
+fn a_plugin_follows_a_drag_paints_behind_text_and_copies(cx: &mut TestAppContext) {
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_window_drags", DRAGS, &[]));
+	run(&view, cx, ":drags");
+	let id = windows(&view, cx)[0].0;
+	view.read_with(cx, |v, _| {
+		let c: Vec<_> = v.jot.plugins.windows.list[0].ed.colors.iter().map(|c| (c.0, c.1, c.2, c.4)).collect();
+		assert_eq!(c, [(0, 0, 2, true), (0, 2, 3, false), (0, 2, 3, true), (2, 0, 1, true)]);
+	});
+	let at = |cx: &mut VisualTestContext, row: f32| in_window(&view, cx, id, row);
+	let (p, gap, two) = (at(cx, 0.0), at(cx, 1.0), at(cx, 2.0));
+	cx.simulate_click(p, Modifiers::none());
+	cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::none());
+	for to in [point(p.x + px(1.0), p.y), gap, two, point(two.x + px(1.0), two.y)] {             // the first and the last are no other place
+		cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+	}
+	cx.simulate_mouse_move(p, None, Modifiers::none());                                          // the button came up outside of Jot
+	cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::none());
+	cx.simulate_keystrokes("x");
+	assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("click 1, click 1, drag 1, drag 2, release 2"));
+	for (c, want) in [("bad", "'nocolor' is not a color"), ("bad2", "'nocolor' is not a color"), ("bad3", "usage: w:color"), ("bad4", "usage: jot.copy")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+}
+
 #[gpui::test]
 fn the_pick_plugin_finds_a_file(cx: &mut TestAppContext) {
 	let Ok(pick) = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pick/init.lua")) else { return };
@@ -1777,6 +1857,114 @@ fn a_click_chooses_the_box_to_type_in(cx: &mut TestAppContext) {
 	assert_eq!(texts(cx), ["sum", "a\nbc"]);
 	cx.simulate_keystrokes("escape");
 	assert_eq!((cmd(&view, cx).as_str(), text(&view, cx).as_str()), ("gave up", ""));
+}
+
+// a line for a folder, a box for words and a line without `complete`, in the lower left corner of Jot
+const COMPLETES: &str = "
+	jot.command('fill', function(how)
+		local back = how == 'out' and jot.window({ external = true, cols = 20, rows = 9 }) or jot.window({ cols = 60, rows = 12, x = 1, y = 99 })
+		local path = jot.window({ parent = back, x = 1, y = 1, cols = 40, input = '', complete = 'dir', popup = true })
+		local box = jot.window({ parent = back, x = 1, y = 4, cols = 40, rows = 2, input = 'x\\n', multiline = true, complete = function(word, line)
+			asked = word .. '|' .. line
+			if word == 'bad' then error('no words') end
+			return { 'red', 'Rose', 'blue' }
+		end })
+		local plain = jot.window({ parent = back, x = 1, y = 8, cols = 40, input = '' })
+		local said = {}
+		while true do
+			local ev = jot.wait(path, box, plain)
+			if ev.key or ev.text then said[#said + 1] = ev.key or '=' .. ev.text end
+			if ev.key == 'tab' then (ev.window == path and box or plain):focus() end
+			if ev.key == 'f2' then path:set('other') end
+			if ev.key == 'escape' then break end
+		end
+		jot.print(table.concat(said, ' '), asked)
+	end)
+	jot.command('wrong1', function() jot.window({ input = '', complete = 'x' }) end)
+	jot.command('wrong2', function() jot.window({ complete = 'dir' }) end)";
+
+fn listing(view: &Entity<JotView>, cx: &mut VisualTestContext) -> bool {
+	view.read_with(cx, |v, _| v.jot.plugins.windows.list.iter().any(|w| w.ed.completing()))
+}
+
+#[gpui::test]
+fn the_list_completes_what_is_typed_in_a_window(cx: &mut TestAppContext) {
+	let files = [("dir/one/a", ""), ("dir/Only/a", ""), ("dir/on.txt", ""), ("dir/two/a", "")];
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_window_complete", COMPLETES, &files));
+	run(&view, cx, ":fill");
+	let texts = |cx: &mut VisualTestContext| windows(&view, cx)[1..].iter().map(|w| w.1.clone()).collect::<Vec<_>>();
+	// the only one is filled in at once, and the list has folders only
+	cx.simulate_input("di");
+	cx.simulate_keystrokes("ctrl-space");
+	assert_eq!((texts(cx)[0].as_str(), listing(&view, cx)), ("dir/", false));
+	cx.simulate_input("O");
+	cx.simulate_keystrokes("ctrl-space");
+	assert!(listing(&view, cx));
+	cx.simulate_keystrokes("down up down enter");
+	assert_eq!((texts(cx)[0].as_str(), listing(&view, cx)), ("dir/Only/", false));
+	// Esc is first for the list, w:set closes it, and Tab goes to the next window only without it
+	cx.simulate_keystrokes("ctrl-a");
+	cx.simulate_input("dir/");
+	cx.simulate_keystrokes("ctrl-space escape ctrl-space");
+	assert!(listing(&view, cx));
+	cx.simulate_keystrokes("f2");
+	assert_eq!((texts(cx)[0].as_str(), listing(&view, cx)), ("other", false));
+	cx.simulate_keystrokes("ctrl-a");
+	cx.simulate_input("dir/t");
+	cx.simulate_keystrokes("ctrl-space tab");
+	assert_eq!(texts(cx)[0], "dir/two/");
+	// in a box it is the last word in front of the caret
+	cx.simulate_input("a r z");
+	cx.simulate_keystrokes("left left ctrl-space");
+	assert!(listing(&view, cx));
+	cx.simulate_input("o");
+	cx.simulate_keystrokes("tab");
+	assert_eq!((texts(cx)[1].as_str(), listing(&view, cx)), ("x\na Rose z", false));
+	// without `complete` the key is the plugin's
+	cx.simulate_keystrokes("tab ctrl-space escape");
+	assert_eq!(cmd(&view, cx), "=d =di =dir/ =dir/O =dir/Only/ =d =di =dir =dir/ f2 =d =di =dir =dir/ =dir/t =dir/two/ tab =x\na =x\na  =x\na r =x\na r  =x\na r z =x\na ro z =x\na Rose z tab ctrl+space escape r|a r");
+	for (c, want) in [("wrong1", "where complete is"), ("wrong2", "complete is for a window to type in")] {
+		run(&view, cx, &format!(":{c}"));
+		assert!(cmd(&view, cx).contains(want), "{}", cmd(&view, cx));
+	}
+}
+
+#[gpui::test]
+fn the_list_works_in_a_window_outside_of_jot_and_an_error_is_shown(cx: &mut TestAppContext) {
+	let files = [("one/a", ""), ("two/a", "")];
+	let (view, cx) = open_test(cx, jot_with_plugin("jot_window_complete_place", COMPLETES, &files));
+	run(&view, cx, ":fill");
+	cx.simulate_keystrokes("ctrl-space");
+	assert!(listing(&view, cx), "with nothing typed all of them are in it");
+	cx.simulate_keystrokes("escape tab");
+	cx.simulate_input("bad");
+	cx.simulate_keystrokes("ctrl-space");
+	assert!(cmd(&view, cx).contains("no words") && !listing(&view, cx), "{}", cmd(&view, cx));
+	cx.simulate_keystrokes("shift-escape");
+	assert!(windows(&view, cx).is_empty());
+	// in a window outside of Jot
+	run(&view, cx, ":fill out");
+	let mut other = VisualTestContext::from_window(outside(cx)[0].into(), cx);
+	other.update(|window, _| window.activate_window());
+	other.run_until_parked();
+	other.simulate_input("t");
+	other.simulate_keystrokes("ctrl-space");
+	assert_eq!(windows(&view, cx)[1].1, "two/");
+}
+
+// the example of the tutor
+#[gpui::test]
+fn the_folder_window_of_the_tutor_works(cx: &mut TestAppContext) {
+	let tutor = include_str!("../tutor.txt").replace("\r\n", "\n");
+	let start = tutor.find("\tjot.command(\"choosefolder\"").unwrap();
+	let end = start + tutor[start..].find("\n\tend)\n").unwrap() + 6;
+	let j = jot_with_plugin("jot_window_complete_tutor", &tutor[start..end], &[("sub/a", "")]);
+	let folder = j.work_dir.clone();
+	let (view, cx) = open_test(cx, j);
+	run(&view, cx, ":choosefolder");
+	cx.simulate_input("s");
+	cx.simulate_keystrokes("ctrl-space enter");
+	assert_eq!(cmd(&view, cx), format!("{folder}/sub/"));
 }
 
 // the example of the tutor

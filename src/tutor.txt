@@ -39,7 +39,8 @@ Index
 		9.1 [The files](*config-files*)
 		9.2 [What to write in them](*config-write*)
 		9.3 [Running a file and changing the theme](*config-source*)
-		9.4 [Coming from an older Jot](*config-old*)
+		9.4 [Your own functions](*config-require*)
+		9.5 [Coming from an older Jot](*config-old*)
 	10. [Files and buffers](*files*)
 		10.1 [Opening, saving and closing](*buffers*)
 		10.2 [Folders](*folders*)
@@ -455,7 +456,38 @@ Files can source files.
 A cd in a file that you :source does not change your working folder, only the one in settings.lua does, when Jot starts.
 
 
-9.4 Coming from an older Jot *config-old*
+9.4 Your own functions *config-require*
+
+Functions that you need in more than one place can have a file of their own.
+Save this as utils.lua next to settings.lua:
+
+	local M = {}
+
+	function M.greet(name)
+		jot.print("Hello " .. name)
+	end
+
+	return M
+
+The last line gives the functions to whoever asks for them with require, in settings.lua, keybindings.lua or any other file:
+
+	local utils = require("utils")
+	jot.map("alt+g", function() utils.greet("Ann") end)
+
+The name is the one of the file, without .lua, and the file is always the one next to settings.lua.
+It runs once, and every require of it gives the same table.
+After a change in utils.lua, :source the file that uses it.
+
+require("hello") also gives what the plugin hello returns ([section 20.2](*plugin-write*)), so do not give your file the name of a plugin.
+The plugin has to be loaded by then: put it below its jot.plugin line, or inside the function of the shortcut:
+
+	jot.map("alt+h", function()
+		local name = require("hello").name()
+		if name then jot.copy(name) end
+	end)
+
+
+9.5 Coming from an older Jot *config-old*
 
 The configuration used to be in settings.jot, keybindings.jot, colors.jot, servers.jot and languages.jot, with one command per line.
 When Jot starts and one of the .lua files is missing, it looks for the .jot file of the same name:
@@ -491,7 +523,8 @@ FILES AND BUFFERS *files*
 	:b 2        go to one, :b name too (Tab completes names)
 	:bn  :bp    next and previous buffer  (or Ctrl+Tab and Ctrl+Shift+Tab)
 	:bd         close the buffer
-	:bd!        close it and throw its changes away
+	:bd 2       close another one, :bd name too (Tab completes names); you stay where you are
+	:bd!        close it and throw its changes away, also :bd! 2 and :bd! name
 
 	:cd folder  change the working folder
 	:pwd        shows it
@@ -959,7 +992,10 @@ With more than one or two options, put the defaults in one place with [jot.merge
 After a change, :plugin hello reload loads it again.
 
 A larger plugin can have more files: require("part") runs part.lua of the same folder and gives what it returns, or what the plugin named part returns when there is one.
-So a plugin can offer functions to other plugins: they get what its init.lua returns.
+So a plugin can offer functions to other plugins and to your settings: they get what its init.lua returns.
+With this at the end of init.lua, require("hello").name() asks for a name and gives it:
+
+	return { name = function() return jot.ask("Your name: ") end }
 
 Names without local belong to that plugin only.
 Code that runs for 2 seconds without waiting is stopped.
@@ -980,17 +1016,19 @@ Commands and keys
 Messages
 	[jot.print](*jot-print*)      a message in the command bar
 	[jot.show](*jot-show*)       a longer text
+	[jot.copy](*jot-copy*)       a text to the clipboard
 
 Files and folders
-	[jot.open](*jot-open*)       opens a file
-	[jot.read](*jot-read*)       the text of a file
-	[jot.write](*jot-write*)      writes a file
-	[jot.create](*jot-create*)     makes a file or a folder
-	[jot.rename](*jot-rename*)     renames or moves
-	[jot.delete](*jot-delete*)     deletes
-	[jot.list](*jot-list*)       what is in a folder
-	[jot.cwd](*jot-cwd*)        the working folder
-	[jot.data](*jot-data*)       a folder for what your plugin keeps
+	[jot.open](*jot-open*)         opens a file
+	[jot.read](*jot-read*)         the text of a file
+	[jot.file_exists](*jot-file-exists*)  whether a file is there
+	[jot.write](*jot-write*)        writes a file
+	[jot.create](*jot-create*)       makes a file or a folder
+	[jot.rename](*jot-rename*)       renames or moves
+	[jot.delete](*jot-delete*)       deletes
+	[jot.list](*jot-list*)         what is in a folder
+	[jot.cwd](*jot-cwd*)          the working folder
+	[jot.data](*jot-data*)         a folder for what your plugin keeps
 
 Options
 	[jot.merge](*jot-merge*)      the options over your defaults
@@ -1097,6 +1135,19 @@ Example:
 	end)
 
 
+== jot.copy(text) == *jot-copy*
+
+Puts a text in the clipboard, on Windows, macOS and Linux.
+
+Example:
+
+	jot.command("copypath", function()
+		jot.copy(jot.buf().path or "")
+	end)
+
+In Neovim this is vim.fn.setreg("+", text).
+
+
 == jot.open(path, line, col) == *jot-open*
 
 Opens a file like :e, and gives its buffer ([section 20.5](*plugin-text*)).
@@ -1121,6 +1172,19 @@ Example:
 	jot.command("peek", function(path)
 		local text, why = jot.read(path)
 		jot.print(text and #text .. " bytes" or why)
+	end)
+
+
+== jot.file_exists(path) == *jot-file-exists*
+
+Gives true when there is a file with that path, and false when there is not.
+It works for every file, also an image or a very large one.
+A folder gives false.
+
+Example:
+
+	jot.command("edit", function(path)
+		if jot.file_exists(path) then jot.open(path) else jot.print("there is no " .. path) end
 	end)
 
 
@@ -1980,7 +2044,7 @@ Example:
 	w:set({ "red", "green", "blue" })
 
 
-== w:put(line, col, text, color) == *win-put*
+== w:put(line, col, text, color, background) == *win-put*
 
 Writes a text at a place and leaves the rest alone.
 So you do not have to fill up with spaces.
@@ -1989,12 +2053,20 @@ So you do not have to fill up with spaces.
 	text         a text, or a table of lines that is put as a block
 	color        a name of jot.color or a color like "#ff8800".
 	             It can be left out
+	background   the same, for the color behind the text.
+	             It can be left out
 
 Example:
 
 	w:put(1, "center", "This buffer", "keyword")
 	w:put(3, 1, "Lines")
 	w:put(3, "right", jot.buf():count())
+
+The background fills the whole cells, so nothing shines through between two of them.
+Spaces with a background are blocks of color, with nil for the color of the text:
+
+	w:put(4, 1, "  ", nil, "#ff8800")
+	w:put(4, 3, "  ", nil, "#50fa7b")
 
 
 == w:select(line) == *win-select*
@@ -2008,11 +2080,13 @@ Example:
 	w:select(2)
 
 
-== w:color(line, from, to, color) == *win-color*
+== w:color(line, from, to, color, background) == *win-color*
 
 Colors a part of a line.
 from and to are bytes, as string.find gives them.
 The color is a name of jot.color or a color like "#ff8800".
+The background is the color behind the text, written in the same way, and can be left out.
+With nil for the color, only the background changes.
 
 Example:
 
@@ -2020,6 +2094,7 @@ Example:
 	w:set(text)
 	local from, to = text:find("green")
 	w:color(1, from, to, "#50fa7b")
+	w:color(1, 1, 3, nil, "#ff5555")
 
 
 == w:file(path, line) == *win-file*
@@ -2093,6 +2168,8 @@ ev has one of these:
 	[ev.key](*ev-key*)        a key was pressed
 	[ev.text](*ev-text*)       something was typed in a window with input
 	[ev.click](*ev-click*)      a click
+	[ev.drag](*ev-drag*)       the mouse moved with the button held down
+	[ev.release](*ev-drag*)    the button came up again after that
 	[ev.hover](*ev-hover*)      the pointer went to another line
 	[ev.wheel](*ev-wheel*)      the wheel turned
 	[ev.outside](*ev-outside*)    a click beside the windows
@@ -2134,6 +2211,35 @@ ev.line is nil below the last line.
 Example:
 
 	if ev.click == 2 and ev.line then jot.print("line " .. ev.line) end
+
+
+== ev.drag and ev.release: the mouse with the button held down == *ev-drag*
+
+After ev.click, the window gets ev.drag each time the pointer goes to another place while the button is held down.
+ev.release comes when the button is up again.
+A click without a move has no ev.release.
+Both are true.
+ev.line and ev.col are where.
+
+The pointer can leave the window meanwhile.
+Then ev.window is still the window of the click, and ev.line and ev.col are the place in its text that is nearest.
+
+A slider of 20 cells, until you press a key:
+
+	jot.command("slider", function()
+		local w = jot.window({ cols = 20, rows = 1, title = "Slider" })
+		local at = 1
+		while true do
+			w:set((" "):rep(20))
+			w:put(1, 1, (" "):rep(at), nil, "keyword")
+			local ev = jot.wait(w)
+			if ev.key or ev.outside then break end
+			if (ev.click or ev.drag) and ev.col then at = math.min(ev.col, 20) end
+		end
+		jot.print(at)
+	end)
+
+In Neovim these are <LeftDrag> and <LeftRelease>.
 
 
 == ev.hover: the pointer went to another line == *ev-hover*
@@ -2220,6 +2326,7 @@ Up, Down and the pointer choose, Enter or a click puts the word in the text, Esc
 
 	[input](*window-input*)                 a line to type in
 	[multiline](*window-multiline*)             a box for a longer text
+	[complete](*window-complete*)              a list of what can be typed
 	[w:text](*win-text*)                what was typed
 	[w:focus](*win-focus*)               which window has the keyboard
 	[An example: a note](*note-example*)    two of them in one window
@@ -2264,6 +2371,33 @@ The plugin still gets these keys, among others:
 	                   So Tab does not indent here
 	ctrl+enter         to say that the text is done.
 	                   ctrl+s, for example, comes too
+
+
+== complete == *window-complete*
+
+complete, together with input, says what Ctrl+Space can fill in.
+It is "dir", "file", a table of texts or a function, as in [section 20.13](*complete-path*).
+
+Example:
+
+	jot.command("choosefolder", function()
+		local w = jot.window({ cols = 50, title = "Folder", input = jot.cwd() .. "/", complete = "dir" })
+		repeat
+			local ev = jot.wait(w)
+			if ev.key == "escape" then return end
+		until ev.key == "enter"
+		jot.print(w:text())
+	end)
+
+Ctrl+Space opens the list, Up and Down choose, Enter or Tab insert, Esc closes it, and typing narrows it.
+When only one fits, it is filled in at once.
+The plugin does not get these keys while the list is open. Otherwise Tab, Enter and Esc come to it as always.
+It gets ev.text when something was filled in.
+
+What is completed is all that is in front of the caret.
+In a box with multiline it is the last word there, and for "dir" and "file" the line up to the caret.
+
+It is always this list, so popup = true changes nothing here.
 
 
 == w:text() == *win-text*
@@ -2620,6 +2754,7 @@ This lists the lines of the project with TODO in them:
 
 A plugin can say what Tab fills in, while you answer its question and after its commands.
 Tab goes to the next one, Shift+Tab to the previous one, and the status bar lists them, as in :e and :cd.
+In its windows Ctrl+Space does this, see [section 20.9](*window-complete*).
 
 	[In a question](*complete-ask*)       jot.ask with complete
 	[After a command](*complete-command*)     jot.command with complete

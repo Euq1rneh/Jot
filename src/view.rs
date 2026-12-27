@@ -473,6 +473,9 @@ impl JotView {
 		}
 		j.keep_typed(typed);
 		j.poll_plugins();
+		if let Some(text) = j.plugins.copied.take() {
+			cx.write_to_clipboard(ClipboardItem::new_string(text));
+		}
 		if !j.frozen() {
 			j.close_left_lists();
 		}
@@ -829,6 +832,7 @@ impl JotView {
 		let Some((head, texts)) = self.jot.plugins.popup.take() else { return };
 		self.sync_bar();
 		self.bar.popup_colors = self.jot.theme.popup;
+		self.bar.jump_to(self.bar.buf.len_chars());
 		self.bar.open_texts(texts, head.chars().count());
 		self.bar_typed();
 	}
@@ -944,7 +948,7 @@ impl Render for JotView {
 						.text_size(px(j.cmd_font_px)).line_height(px(cmd_h + 4.0)).child(q.to_owned())))
 					.child(div().flex_1().min_w_0().h_full().child(TextArea { view: view.clone(), bar: true }))))
 			.children(windows)
-			.child(gpui::canvas(|_, _, _| (), move |_, _, window, cx| view.update(cx, |this, cx| paint_all(&mut this.bar.popup, window, cx))).absolute().size_full())
+			.child(gpui::canvas(|_, _, _| (), move |_, _, window, cx| view.update(cx, |this, cx| if this.keys_outside().is_none() { paint_all(&mut this.active().popup, window, cx) })).absolute().size_full())
 			.children(self.render_drag((text_w, text_h), cx))
 			.children(j.frozen().then(|| div().absolute().inset_0().occlude()))      // no mouse either
 	}

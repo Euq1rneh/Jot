@@ -297,7 +297,7 @@ impl Jot {
 	}
 
 	// closes a terminal, and its buffer if it has one
-	fn end(&mut self, n: usize) {
+	pub fn end(&mut self, n: usize) {
 		self.panel.close(n);
 		if let Some(i) = (0..self.docs.len()).find(|&i| self.doc_full(i) == Some(n)) {
 			self.remove_doc(i);

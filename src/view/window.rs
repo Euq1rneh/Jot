@@ -193,6 +193,9 @@ impl JotView {
 			self.jot.close_windows();
 			return true;
 		}
+		if self.window_list_key(id, key, m, cx) {
+			return true;
+		}
 		let cmd = editor::command(&m) && !m.alt;
 		let (typing, multiline) = self.jot.plugins.window(id).map_or((false, false), |w| (w.input, w.multiline));
 		// one Esc for the other cursors, as in the text: it would close the window of most plugins
@@ -227,6 +230,31 @@ impl JotView {
 		true
 	}
 
+	// The keys of the list of `complete`: Ctrl+Space opens it, the others are only its own while it is open.
+	fn window_list_key(&mut self, id: u64, key: &str, m: Modifiers, cx: &mut Context<Self>) -> bool {
+		let Some(w) = self.jot.plugins.window(id).filter(|w| w.completes) else { return false };
+		let open = w.ed.completing() && !m.modified();
+		match key {
+			"space" if m == Modifiers::control() => {
+				self.jot.complete_window(id);
+				self.window_typed(id);
+			}
+			"escape" if open => { w.ed.close_completion(); }
+			"up" | "down" | "enter" | "tab" if open => self.window_input(id, Event::Key(key.to_owned(), m), cx),
+			_ => return false,
+		}
+		true
+	}
+
+	// the plugin is told about the text, if it has changed
+	fn window_typed(&mut self, id: u64) {
+		let Some(w) = self.jot.plugins.window(id) else { return };
+		if std::mem::take(&mut w.ed.changed) {
+			let text = w.text();
+			self.jot.plugins.window_event(WinEvent { text: Some(text), ..WinEvent::new(id, "text") });
+		}
+	}
+
 	// typed or pasted text, and the keys that edit it
 	pub fn window_input(&mut self, id: u64, ev: Event, cx: &mut Context<Self>) {
 		let Some(w) = self.jot.plugins.window(id) else { return };
@@ -242,10 +270,7 @@ impl JotView {
 		let mut copied = None;
 		w.ed.handle_event(&ev, &mut copied);
 		w.ed.comp_request = None;
-		if std::mem::take(&mut w.ed.changed) {
-			let text = w.text();
-			self.jot.plugins.window_event(WinEvent { text: Some(text), ..WinEvent::new(id, "text") });
-		}
+		self.window_typed(id);
 		if let Some(text) = copied {
 			cx.write_to_clipboard(ClipboardItem::new_string(text));
 		}
@@ -261,6 +286,7 @@ impl JotView {
 			self.jot.plugins.click_input(id);
 		} else if !w.ed.grab_bar(ev.position) {
 			let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at));
+			w.held = w.ed.nearest_place(ev.position, window).map(|at| (w.nearest_line(at), false));
 			self.jot.plugins.window_event(WinEvent { n: Some(ev.click_count as i64), at, ..WinEvent::new(id, "click") });
 		}
 		self.after_input(window, cx);
@@ -273,6 +299,10 @@ impl JotView {
 		if w.ed.mouse_move(ev.position, pressed, window) {
 			cx.notify();
 		}
+		if w.held.is_some() {
+			if pressed { self.window_drag(id, ev.position, window, cx) } else { self.window_release(id, cx) }     // it was released where Jot could not see it
+			return;
+		}
 		// told once for each line
 		let at = w.ed.place_at(ev.position, window).and_then(|at| w.own_line(at)).filter(|_| over && !w.input && !pressed);
 		if at.map(|a| a.0) != w.hover {
@@ -281,6 +311,26 @@ impl JotView {
 				self.jot.plugins.window_event(WinEvent { at, ..WinEvent::new(id, "hover") });
 				cx.notify();
 			}
+		}
+	}
+
+	// The button that went down in the window is held, wherever the pointer is now. Told once for each place.
+	fn window_drag(&mut self, id: u64, p: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+		let Some(w) = self.jot.plugins.window(id) else { return };
+		let at = w.ed.nearest_place(p, window).map(|at| w.nearest_line(at));
+		if at.is_some() && at != w.held.map(|h| h.0) {
+			w.held = at.map(|at| (at, true));
+			self.jot.plugins.window_event(WinEvent { at, ..WinEvent::new(id, "drag") });
+			cx.notify();
+		}
+	}
+
+	// The end of a drag. After a click without one there is nothing to tell: a plugin that waits for the next click would
+	// take it for that.
+	fn window_release(&mut self, id: u64, cx: &mut Context<Self>) {
+		if let Some((at, true)) = self.jot.plugins.window(id).and_then(|w| w.held.take()) {
+			self.jot.plugins.window_event(WinEvent { at: Some(at), ..WinEvent::new(id, "release") });
+			cx.notify();
 		}
 	}
 
@@ -377,6 +427,7 @@ impl Element for WindowArea {
 		on_mouse(&self.view, window, move |this, ev: &MouseUpEvent, _, cx| {
 			if ev.button == MouseButton::Left && let Some(w) = this.jot.plugins.window(id) {
 				w.ed.mouse_up();
+				this.window_release(id, cx);
 				cx.notify();
 			}
 		});

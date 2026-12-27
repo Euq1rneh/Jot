@@ -903,7 +903,7 @@ impl Jot {
 		let cmd = self.cmd.clone();                     // a copy, so we don't fight the borrow checker
 		let Some(sp) = cmd.find(' ') else { return; };  // no space yet: still typing the command name
 		let command = cmd[..sp].trim_start_matches(':');
-		if command == "b" || command == "buffer" {
+		if ["b", "buffer", "bd", "bd!", "bdelete", "bdelete!"].contains(&command) {
 			let prefix = cmd[sp + 1..].to_lowercase();
 			let names: Vec<String> = (0..self.docs.len()).map(|i| self.doc_name(i)).filter(|n| n.to_lowercase().starts_with(&prefix)).collect();
 			self.hits = names;
@@ -1322,6 +1322,9 @@ impl Jot {
 		}
 
 		self.plugins.forget_file(&key);
+		if self.source_stack.is_empty() {
+			self.sourcing();
+		}
 		let settings = self.source_stack.is_empty() && key == path_key(&self.config_dir.join(SETTINGS_FILE));
 		if settings {
 			self.settings_start();
@@ -1799,12 +1802,9 @@ impl Jot {
 		self.message_log(Message::Buffer { name, index, total });
 	}
 
-	// :b 2 or :b name (an exact file name, or a part of one that only one buffer has)
-	fn buffer_cmd(&mut self, arg: &str) {
-		let arg = arg.trim();
-		if arg.is_empty() {
-			return self.announce_buffer();
-		}
+	// the buffer that :b and :bd mean: its number in :ls, or its name (an exact file name, or a part of one that only one
+	// buffer has). It says so when there is none.
+	fn find_buffer(&mut self, arg: &str) -> Option<usize> {
 		let n = self.docs.len();
 		let target = if let Ok(k) = arg.parse::<usize>() {
 			(1..=n).contains(&k).then(|| k - 1)
@@ -1816,16 +1816,49 @@ impl Jot {
 			match hits.len() {
 				0 => None,
 				1 => Some(hits[0]),
-				_ => return self.error_log(Error::AmbiguousBuffer(arg.to_owned())),
+				_ => {
+					self.error_log(Error::AmbiguousBuffer(arg.to_owned()));
+					return None;
+				}
 			}
 		};
-		match target {
-			Some(i) => {
-				self.switch_to(i);
-				self.announce_buffer();
-			}
-			None => self.error_log(Error::NoSuchBuffer(arg.to_owned())),
+		if target.is_none() {
+			self.error_log(Error::NoSuchBuffer(arg.to_owned()));
 		}
+		target
+	}
+
+	// :b 2 or :b name
+	fn buffer_cmd(&mut self, arg: &str) {
+		let arg = arg.trim();
+		if !arg.is_empty() {
+			let Some(i) = self.find_buffer(arg) else { return };
+			self.switch_to(i);
+		}
+		self.announce_buffer();
+	}
+
+	// :bd closes the current buffer, :bd 2 or :bd name that one (the current one stays where it is)
+	fn delete_cmd(&mut self, arg: &str, force: bool) {
+		let arg = arg.trim();
+		if arg.is_empty() {
+			return self.close_buffer(force, false);
+		}
+		let Some(i) = self.find_buffer(arg) else { return };
+		if i == self.cur {
+			self.focus_text();         // the buffer is meant, not a terminal in the panel
+			return self.close_buffer(force, false);
+		}
+		if let Some(n) = self.doc_full(i) {
+			self.end(n);
+		} else {
+			self.poll_save(true);
+			if self.doc_dirty(i) && !force {
+				return self.message_log(Message::UnsavedProgress);
+			}
+			self.remove_doc(i);
+		}
+		self.announce_buffer();
 	}
 
 	// :bn (+1) and :bp (-1), wrapping around
@@ -1835,7 +1868,7 @@ impl Jot {
 		self.announce_buffer();
 	}
 
-	// :q closes the buffer (and quits when it was the last one), :bd closes it but keeps the app open
+	// :q closes the buffer (and quits when it was the last one), :bd alone closes it but keeps the app open
 	// While a terminal has the keyboard, they close that one.
 	fn close_buffer(&mut self, force: bool, quit_on_last: bool) {
 		if let Some(p) = self.pane() {
@@ -1866,7 +1899,8 @@ impl Jot {
 		self.poll_save(true);
 		self.event("close", i);
 		if i != self.cur {
-			self.docs.remove(i);
+			self.delete_swap(self.swap_path(&self.doc_path(i), self.doc_id(i)));
+			self.plugins.closed.extend(self.docs.remove(i));
 			self.cur -= (i < self.cur) as usize;
 			return;
 		}
@@ -3302,7 +3336,7 @@ impl Jot {
 			"b" | "buffer" => self.buffer_cmd(arg),
 			"bn" | "bnext" => self.buffer_step(1),
 			"bp" | "bprevious" | "bN" => self.buffer_step(-1),
-			"bd" | "bdelete" | "bd!" | "bdelete!" => self.close_buffer(force, false),
+			"bd" | "bdelete" | "bd!" | "bdelete!" => self.delete_cmd(arg, force),
 			"term" | "terminal" => self.term_cmd(arg),
 			"kill" => self.kill_cmd(arg),
 

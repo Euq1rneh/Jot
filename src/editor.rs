@@ -397,7 +397,7 @@ pub struct Editor {
 	pub picked: Option<usize>,      // the entry of open_menu that was chosen; the owner takes it
 	pub comp_request: Option<bool>, // the editor wants a list (true: asked for with Ctrl+Space); the owner takes it and asks the server
 	pub popup_colors: [Rgba; 3], // completion list: background, selected row, text
-	pub popup: Vec<Paint>,       // the list of the command bar, which is higher than the bar: the window paints it over the text
+	pub popup: Vec<Paint>,       // the list of the command bar or of a plugin's window, which is higher than they are: painted over the rest
 	pub diag_float: bool,           // show the message of the problem under the caret in a box (after DIAG_DELAY)
 	still_since: Option<Instant>,   // when the caret or the text last changed
 	still_pos: (usize, usize),      // the caret and anchor at that time
@@ -412,7 +412,7 @@ pub struct Editor {
 	pub syntax_palette: Option<Palette>, // colors for syntax highlighting; None = off
 	syntax: Option<Syntax>,        // the parse tree of the text, while a grammar is set for it
 	pub boxed: bool,               // the window of a plugin: no space around the text
-	pub colors: Vec<(usize, usize, usize, Rgba)>,   // parts of lines with a color of their own: line, bytes from..to
+	pub colors: Vec<(usize, usize, usize, Rgba, bool)>,   // parts of lines with a color of their own: line, bytes from..to, and whether it is behind the text
 	pub conceal: bool,             // hide the markup of tutor links and anchors (see links.rs)
 	pub reveal_caret_line: bool,   // ... except on the caret's line (Neovim's concealcursor: the command line shows it)
 	pub link_color: Rgba,       // color and underline of a link
@@ -1491,9 +1491,8 @@ impl Editor {
 		self.comp.is_some()
 	}
 
-	// The same in the command bar, for all that is typed there from `start` on.
+	// The same in the command bar and the windows of plugins, for all that is typed from `start` to the caret.
 	pub fn open_texts(&mut self, texts: Vec<String>, start: usize) {
-		self.jump_to(self.buf.len_chars());
 		let items = texts.into_iter().map(|t| CompItem { lower: t.to_lowercase(), label: t.clone(), filter: t.clone(), insert: t, snippet: false, kind: ' ' }).collect();
 		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, any: true, menu: false });
 		self.comp_refresh();
@@ -1650,7 +1649,12 @@ impl Editor {
 	// the list, under the caret (above it when there is no room); `at` is where the caret is on the screen
 	fn paint_completion(&self, out: &mut Vec<Paint>, at: (f32, f32), v: &View, window: &Window) {
 		let Some(c) = &self.comp else { return };
-		let rows = c.shown.len().min(COMP_ROWS);
+		// a window of a plugin can be one line high: the list has all of the system's window, which can be small too
+		let whole = View { area: Bounds { origin: Point::default(), size: window.viewport_size() }, ..v.clone() };
+		let v = if self.boxed { &whole } else { v };
+		let room = at.1.max(f32::from(v.area.bottom()) - at.1 - v.row_h) - 6.0;
+		let fit = if self.boxed { (room / v.row_h) as usize } else { COMP_ROWS };
+		let rows = c.shown.len().min(COMP_ROWS).min(fit.max(1));
 		let first = (c.sel + 1).saturating_sub(rows);
 		let [bg, selected, text] = self.popup_colors;
 		let labels: Vec<ShapedLine> = (first..first + rows).map(|k| {
@@ -2230,7 +2234,7 @@ impl Editor {
 			}
 		};
 		if first_col == 0 && !marked {
-			for &(_, from, to, color) in self.colors.iter().filter(|c| c.0 == line) {
+			for &(_, from, to, color, _) in self.colors.iter().filter(|c| c.0 == line && !c.4) {
 				runs = recolor(runs, &drawn, from, to, color);
 			}
 		}
@@ -2393,6 +2397,7 @@ impl Editor {
 		// from the bottom to the top
 		let mut out = vec![Paint::Quad(fill(area, st.background))];
 		self.paint_caret_line(&f, &mut out);
+		self.paint_backgrounds(&f, window, &mut out);
 		self.paint_selections(&f, &mut out);
 		out.extend(f.rows.iter().map(|vr| f.v.text(vr.row.shaped.clone(), f.x + vr.row.x, f.y(vr))));
 		if let Some(re) = highlight {
@@ -2528,6 +2533,23 @@ impl Editor {
 				let (line, col) = self.buf.line_col(idx);
 				if let Some(vr) = f.rows.iter().find(|vr| vr.line == line && col >= vr.row.first_col && col < vr.row.last_col) {
 					out.push(f.block(vr, f.span(vr, col, col + 1), 2.0, color));
+				}
+			}
+		}
+	}
+
+	// The parts of lines with a color behind them (w:color, w:put). They end at whole pixels of the screen, or the
+	// background would shine through between two of them.
+	fn paint_backgrounds(&self, f: &Frame, window: &Window, out: &mut Vec<Paint>) {
+		let scale = window.scale_factor();
+		let whole = |at: f32| (at * scale).round() / scale;
+		for vr in f.rows.iter().filter(|vr| vr.row.first_col == 0) {
+			let text = &vr.row.text;
+			let col = |byte: usize| text.char_indices().take_while(|c| c.0 < byte).count();
+			for &(_, from, to, color, _) in self.colors.iter().filter(|c| c.0 == vr.line && c.4) {
+				let (x0, x1) = f.span(vr, col(from), col(to));
+				if x0 < x1 {
+					out.push(rect(whole(x0), whole(f.y(vr)), whole(x1), whole(f.y(vr) + f.v.row_h), 0.0, color));
 				}
 			}
 		}
@@ -2692,7 +2714,7 @@ impl Editor {
 			} else {
 				let mut list = Vec::new();
 				self.paint_completion(&mut list, caret_at, v, window);
-				if v.one_line { self.popup = list } else { out.extend(list) }
+				if v.one_line || self.boxed { self.popup = list } else { out.extend(list) }
 			}
 		}
 		let waited = |since: Option<Instant>| now.saturating_duration_since(since.unwrap_or(now));
@@ -2824,7 +2846,12 @@ impl Editor {
 		if y < 0.0 || y >= self.total_rows() as f64 * v.row_h as f64 {
 			return None;
 		}
-		let (line, col) = self.buf.line_col(self.hit(p, v, window));
+		self.nearest_place(p, window)
+	}
+
+	// the same, but also for a pointer that is outside of the text
+	pub fn nearest_place(&self, p: Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+		let (line, col) = self.buf.line_col(self.hit(p, self.view.as_ref()?, window));
 		Some((line + 1, self.buf.line_slice(line, 0, col).len() + 1))
 	}
 

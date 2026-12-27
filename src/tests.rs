@@ -104,6 +104,66 @@ fn buffers_open_switch_and_close() {
 }
 
 #[test]
+fn bd_takes_a_buffer_like_b() {
+	let dir = std::env::temp_dir().join("jot_bd_test");
+	fs::create_dir_all(&dir).unwrap();
+	let mut j = new_jot();
+	j.work_dir = dir.to_string_lossy().replace('\\', "/");
+	j.config_dir = dir.join("config");
+	for n in ["a.txt", "b.txt", "c.txt", "d.md"] {
+		fs::write(dir.join(n), n).unwrap();
+		j.run(&format!(":e {n}"));
+	}
+	let names = |j: &Jot| (0..j.docs.len()).map(|i| j.doc_name(i)).collect::<Vec<_>>().join(" ");
+	for command in ["bd", "bd!", "bdelete", "bdelete!"] {
+		j.cmd = format!(":{command} ");
+		j.build_hits();
+		assert_eq!(j.hits, ["a.txt", "b.txt", "c.txt", "d.md"]);
+	}
+	for (arg, says) in [("9", "E: No buffer matching 9"), ("0", "E: No buffer matching 0"), ("zzz", "E: No buffer matching zzz"), ("txt", "E: More than one buffer matches txt")] {
+		j.run(&format!(":bd {arg}"));
+		assert_eq!((j.cmd.as_str(), j.docs.len()), (says, 4));
+	}
+	// one before the current buffer, which stays the current one
+	j.run(":bd 1");
+	assert_eq!((names(&j).as_str(), j.doc_name(j.cur).as_str()), ("b.txt c.txt d.md", "d.md"));
+	// changes in another buffer: refused, and thrown away with its recovery file
+	j.run(":b c");
+	j.ed.insert("+");
+	(j.dirty, j.swap, j.swap_stale) = (true, Some(1), true);
+	j.run(":b b");
+	let swap = j.swap_path(&j.doc_path(1), j.doc_id(1));
+	j.disk.wait();
+	assert!(swap.is_file());
+	j.run(":bd c.txt");
+	assert_eq!((j.cmd.as_str(), j.docs.len()), ("No write since last change", 3));
+	j.run(":bd! c.txt");
+	j.disk.wait();
+	assert_eq!((names(&j).as_str(), j.cur, swap.exists()), ("b.txt d.md", 0, false));
+	// the current one by its name, and then without one
+	j.run(":bd b");
+	assert_eq!((names(&j).as_str(), j.close), ("d.md", false));
+	j.run(":bd");
+	assert_eq!((names(&j).as_str(), j.close), (NO_NAME, false));
+}
+
+#[test]
+#[cfg(unix)]
+fn bd_closes_a_terminal_by_number_and_not_the_one_in_the_panel() {
+	let mut j = new_jot();
+	j.ed.insert("text");
+	run_and_wait(&mut j, ":term full echo one");
+	j.run(":b 1");
+	run_and_wait(&mut j, ":!echo two");
+	assert_eq!((j.docs.len(), j.panel.panes.len()), (2, 2));
+	j.panel.focus = true;
+	j.run(":bd 2");                                   // the terminal in a buffer ends with it
+	assert_eq!((j.docs.len(), j.cur, j.panel.panes.len(), j.panel.focus), (1, 0, 1, true));
+	j.run(":bd 1");                                   // the buffer, though a terminal has the keyboard
+	assert_eq!((j.ed.buf.len_chars(), j.panel.panes.len()), (0, 1));
+}
+
+#[test]
 fn autosave_and_swap_intervals_are_bounded() {
 	let mut j = new_jot();
 	j.run(":set autosave");

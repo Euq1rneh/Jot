@@ -344,6 +344,12 @@ function jot.read(path)
 	return r:sub(2)
 end
 
+-- true for a file of any kind and size, false for a folder or when there is nothing (vim.uv.fs_stat in Neovim)
+function jot.file_exists(path)
+	if type(path) ~= "string" then error('usage: jot.file_exists("file.txt")', 2) end
+	return ask("file exists", path) ~= ""
+end
+
 function jot.write(path, text)
 	if type(path) ~= "string" or type(text) ~= "string" then error('usage: jot.write("file.txt", "text")', 2) end
 	call("write", path, text)
@@ -499,15 +505,18 @@ local function look(usage, w, opts, new)
 end
 
 function jot.window(opts)
-	local usage = 'jot.window({ cols = 40, rows = "50%" }), and x, y, parent, margin, padding, gap, border, title, title_pos, title_size, footer, footer_pos, footer_size, colors, side, keep, external, movable, resizable, input ("" or a text to start with) and multiline if needed'
+	local usage = 'jot.window({ cols = 40, rows = "50%" }), and x, y, parent, margin, padding, gap, border, title, title_pos, title_size, footer, footer_pos, footer_size, colors, side, keep, external, movable, resizable, input ("" or a text to start with), multiline and complete if needed'
 	if type(opts) ~= "table" or opts.title ~= nil and type(opts.title) ~= "string" or opts.footer ~= nil and type(opts.footer) ~= "string" or opts.input ~= nil and type(opts.input) ~= "string" or opts.parent ~= nil and getmetatable(opts.parent) ~= Win then error("usage: " .. usage, 2) end
+	local complete = completion('jot.window({ input = "", complete = "dir" })', opts)
+	if complete and not (opts.input or opts.multiline) then error('complete is for a window to type in, with input = ""', 2) end
 	if opts.external and (opts.parent or opts.side) then error("a window with external = true is outside of Jot, so it has no parent and no side", 2) end
 	local at = box(usage, opts, opts.gap)
 	local id = call_id("jot.window")
-	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.multiline and "\0m" .. (opts.input or "") or opts.input and "\0i" .. opts.input or ""), opts.title) }, Win)
+	local w = setmetatable({ id = ask("win open", id .. "\0" .. at .. "\0" .. (opts.parent and opts.parent.id or "") .. (opts.multiline and "\0m" .. (opts.input or "") or opts.input and "\0i" .. opts.input or ""), opts.title), owner = owner, complete = complete, where = "" }, Win)
 	windows[w.id] = w
 	if opts.keep or opts.external then ask("win keep", w.id .. "\0", owner) end
 	if opts.external then ask("win external", w.id .. "\0") end
+	if complete then ask("win complete", w.id .. "\0") end
 	look(usage, w, opts, true)
 	return w
 end
@@ -518,16 +527,17 @@ function methods:set(lines)               -- a table of lines, or a text
 end
 
 -- Writes over what is there, and leaves the rest alone. col counts characters, not bytes: it is a place in the window.
-function methods:put(line, col, text, color)
-	local usage = 'w:put(line, col, "text", "keyword"), where col can be "center" or "right", and the color can be left out'
+-- `background` is the color behind the text, which fills the whole cells.
+function methods:put(line, col, text, color, background)
+	local usage = 'w:put(line, col, "text", "keyword", "#282a36"), where col can be "center" or "right", and both colors can be left out'
 	local id = win(usage, self)
 	if type(text) == "number" then text = tostring(text) end
-	if not line or not col or color ~= nil and type(color) ~= "string" then error("usage: " .. usage, 2) end
+	if not line or not col or color ~= nil and type(color) ~= "string" or background ~= nil and type(background) ~= "string" then error("usage: " .. usage, 2) end
 	if col ~= "center" and col ~= "right" then
 		if type(col) ~= "number" then error("usage: " .. usage, 2) end
 		col = places(usage, 2, math.max(col, 1) - 1)
 	end
-	ask("win put", id .. places(usage, 2, line) .. "\0" .. col, (color or "") .. "\0" .. text_of(usage, text))
+	ask("win put", id .. places(usage, 2, line) .. "\0" .. col, (color or "") .. "\0" .. (background or "") .. "\0" .. text_of(usage, text))
 end
 
 function methods:text()
@@ -539,10 +549,10 @@ function methods:select(line)             -- nil: none
 	ask("win select", win(usage, self) .. places(usage, 2, line))
 end
 
-function methods:color(line, from, to, name)      -- from and to as string.find gives them
-	local usage = 'w:color(line, from, to, "keyword"), with a name of jot.color or "#282a36"'
-	if type(name) ~= "string" or not line then error("usage: " .. usage, 2) end
-	ask("win color", win(usage, self) .. places(usage, 2, line, from, to), name)
+function methods:color(line, from, to, name, background)      -- from and to as string.find gives them
+	local usage = 'w:color(line, from, to, "keyword", "#282a36"): the color of the text and the one behind it, one of them can be nil'
+	if not line or name == nil and background == nil or name ~= nil and type(name) ~= "string" or background ~= nil and type(background) ~= "string" then error("usage: " .. usage, 2) end
+	ask("win color", win(usage, self) .. places(usage, 2, line, from, to), (name or "") .. "\0" .. (background or ""))
 end
 
 function methods:file(path, line)
@@ -653,6 +663,9 @@ end
 --   key = "down"          a key (in an input window only those that do not edit its text or move in it), written as in jot.map
 --   text = "abc"          the text of an input window, after it changed
 --   click = 1             a click (2: a double click) on `line` and `col`; no line below the last one
+--   drag = true           the pointer went to another place with the button of a click still down. `line` and `col` are the
+--                         nearest ones when it is outside of the text or the window
+--   release = true        after a drag that button came up, at the last `line` and `col`
 --   hover = true          the pointer is on another `line`
 --   wheel = 3             the wheel, in lines; negative is up
 --   size = true           jot.size() or the size of the window is not what it was
@@ -723,6 +736,12 @@ function jot.sleep(seconds)
 	wait("jot.sleep", "sleep", tostring(seconds))
 end
 
+-- to the clipboard
+function jot.copy(text)
+	if type(text) ~= "string" and type(text) ~= "number" then error('usage: jot.copy("text")', 2) end
+	call("copy", tostring(text))
+end
+
 -- The keys of a folder's list (files.rs), netrw's: % new file, d new folder, R rename, D delete. `name` is the entry at the
 -- caret, a folder ends in "/".
 local function folder_key(key, dir, name)
@@ -755,11 +774,9 @@ _G.dofile, _G.loadfile, _G.load = nil, nil, nil
 
 local shared = _G
 
--- the global names of a plugin: its own, and behind them the usual ones
-local function env_of(name)
-	local env = { os = { time = os_all.time, date = os_all.date, clock = os_all.clock, getenv = os_all.getenv } }
-	env._G = env
-	function env.require(what)                    -- "part" is part.lua of this plugin, else the plugin with that name
+-- The `require` of a plugin, or of the configuration files ("").
+local function require_of(name)
+	return function(what)                         -- "part" is part.lua in its folder, else the plugin with that name
 		if type(what) ~= "string" then error('usage: require("part")', 2) end
 		local m = modules[name .. "/" .. what] or modules[what .. "/init"]
 		if not m then
@@ -768,6 +785,14 @@ local function env_of(name)
 		end
 		return m[1]
 	end
+end
+shared.require = require_of("")
+
+-- the global names of a plugin: its own, and behind them the usual ones
+local function env_of(name)
+	local env = { os = { time = os_all.time, date = os_all.date, clock = os_all.clock, getenv = os_all.getenv } }
+	env._G = env
+	env.require = require_of(name)
 	return setmetatable(env, { __index = shared })
 end
 
@@ -781,12 +806,15 @@ local function as(name, fn, ...)
 	return r[2]
 end
 
-local envs = {}
+local envs = { [""] = shared }
 local function load_file(name, file, text, ...)
-	local fn, err = load(text, "@" .. name .. "/" .. file .. ".lua", "t", envs[name])
+	local key = name .. "/" .. file
+	local fn, err = load(text, "@" .. key:gsub("^/", "") .. ".lua", "t", envs[name])
 	if not fn then error(err, 0) end
-	modules[name .. "/" .. file] = { true }       -- two files that require each other
-	modules[name .. "/" .. file] = { as(name, fn, ...) }
+	modules[key] = { true }                       -- two files that require each other
+	local ok, result = pcall(as, name, fn, ...)
+	modules[key] = ok and { result } or nil       -- after an error the next require runs it again
+	if not ok then error(result, 0) end
 end
 
 -- Go on with a call. Returns whose it was and the error, if it failed.
@@ -818,6 +846,15 @@ end
 function dispatch.module(name, file, text)
 	load_file(name, file, text)
 end
+
+local function forget_modules(name)
+	for k in pairs(copy(modules)) do
+		if k:sub(1, #name + 1) == name .. "/" then modules[k] = nil end
+	end
+end
+
+-- a configuration file is sourced: what it requires is read again
+function dispatch.sourcing() forget_modules("") end
 
 local function forget_watches(name)
 	for n, w in pairs(copy(watches)) do
@@ -855,9 +892,7 @@ function dispatch.forget(name)
 			if v.owner == name then list[k] = nil end
 		end
 	end
-	for k in pairs(copy(modules)) do
-		if k:sub(1, #name + 1) == name .. "/" then modules[k] = nil end
-	end
+	forget_modules(name)
 end
 
 function dispatch.command(name, arg)
@@ -865,10 +900,9 @@ function dispatch.command(name, arg)
 	if c then return go({ co = create(c.fn), owner = c.owner, chain = chain() }, arg) end
 end
 
--- Tab after the command `name`, or in the answer to the question with the number `name`. `line` is what is typed there and
--- `word` the part that is completed (Neovim's ArgLead). The host picks those that fit.
-function dispatch.complete(name, word, line)
-	local c = commands[name] or waiting[name]
+-- What `complete` of a command, a question or a window gives. `line` is what is typed there and `word` the part that is
+-- completed (Neovim's ArgLead). The host picks those that fit.
+local function candidates(c, word, line)
 	local from = c and c.complete
 	if not from then return end
 	if type(from) == "string" then
@@ -886,6 +920,12 @@ function dispatch.complete(name, word, line)
 	if list ~= nil and type(list) ~= "table" then return c.owner, "complete needs a table with only texts" end
 	host("candidates", c.where .. "list", table.concat(texts, "\0"))
 end
+
+-- Tab after the command `name`, or in the answer to the question with the number `name`
+function dispatch.complete(name, word, line) return candidates(commands[name] or waiting[name], word, line) end
+
+-- Ctrl+Space in a window
+function dispatch.complete_window(id, word, line) return candidates(windows[id], word, line) end
 
 function dispatch.key(n)
 	local k = keys[n]

@@ -1422,6 +1422,31 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 	assert!(e.comp.is_none());
 }
 
+// a window of a plugin is lower than its list, which is painted over what is around it
+#[gpui::test]
+fn the_list_of_a_low_box_uses_the_whole_window(cx: &mut gpui::TestAppContext) {
+	let s = Screen::new(cx);
+	let bg = rgb(9, 8, 7);
+	let bottom = s.cx.update(|w, _| f32::from(w.viewport_size().height));
+	let mut st = style(false);
+	st.one_line = true;
+	for (top, below) in [(40.0, true), (bottom - 30.0, false)] {
+		let mut e = ed("");
+		(e.boxed, e.popup_colors) = (true, [bg, WHITE, WHITE]);
+		e.open_texts((0..30).map(|i| i.to_string()).collect(), 0);
+		let area = Bounds::new(point(px(50.0), px(top)), size(px(100.0), px(20.0)));
+		let out = s.cx.update(|w, _| e.show(area, &st, None, true, s.now, &Wake::default(), w));
+		assert_eq!((quads(&out, bg), quads(&e.popup, bg)), (0, 1));
+		let list = e.popup.iter().find_map(|p| match p {
+			Paint::Quad(q) if q.background == bg.into() => Some(q.bounds),
+			_ => None,
+		}).unwrap();
+		let (a, b) = (f32::from(list.top()), f32::from(list.bottom()));
+		assert!(a >= 0.0 && b <= bottom && b - a > 60.0, "{a} {b}");
+		assert!(if below { a > top } else { b <= top + 2.0 }, "{a} {b} {top}");
+	}
+}
+
 #[test]
 fn enter_on_the_completion_list_inserts_and_adds_no_line() {
 	let mut e = ed("let x = fo");

@@ -88,6 +88,68 @@ fn a_plugin_adds_commands_and_gets_its_options() {
 	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
 }
 
+// Enter in the command bar, with this answer to a question
+fn reply(j: &mut Jot, text: &str) {
+	j.mode = Mode::Edit;
+	j.cmd.clear();
+	j.answer(Some(text.to_owned()));
+	j.poll_plugins();
+}
+
+#[test]
+fn settings_files_share_functions_with_require() {
+	let mut j = jot_with("require", "greeting = 'Hi'\nlocal u = require('utils')\nassert(u == require('utils'))\njot.command('direct', function() u.greet('Ann') end)\njot.source('keys.lua')\njot.plugin('a')", &[
+		("utils.lua", "\u{feff}local M = {}\nfunction M.greet(name) jot.print(greeting, name) end\nfunction M.asked() return jot.ask('Name: ') end\nreturn M"),
+		("keys.lua", "jot.command('viaplugin', function() jot.print(require('a').name()) end)\njot.command('asks', function() jot.print('got ' .. require('utils').asked()) end)\njot.command('bad', function() require('broken') end)\njot.command('none', function() require('nothing') end)\njot.command('out', function() require('../utils') end)"),
+		("broken.lua", "\nerror('no luck')"),
+		("plugins/a/init.lua", "return { name = function() return jot.ask('Plugin: ') end }"),
+	]);
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	j.run(":direct");
+	assert_eq!(j.cmd, "Hi Ann");
+	for (command, want) in [(":viaplugin", "Eve"), (":asks", "got Eve")] {      // both wait for an answer
+		j.run(command);
+		reply(&mut j, "Eve");
+		assert_eq!(j.cmd, want);
+	}
+	for _ in 0..2 {                                      // not only the first time
+		j.run(":bad");
+		assert!(j.cmd.starts_with("E: keys.lua:3: broken.lua:2: no luck"), "{}", j.cmd);
+	}
+	j.run(":none");
+	assert_eq!(j.cmd, "E: keys.lua:4: there is no nothing.lua next to settings.lua, and no plugin nothing that is loaded by now");
+	j.run(":out");
+	assert!(j.cmd.contains("is not the name of a file"), "{}", j.cmd);
+	// a changed file counts when a file that uses it is sourced
+	fs::write(j.config_dir.join("utils.lua"), "return { asked = function() return 'new' end }").unwrap();
+	j.run(":asks");
+	reply(&mut j, "old");
+	assert_eq!(j.cmd, "got old");
+	let keys = j.config_dir.join("keys.lua");
+	j.source(&keys);
+	j.run(":asks");
+	assert_eq!(j.cmd, "got new");
+}
+
+// the examples of the tutor
+#[test]
+fn the_require_examples_of_the_tutor_work() {
+	let tutor = crate::TUTOR.replace("\r\n", "\n");
+	let part = |from: &str, to: &str| tutor[tutor.find(from).unwrap()..].split(to).next().unwrap().to_owned();
+	let utils = part("\tlocal M = {}", "The last line");
+	let keys = part("\tlocal utils = require", "The name is") + &part("\tjot.map(\"alt+h\"", "9.5 Coming");
+	let plugin = part("\treturn { name = function", "\n");
+	let mut j = jot_with("require-tutor", "jot.source('keys.lua')\njot.plugin('hello')", &[("utils.lua", &utils), ("keys.lua", &keys), ("plugins/hello/init.lua", &plugin)]);
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	let key = |j: &Jot, k: &str| j.keymap.iter().find(|m| crate::key_label(&m.0) == k).unwrap().1.clone();
+	let (g, h) = (key(&j, "alt+g"), key(&j, "alt+h"));
+	j.apply_key(&g);
+	assert_eq!(j.cmd, "Hello Ann");
+	j.apply_key(&h);
+	reply(&mut j, "Eve");
+	assert_eq!(j.plugins.copied.as_deref(), Some("Eve"));
+}
+
 #[test]
 fn options_are_merged_over_the_defaults() {
 	let mut j = jot_go("merge", "local defaults = { on = true, name = 'a', list = { 1, 2, 3 }, none = { 1 }, color = { add = 'x', del = 'y' }, deep = { a = { b = 1, c = 2 } } }\n\
@@ -540,6 +602,17 @@ fn files_folders_and_opening_at_a_place() {
 }
 
 #[test]
+fn file_exists_is_true_for_files_only() {
+	let mut j = jot_go("file_exists", "local e = jot.file_exists\n\
+		jot.print(e('sub/a.txt'), e(jot.cwd() .. '/sub/a.txt'), e('image.png'), e('sub'), e('nothing'), e(''), pcall(e))",
+		&[("sub/a.txt", "one")]);
+	fs::write(j.config_dir.join("image.png"), [0x89, 0xff, 0x00]).unwrap();
+	j.run(":go");
+	assert!(j.cmd.starts_with("true true true false false false false "), "{}", j.cmd);
+	assert!(j.cmd.contains("usage: jot.file_exists"), "{}", j.cmd);
+}
+
+#[test]
 fn a_plugin_is_loaded_again_on_request() {
 	let mut j = jot_with("reload", "jot.plugin('a', { word = 'hi' })", &[
 		("plugins/a/init.lua", "local o = ...\njot.on('save', function() jot.print('old') end)\njot.map('f5', function() end)\njot.command('old', function() jot.sleep(0.05) jot.print('late') end)"),
@@ -731,6 +804,16 @@ fn a_buffer_that_closes_can_be_read() {
 	}
 	assert_eq!(fs::read_to_string(j.config_dir.join("log.txt")).unwrap(), "+two1false false +one1false false ");
 	assert!(j.plugins.closed.is_empty());
+}
+
+#[test]
+fn another_buffer_that_closes_can_be_read() {
+	let mut j = jot_with("closed_other", "jot.on('close', function(b) jot.print(b:text()) end)", &[("one.txt", "one"), ("two.txt", "two")]);
+	j.run(":e one.txt");
+	j.run(":e two.txt");
+	j.run(":bd one.txt");
+	wait_until(&mut j, |j| j.cmd == "one");
+	assert_eq!(text(&j), "two");
 }
 
 // the code of a save and of "quit" is done before the window goes

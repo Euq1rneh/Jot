@@ -116,6 +116,7 @@ pub struct Plugins {
 	candidates: Option<(String, String)>,    // what `complete` has just given: "dir", "file", or "list" and the texts; "popup " in front: not in the status bar
 	in_popup: bool,                          // it had that
 	pub popup: Option<(String, Vec<String>)>,        // for the list over the text, which the window opens: what stays in front, and the texts
+	pub copied: Option<String>,              // jot.copy: for the clipboard, which the window can write to
 	pub note: Option<String>,                    // what a plugin had to say while a command was being typed
 }
 
@@ -127,7 +128,7 @@ impl Default for Plugins {
 			reader: Disk::default(), shown_tx, shown_rx,
 			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
 			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), watches: Watches::default(), sleeping: Vec::new(),
-			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, in_popup: false, popup: None, note: None,
+			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, in_popup: false, popup: None, copied: None, note: None,
 		}
 	}
 }
@@ -145,6 +146,11 @@ impl Plugins {
 	pub fn forget_file(&mut self, file: &str) {
 		self.handlers.retain(|h| !h.owner.is_empty() || h.file != file);
 	}
+}
+
+// where the last word of a line starts
+fn last_word(line: &str) -> usize {
+	line.trim_end_matches(|c: char| !c.is_whitespace()).len()
 }
 
 // a \0 in front: it is what was asked for, not an error
@@ -231,6 +237,10 @@ fn line_col(b: &Buffer, idx: usize) -> String {
 	format!("{} {}", line + 1, bytes + 1)
 }
 
+fn read_lua(path: &Path) -> Result<String, String> {
+	std::fs::read_to_string(path).map(|t| t.trim_start_matches('\u{feff}').to_owned()).map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
 // "<function 3>" is what the list of shortcuts holds for a function that jot.map was given
 pub fn function_key(text: &str) -> Option<i64> {
 	text.strip_prefix("<function ")?.strip_suffix('>')?.parse().ok()
@@ -306,6 +316,11 @@ impl Jot {
 		}
 	}
 
+	// a file is sourced, not by another one
+	pub fn sourcing(&mut self) {
+		self.lua_error(("sourcing",));
+	}
+
 	pub fn settings_start(&mut self) {
 		self.plugins.done.clear();
 		self.plugins.close_kept("");        // those of the configuration files: what opened them is gone
@@ -377,8 +392,16 @@ impl Jot {
 	}
 
 	fn plugin_file(&self, name: &str, file: &str) -> Result<String, String> {
-		let path = self.config_dir.join(PLUGINS_DIR_NAME).join(name).join(format!("{file}.lua"));
-		std::fs::read_to_string(&path).map(|t| t.trim_start_matches('\u{feff}').to_owned()).map_err(|e| format!("cannot open {}: {e}", path.display()))
+		read_lua(&self.config_dir.join(PLUGINS_DIR_NAME).join(name).join(format!("{file}.lua")))
+	}
+
+	// require("utils") in a configuration file
+	fn own_file(&self, name: &str) -> Result<String, String> {
+		let path = self.config_dir.join(format!("{name}.lua"));
+		if !path.exists() {
+			return Err(format!("there is no {name}.lua next to {SETTINGS_FILE}, and no plugin {name} that is loaded by now"));
+		}
+		read_lua(&path)
 	}
 
 	fn forget_plugin(&mut self, name: &str) {
@@ -719,13 +742,32 @@ impl Jot {
 
 	// `head` is the command with its space, `line` what comes after it
 	fn ask_candidates(&mut self, head: &str, line: &str) -> Option<(String, Vec<String>)> {
-		let word_at = if head.is_empty() { 0 } else { line.trim_end_matches(|c: char| !c.is_whitespace()).len() };
-		let (before, word) = line.split_at(word_at);
+		let (before, word) = line.split_at(if head.is_empty() { 0 } else { last_word(line) });
 		(self.plugins.candidates, self.plugins.in_popup) = (None, false);
 		match self.plugins.asking.as_ref().map(|q| q.n) {
 			Some(n) => self.run_behind_bar(("complete", n, word, line)),
 			None => self.run_behind_bar(("complete", head.trim_start_matches(':').trim_end(), word, line)),
 		}
+		self.given_candidates(head, before, line)
+	}
+
+	// Ctrl+Space in a window with `complete`: the list for what is in front of the caret. In a box that is its line, and
+	// of a text that is not a path only the last word.
+	pub fn complete_window(&mut self, id: u64) {
+		let Some(w) = self.plugins.window(id) else { return };
+		let start = w.ed.buf.line_to_char(w.ed.buf.line_col(w.ed.caret).0);
+		let line = w.ed.buf.slice_string(start, w.ed.caret);
+		let (before, word) = line.split_at(if w.multiline { last_word(&line) } else { 0 });
+		self.plugins.candidates = None;
+		self.run_lua(("complete_window", id.to_string(), word, line.as_str()));
+		let Some((head, texts)) = self.given_candidates("", before, &line) else { return };
+		let Some(w) = self.plugins.window(id) else { return };
+		w.ed.popup_colors = self.theme.popup;
+		w.ed.open_texts(texts, start + head.chars().count());
+	}
+
+	// What `complete` has given. `before` is the part of `line` that stays when it is not a path.
+	fn given_candidates(&mut self, head: &str, before: &str, line: &str) -> Option<(String, Vec<String>)> {
 		let (kind, texts) = self.plugins.candidates.take()?;
 		let kind = kind.strip_prefix("popup ").inspect(|_| self.plugins.in_popup = true).unwrap_or(&kind);
 		if kind != "list" {
@@ -767,6 +809,7 @@ impl Jot {
 				self.cmd = a.to_owned();
 				self.keep_typed(typed);
 			}
+			"copy" => self.plugins.copied = Some(a.to_owned()),
 			"show" => {
 				self.panel.focus = false;
 				self.open_output(a);
@@ -813,6 +856,7 @@ impl Jot {
 			}
 			"read" => self.read_file(a),
 			"list" => self.list_folder(a),
+			"file exists" => Ok(if self.resolve(a).is_file() { "yes" } else { "" }.to_owned()),
 			"frozen" => Ok(if self.frozen() { "yes" } else { "" }.to_owned()),
 			_ => return None,
 		})
@@ -862,12 +906,14 @@ impl Jot {
 		}
 	}
 
+	// `plugin`: whose code asks for it, "" for a configuration file
 	fn load_module(&mut self, name: &str, plugin: &str) -> Option<String> {
 		let ok = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) && !name.contains("..");
 		if !ok {
 			return Some(format!("'{name}' is not the name of a file or a plugin"));
 		}
-		match self.plugin_file(plugin, name) {
+		let text = if plugin.is_empty() { self.own_file(name) } else { self.plugin_file(plugin, name) };
+		match text {
 			Ok(text) => self.lua_error(("module", plugin, name, text)).map(|(_, e)| e),
 			Err(e) => Some(e),
 		}

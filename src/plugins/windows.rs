@@ -183,6 +183,7 @@ pub struct Win {
 	pub colors: [Option<Rgba>; 5],       // in the order of COLORS; None: the one of the theme
 	pub input: bool,             // a line to type in
 	pub multiline: bool,         // ... or a box for a longer text; `input` is set too
+	pub completes: bool,         // Ctrl+Space opens a list of what can be typed in it
 	chosen: bool,                // of the windows of its call, this one was given the keyboard (w:focus, a click)
 	gap: usize,                  // empty rows between two lines, which the plugin does not have to count
 	pub ed: Editor,
@@ -192,6 +193,7 @@ pub struct Win {
 	coming: Option<(PathBuf, Option<usize>)>,    // a file that is being read, and the line to highlight
 	newest: Arc<AtomicU64>,      // the number of that, to skip the ones before it
 	pub hover: Option<usize>,    // the line under the pointer, from 1
+	pub held: Option<((usize, usize), bool)>,    // the left button went down in it and is still held: the last place that the plugin knows, and whether it was dragged there
 	pub wheel_rest: f32,         // the part of a line that the wheel has moved
 }
 
@@ -233,7 +235,7 @@ pub struct Place {
 #[derive(Clone, PartialEq, Debug)]
 pub struct WinEvent {
 	pub win: u64,
-	pub what: &'static str,      // "key", "text", "click", "hover", "wheel", "size", "outside", or "results" of a list
+	pub what: &'static str,      // "key", "text", "click", "drag", "release", "hover", "wheel", "size", "outside", or "results" of a list
 	pub text: Option<String>,    // the key, or the text of an input window
 	pub n: Option<i64>,          // how many clicks, or lines of the wheel
 	pub at: Option<(usize, usize)>,      // the line and the column, from 1; the column in bytes
@@ -390,6 +392,11 @@ impl Win {
 		(line - 1).is_multiple_of(self.step()).then(|| ((line - 1) / self.step() + 1, col))
 	}
 
+	// the same, and a gap counts for the line above it
+	pub fn nearest_line(&self, (line, col): (usize, usize)) -> (usize, usize) {
+		((line - 1) / self.step() + 1, col)
+	}
+
 	fn select(&mut self, line: Option<usize>, middle: bool) {
 		self.selected = line.map(|l| l.min(self.ed.buf.len_lines() - 1));
 		if let Some(l) = self.selected {
@@ -419,6 +426,7 @@ impl Win {
 		}
 		let scroll = self.ed.scroll;
 		self.ed.load(Buffer::from_text(text));
+		self.ed.close_completion();
 		self.ed.changed = false;
 		if self.input {
 			self.ed.jump_to(self.ed.buf.len_chars());
@@ -429,7 +437,8 @@ impl Win {
 	}
 
 	// w:put: `text` over what is there, from the line `line` (from 0). `col` counts cells from 0, or is "center" or "right".
-	fn put(&mut self, line: usize, col: &str, cols: usize, text: &str, color: Option<Rgba>) {
+	// `paint` is the color of the text and the one behind it.
+	fn put(&mut self, line: usize, col: &str, cols: usize, text: &str, paint: [Option<Rgba>; 2]) {
 		if self.file.is_some() || self.coming.is_some() {
 			self.set("");
 		}
@@ -456,47 +465,51 @@ impl Win {
 			// the colors of that line: none is left under the new text, and what is behind it may have moved
 			let end = a + new.len();
 			let mut kept = Vec::new();
-			for (l, f, t, c) in colors {
+			for (l, f, t, c, behind) in colors {
 				if l != row {
-					kept.push((l, f, t, c));
+					kept.push((l, f, t, c, behind));
 					continue;
 				}
 				if f < a {
-					kept.push((l, f, t.min(a), c));
+					kept.push((l, f, t.min(a), c, behind));
 				}
 				if t > b {
-					kept.push((l, f.max(b) - b + end, if t == usize::MAX { t } else { t - b + end }, c));
+					kept.push((l, f.max(b) - b + end, if t == usize::MAX { t } else { t - b + end }, c, behind));
 				}
 			}
-			kept.extend(color.map(|c| (row, a, end, c)));
+			kept.extend(with_layer(paint).map(|(c, behind)| (row, a, end, c, behind)));
 			colors = kept;
 		}
 		self.replace(&lines.join("\n"));
 		self.ed.colors = colors;
 	}
 
-	// What w:set and the others change. `first` and `b` are the texts of window_host, and `color` is the one that `b` names;
-	// `cols` is how wide the window is.
-	fn change(&mut self, what: &str, n: &Numbers, first: &str, b: &str, color: Option<Rgba>, cols: usize) -> Result<(), String> {
-		// w:put has the text after the color
-		let (name, text) = b.split_once('\0').unwrap_or((b, ""));
-		let no_color = || format!("'{name}' is not a color: a name of jot.color, or \"#282a36\"");
+	// What w:set and the others change. `first` and `b` are the texts of window_host, and `paint` has the colors that `b`
+	// names; `cols` is how wide the window is.
+	fn change(&mut self, what: &str, n: &Numbers, first: &str, b: &str, paint: [Option<Rgba>; 2], cols: usize) -> Result<(), String> {
+		// w:put and w:color name the color of the text and the one behind it, and w:put has the text after them
+		let mut parts = b.splitn(3, '\0');
+		let names = [(); 2].map(|_| parts.next().unwrap_or(""));
+		let text = parts.next().unwrap_or("");
+		let wrong = (0..2).find(|&i| paint[i].is_none() && !names[i].is_empty()).map(|i| names[i]);
+		let no_color = |name: &str| format!("'{name}' is not a color: a name of jot.color, or \"#282a36\"");
 		match what {
 			"keep" => (self.keep, self.owner) = (true, b.to_owned()),
+			"complete" => self.completes = true,
 			"set" if self.input => self.set_input(b),
 			"set" => self.set(b),
 			"select" => match &mut self.coming {
 				Some((_, line)) => *line = n.get(0).map(|l| l.max(1) as usize),
 				None => self.select(n.get(0).map(|l| (l.max(1) - 1) as usize * self.step()), false),
 			},
+			"color" | "put" if let Some(name) = wrong => return Err(no_color(name)),
 			"color" => {
-				let color = color.ok_or_else(no_color)?;
-				self.ed.colors.push(((n.from_1(0) - 1) * self.step(), n.from_1(1) - 1, n.get(2).map_or(usize::MAX, |to| to.max(0) as usize), color));
+				let (line, from, to) = ((n.from_1(0) - 1) * self.step(), n.from_1(1) - 1, n.get(2).map_or(usize::MAX, |to| to.max(0) as usize));
+				self.ed.colors.extend(with_layer(paint).map(|(c, behind)| (line, from, to, c, behind)));
 			}
 			"put" if self.input => return Err("a window with input has only its text (w:set)".to_owned()),
-			"put" if color.is_none() && !name.is_empty() => return Err(no_color()),
 			"put" if n.from_1(0) > 100_000 || first.parse().is_ok_and(|col: usize| col > 10_000) => return Err("this place is too far away".to_owned()),
-			"put" => self.put(n.from_1(0) - 1, first, cols, text, color),
+			"put" => self.put(n.from_1(0) - 1, first, cols, text, paint),
 			"move" => {
 				self.wish = self.wish.with(n, self.input && !self.multiline);
 				if n.get(12).is_some() {
@@ -506,10 +519,10 @@ impl Win {
 			"look" => {
 				let Some(part) = first.strip_prefix("color ") else { return self.set_look(first, b) };
 				let i = COLORS.iter().position(|c| *c == part).ok_or_else(|| format!("a window has no color '{part}', only {}", COLORS.join(", ")))?;
-				if color.is_none() && b != "default" {
-					return Err(no_color());
+				if paint[0].is_none() && b != "default" {
+					return Err(no_color(b));
 				}
-				self.colors[i] = color;             // "default": the one of the theme
+				self.colors[i] = paint[0];             // "default": the one of the theme
 			}
 			other => unreachable!("prelude.lua asked for win {other}"),
 		}
@@ -563,6 +576,11 @@ impl Win {
 			self.select(line.map(|l| l - 1), true);
 		}
 	}
+}
+
+// the color of the text and the one behind it, those that are there, with whether it is behind
+fn with_layer(paint: [Option<Rgba>; 2]) -> impl Iterator<Item = (Rgba, bool)> {
+	paint.into_iter().zip([false, true]).filter_map(|(c, behind)| Some((c?, behind)))
 }
 
 fn one_line(s: &str) -> String {
@@ -729,7 +747,7 @@ impl Plugins {
 		let call = if e.win == 0 { self.keyboard().map(|h| h.call) } else { self.window(e.win).map(|w| w.call) };
 		let Some(h) = self.windows.holders.iter_mut().find(|h| Some(h.call) == call) else { return };
 		// only where the pointer is now matters, and what is typed by now
-		if matches!(e.what, "hover" | "text") && h.events.back().is_some_and(|b| b.what == e.what && b.win == e.win) {
+		if matches!(e.what, "hover" | "text" | "drag") && h.events.back().is_some_and(|b| b.what == e.what && b.win == e.win) {
 			h.events.pop_back();
 		}
 		h.events.push_back(e);
@@ -899,9 +917,10 @@ impl Jot {
 				self.wake.now();
 			}
 			_ => {
-				let color = self.theme_color(b.split('\0').next().unwrap_or(""));
+				let mut names = b.split('\0');
+				let paint = [(); 2].map(|_| self.theme_color(names.next().unwrap_or("")));
 				let w = &mut self.plugins.windows.list[i];
-				w.change(what, &n, first, b, color, place.cols)?;
+				w.change(what, &n, first, b, paint, place.cols)?;
 				if what == "move" && n.len(2).or(n.len(3)).is_some() && w.external.is_some() {
 					let size = w.external_size(self.plugins.windows.size);
 					w.external = Some(External { size, opened: true, resize: true });
@@ -926,11 +945,11 @@ impl Jot {
 			title: one_line(title), title_pos: TitlePos::Left, title_size: TextSize::Part(1.0),
 			footer: String::new(), footer_pos: TitlePos::Left, footer_size: TextSize::Part(1.0),
 			border: None, movable: false, resizable: false, external: None, colors: [None; 5],
-			input: input.is_some(), multiline, chosen: false,
+			input: input.is_some(), multiline, completes: false, chosen: false,
 			gap: if input.is_some() { 0 } else { n.get(12).unwrap_or(0).clamp(0, 100) as usize },
 			ed: Editor::new(), selected: None,
 			file: None, stamp: None, coming: None, newest: Arc::default(),
-			hover: None, wheel_rest: 0.0,
+			hover: None, held: None, wheel_rest: 0.0,
 		};
 		w.ed.boxed = true;
 		if let Some(text) = input {

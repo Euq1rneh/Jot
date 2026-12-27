@@ -143,7 +143,7 @@ impl External {
 
 impl Render for External {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-		let (id, view) = (self.id, self.view.clone());
+		let (id, view, list) = (self.id, self.view.clone(), self.view.clone());
 		view.update(cx, |v, cx| v.tick(window, cx));
 		self.take_over(window, cx);
 		let (inner, colors, focus, font, font_px, cell) = self.view.update(cx, |v, cx| {
@@ -160,6 +160,7 @@ impl Render for External {
 		div().relative().size_full().bg(colors[0]).font(font).text_color(colors[1]).text_size(px(font_px)).line_height(px(cell.1)).whitespace_nowrap()
 			.track_focus(&focus).on_key_down(cx.listener(Self::on_key))
 			.children(inner)
+			.child(gpui::canvas(|_, _, _| (), move |_, _, window, cx| list.update(cx, |v, cx| if v.keys_outside() == Some(id) { paint_all(&mut v.active().popup, window, cx) })).absolute().size_full())
 			.children(view.read(cx).jot.frozen().then(|| div().absolute().inset_0().occlude()))
 	}
 }

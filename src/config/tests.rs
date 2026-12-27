@@ -37,7 +37,7 @@ fn errors_name_the_line_and_stop_the_file() {
 
 #[test]
 fn a_file_has_no_way_to_files_or_programs() {
-	for name in ["os", "io", "package", "require", "debug", "load", "loadfile", "dofile"] {
+	for name in ["os", "io", "package", "debug", "load", "loadfile", "dofile"] {
 		assert_eq!(asked(&format!("assert({name} == nil)")).1, Ok(()), "{name}");
 	}
 	assert!(run(&new_lua(), "t.lua", "\x1bLua", &mut |_, _, _| None).is_err(), "compiled Lua is refused");
