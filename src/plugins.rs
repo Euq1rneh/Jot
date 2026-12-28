@@ -1,5 +1,5 @@
-// Plugins: folders with Lua code in <config>/plugins. All of them are loaded but those in DISABLED_FILE, and jot.plugin in
-// settings.lua gives one its options. How their calls are run and paused is in config/prelude.lua, what they ask of Jot is here.
+// Plugins: folders with Lua code, in <config>/plugins or where jot.plugin says. Those that jot.plugin names are loaded, but not
+// those in DISABLED_FILE, and it gives them their options. How their calls are run and paused is in config/prelude.lua, what they ask of Jot is here.
 //
 // jot.run, jot.ask and jot.sleep pause the call that asks, under a number. When Jot has what it waits for (a frame
 // looks: poll_plugins), the call goes on with it. So Lua runs in the thread of the window, always between two things
@@ -85,7 +85,9 @@ type Done = (i64, i32);
 
 pub struct Plugins {
 	list: Vec<Plugin>,
-	done: Vec<String>,                       // the plugins that settings.lua has named, while it runs
+	done: Vec<String>,                       // the plugins that settings.lua has named, or a plugin it named, while it runs
+	elsewhere: Vec<(String, PathBuf)>,       // the plugins that are not in the plugins folder, and where they are
+	loading: Vec<String>,                    // the plugin whose init.lua runs, and those that led to it
 	commands: Vec<(String, String)>,         // the command and its plugin
 	load_error: Option<String>,              // the first error since settings.lua started
 	tx: mpsc::Sender<Done>,
@@ -126,7 +128,7 @@ impl Default for Plugins {
 		let (shown_tx, shown_rx) = mpsc::channel();
 		Self {
 			reader: Disk::default(), shown_tx, shown_rx,
-			list: Vec::new(), done: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
+			list: Vec::new(), done: Vec::new(), elsewhere: Vec::new(), loading: Vec::new(), commands: Vec::new(), load_error: None, tx, rx, running: Vec::new(), finished: Vec::new(), frozen: None, after_thaw: Vec::new(), saving: None, leaving: None, folder: None, quit_told: false, handlers: Vec::new(),
 			events: VecDeque::new(), closed: Vec::new(), calls: VecDeque::new(), chain: ",".to_owned(), entered: (0, String::new()), windows: Windows::default(), watches: Watches::default(), sleeping: Vec::new(),
 			questions: VecDeque::new(), asking: None, answers: Vec::new(), candidates: None, in_popup: false, popup: None, copied: None, note: None,
 		}
@@ -288,23 +290,34 @@ impl Running {
 impl Jot {
 	// ---------------------------------------------------------------- loading
 
-	// jot.plugin("git"): only what settings.lua names runs. A plugin that fails is reported when the files are done, and does not stop settings.lua.
-	fn load_plugin(&mut self, name: &str, asked_by: &str) -> Option<String> {
+	// jot.plugin("git"): only what settings.lua names runs, and what such a plugin names (`asked_by`). A plugin that fails is
+	// reported when the files are done, and does not stop settings.lua. When no file runs, the plugin that asks gets the error.
+	// `folder` is where it is, "" for the plugins folder.
+	fn load_plugin(&mut self, name: &str, folder: &str, asked_by: &str) -> Option<String> {
 		let settings = path_key(&self.config_dir.join(SETTINGS_FILE));
-		if !asked_by.is_empty() || self.source_stack.len() != 1 || path_key(&self.source_stack[0]) != settings {
-			return Some(format!("plugins are named in {SETTINGS_FILE}, nowhere else"));
+		if asked_by.is_empty() && (self.source_stack.len() != 1 || path_key(&self.source_stack[0]) != settings) {
+			return Some(format!("plugins are named in {SETTINGS_FILE} or by a plugin, nowhere else"));
 		}
 		if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
 			return Some(format!("'{name}' is not the name of a folder in {PLUGINS_DIR_NAME}"));
 		}
 		let name = &self.plugin_folder(name).unwrap_or_else(|| name.to_owned());
+		if self.plugins.loading.contains(name) {
+			return Some(format!("{name} is being loaded already"));
+		}
+		self.plugins.elsewhere.retain(|p| p.0 != *name);
+		if !folder.is_empty() {
+			let folder = self.resolve(folder);
+			self.plugins.elsewhere.push((name.clone(), folder));
+		}
 		self.plugins.done.push(name.to_owned());
+		let later = !self.source_stack.is_empty();
 		if self.disabled_plugins().contains(name) {
 			self.disable_now(name);
-		} else {
-			self.load_now(name);
+			return (!later).then(|| format!("{name} is disabled (:plugin {name} enable)"));
 		}
-		None
+		self.load_now(name);
+		if later { None } else { self.plugins.load_error.take().map(|e| e.trim_start_matches("E: ").to_owned()) }
 	}
 
 	// settings.lua is done: what it does not name any more stops
@@ -323,6 +336,7 @@ impl Jot {
 
 	pub fn settings_start(&mut self) {
 		self.plugins.done.clear();
+		self.plugins.elsewhere.clear();
 		self.plugins.close_kept("");        // those of the configuration files: what opened them is gone
 		self.lua_error(("settings",));
 	}
@@ -332,12 +346,20 @@ impl Jot {
 		self.plugins.list.push(Plugin { name: name.to_owned(), loaded: false, error: None });
 	}
 
-	// the folders in plugins that are one
+	// where the files of a plugin are
+	fn plugin_dir(&self, name: &str) -> PathBuf {
+		let elsewhere = self.plugins.elsewhere.iter().find(|p| p.0 == name).map(|p| p.1.clone());
+		elsewhere.unwrap_or_else(|| self.config_dir.join(PLUGINS_DIR_NAME).join(name))
+	}
+
+	// the folders in plugins that are one, and those that are elsewhere
 	fn plugin_folders(&self) -> Vec<String> {
 		let dir = std::fs::read_dir(self.config_dir.join(PLUGINS_DIR_NAME)).into_iter().flatten();
 		let mut names: Vec<String> = dir.flatten().filter(|e| e.path().join(format!("{INIT}.lua")).is_file())
 			.filter_map(|e| e.file_name().into_string().ok()).filter(|n| !n.starts_with('.')).collect();
+		names.extend(self.plugins.elsewhere.iter().filter(|p| p.1.join(format!("{INIT}.lua")).is_file()).map(|p| p.0.clone()));
 		names.sort();
+		names.dedup();
 		names
 	}
 
@@ -355,11 +377,16 @@ impl Jot {
 
 	fn load_now(&mut self, name: &str) {
 		self.forget_plugin(name);
-		let folder = self.config_dir.join(PLUGINS_DIR_NAME).join(name);
+		let folder = self.plugin_dir(name);
 		let result = match self.plugin_file(name, INIT) {
-			Err(_) if !folder.is_dir() => Some(format!("{SETTINGS_FILE} names this plugin, but there is no folder {name} in {}", self.config_dir.join(PLUGINS_DIR_NAME).display())),
+			Err(_) if !folder.is_dir() => Some(format!("there is no folder {}", folder.display())),
 			Err(_) if !folder.join(format!("{INIT}.lua")).exists() => Some(format!("there is no {INIT}.lua in {}", folder.display())),
-			Ok(text) => self.lua_error(("load", name, text)).map(|(_, e)| e),
+			Ok(text) => {
+				self.plugins.loading.push(name.to_owned());
+				let failed = self.lua_error(("load", name, text)).map(|(_, e)| e);
+				self.plugins.loading.pop();
+				failed
+			}
 			Err(e) => Some(e),
 		};
 		if result.is_some() {
@@ -373,7 +400,7 @@ impl Jot {
 	}
 
 	fn help_file(&self, name: &str) -> PathBuf {
-		self.config_dir.join(PLUGINS_DIR_NAME).join(name).join("doc").join(format!("{name}.txt"))
+		self.plugin_dir(name).join("doc").join(format!("{name}.txt"))
 	}
 
 	// the name of a plugin as its folder has it, and its help page; one that is disabled has it too
@@ -392,7 +419,7 @@ impl Jot {
 	}
 
 	fn plugin_file(&self, name: &str, file: &str) -> Result<String, String> {
-		read_lua(&self.config_dir.join(PLUGINS_DIR_NAME).join(name).join(format!("{file}.lua")))
+		read_lua(&self.plugin_dir(name).join(format!("{file}.lua")))
 	}
 
 	// require("utils") in a configuration file
@@ -800,7 +827,10 @@ impl Jot {
 			}
 			"create" | "rename" | "delete" => return self.change_file(what, a, b).err(),
 			"relist" => self.list_again(a, b),
-			"plugin" => return self.load_plugin(a, b),
+			"plugin" => {
+				let (name, folder) = a.split_once('\0').expect("the prelude sends a folder");
+				return self.load_plugin(name, folder, b);
+			}
 			"module" => return self.load_module(a, b),
 			"command" => return self.add_command(a, b).err(),
 			"candidates" => self.plugins.candidates = Some((a.to_owned(), b.to_owned())),

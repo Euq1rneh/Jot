@@ -136,6 +136,8 @@ function jot.keymap(key)
 	return list
 end
 
+local function is_path(path) return type(path) == "string" and path:find("%S") end
+
 function jot.source(file)
 	if type(file) ~= "string" then error('usage: jot.source("colors.lua")', 2) end
 	call("source", file)
@@ -154,10 +156,13 @@ function jot.theme(file)
 	call("theme", file)
 end
 
-function jot.plugin(name, opts)
-	if type(name) ~= "string" or opts ~= nil and type(opts) ~= "table" then error('usage: jot.plugin("git"), or jot.plugin("git", { program = "git" })', 2) end
+-- `folder` is for a plugin that is not in the plugins folder
+function jot.plugin(name, opts, folder)
+	if type(name) ~= "string" or opts ~= nil and type(opts) ~= "table" or folder ~= nil and not is_path(folder) then
+		error('usage: jot.plugin("git"), and { program = "git" } and the path of its folder after it if needed', 2)
+	end
 	options[name] = opts or {}
-	call("plugin", name, owner)
+	call("plugin", name .. "\0" .. (folder or ""), owner)
 end
 
 -- a table with names in it, or an empty one, and not a list
@@ -354,8 +359,6 @@ function jot.write(path, text)
 	if type(path) ~= "string" or type(text) ~= "string" then error('usage: jot.write("file.txt", "text")', 2) end
 	call("write", path, text)
 end
-
-local function is_path(path) return type(path) == "string" and path:find("%S") end
 
 -- a new empty file, or a folder when there is a "/" at the end. The folders above it are made too. Fails if it is there already.
 function jot.create(path)
@@ -559,6 +562,12 @@ function methods:file(path, line)
 	local usage = 'w:file("file.txt", line)'
 	if type(path) ~= "string" then error("usage: " .. usage, 2) end
 	ask("win file", win(usage, self) .. places(usage, 2, line), path)
+end
+
+function methods:buf(buf, line)
+	local usage = 'w:buf(jot.buf(), line)'
+	if getmetatable(buf) ~= Buf then error("usage: " .. usage, 2) end
+	ask("win buf", win(usage, self) .. places(usage, 2, line), buf.id)
 end
 
 function methods:move(opts)

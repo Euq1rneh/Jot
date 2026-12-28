@@ -957,7 +957,7 @@ A folder that settings.lua does not name does nothing.
 A plugin can do anything you can: read and delete files, start programs.
 So only name plugins that you trust.
 
-These commands work while Jot runs, for the plugins that settings.lua names:
+These commands work while Jot runs, for the plugins that settings.lua names, or a plugin in it starts:
 
 	:help hello             its help page, if it has one: what it does, its commands and its options
 	:plugin                 list the plugins, their commands and their last errors, and the folders that settings.lua does not name
@@ -972,6 +972,11 @@ If a plugin has options, they go into its line:
 	jot.plugin("hello", { greeting = "Good morning" })
 
 The plugins are loaded in the order of these lines.
+
+A plugin can also stay in another folder, for example where you work on it.
+Its path comes after the options:
+
+	jot.plugin("hello", {}, "D:/projects/hello")
 
 Which key runs a command of a plugin is up to you, in keybindings.lua: jot.map("ctrl+shift+h", ":hello<CR>").
 
@@ -993,6 +998,7 @@ After a change, :plugin hello reload loads it again.
 
 A larger plugin can have more files: require("part") runs part.lua of the same folder and gives what it returns, or what the plugin named part returns when there is one.
 So a plugin can offer functions to other plugins and to your settings: they get what its init.lua returns.
+A plugin can also start another one with jot.plugin("name", { ... }), as settings.lua does, for example to manage plugins for you.
 With this at the end of init.lua, require("hello").name() asks for a name and gives it:
 
 	return { name = function() return jot.ask("Your name: ") end }
@@ -1865,6 +1871,7 @@ Filling it
 	[w:select](*win-select*)                    highlights a line
 	[w:color](*win-color*)                     colors a part of a line
 	[w:file](*win-file*)                      shows a file
+	[w:buf](*win-buf*)                       shows an open buffer
 
 Afterwards
 	[w:move](*win-move*)                      changes its place or its look
@@ -2106,6 +2113,23 @@ The file is read in the background, so a large one does not hold you up.
 Example:
 
 	w:file("src/main.rs", 10)
+
+It shows what is on the disk.
+For changes that are not saved yet see [w:buf](*win-buf*).
+
+
+== w:buf(buf, line) == *win-buf*
+
+Shows an open buffer, with its colors and with the changes that are not saved yet.
+It goes to the line if you name one.
+A buffer without a file works too.
+
+Example:
+
+	w:buf(jot.buf(), 10)
+
+The window keeps the text that the buffer has at that moment.
+After the buffer has changed, call it again.
 
 
 == w:move({ ... }) == *win-move*

@@ -88,6 +88,66 @@ fn a_plugin_adds_commands_and_gets_its_options() {
 	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
 }
 
+#[test]
+fn a_plugin_can_start_other_plugins() {
+	let mut j = jot_with("manager", "jot.plugin('m')", &[
+		("plugins/m/init.lua", "jot.source(jot.data() .. '/list.lua') jot.command('start', function(name) jot.plugin(name, { word = 'later' }) jot.print('started') end)"),
+		("data/m/list.lua", "jot.plugin('a', { word = 'first' })"),
+		("plugins/a/init.lua", "local opts = ... jot.command('a', function() jot.print(opts.word) end)"),
+		("plugins/bad/init.lua", "error('no luck')"),
+		("plugins/round/init.lua", "jot.plugin('back')"),
+		("plugins/back/init.lua", "jot.plugin('round')"),
+	]);
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	let mut said = |c: &str| { j.run(c); j.cmd.clone() };
+	assert_eq!(said(":a"), "first");
+	assert_eq!((said(":start a"), said(":a")), ("started".to_owned(), "later".to_owned()));
+	assert_eq!((said(":plugin a reload"), said(":a")), ("a is loaded again".to_owned(), "later".to_owned()));
+	assert!(said(":start bad").contains("no luck"));
+	assert!(said(":start nothing").contains("there is no folder "));
+	assert!(said(":start round").contains("round is being loaded already"));
+	said(":plugin a disable");
+	assert!(said(":start a").contains("a is disabled"));
+	said(":plugin a enable");
+	assert_eq!((said(":plugin m reload"), said(":a")), ("m is loaded again".to_owned(), "first".to_owned()));
+	// without the one that started them they stop too
+	let settings = j.config_dir.join(SETTINGS_FILE);
+	fs::write(&settings, "").unwrap();
+	j.source(&settings);
+	j.run(":a");
+	assert_eq!(j.cmd, "E: Unknown command a");
+}
+
+#[test]
+fn a_plugin_can_be_in_another_folder() {
+	let settings = "jot.plugin('a', { word = 'Hi' }, jot.cwd() .. '/repo/one')\njot.plugin('b')";
+	let mut j = jot_with("elsewhere", settings, &[
+		("repo/one/init.lua", "local opts, part = ..., require('part') jot.command('a', function() jot.print(opts.word, part) end) return { x = 'from a' }"),
+		("repo/one/part.lua", "return 'part'"),
+		("repo/one/doc/a.txt", "HELP OF A"),
+		("plugins/a/init.lua", "error('not this one')"),
+		("plugins/b/init.lua", "jot.command('other', function() jot.print(require('a').x) end)"),
+	]);
+	assert!(j.cmd.starts_with("Sourced"), "{}", j.cmd);
+	let mut said = |c: &str| { j.run(c); j.cmd.clone() };
+	assert_eq!((said(":a"), said(":other")), ("Hi part".to_owned(), "from a".to_owned()));
+	assert_eq!((said(":plugin a disable"), said(":a")), ("a is disabled".to_owned(), "E: Unknown command a".to_owned()));
+	assert_eq!((said(":plugin a enable"), said(":a")), ("a is enabled".to_owned(), "Hi part".to_owned()));
+	let part = j.config_dir.join("repo/one/part.lua");
+	fs::write(part, "return 'new'").unwrap();
+	j.run(":plugin a reload");
+	j.run(":a");
+	assert_eq!(j.cmd, "Hi new");
+	assert_eq!(j.plugins_with_help(), ["a"]);
+	j.run(":help a");
+	assert!(text(&j).contains("HELP OF A"));
+	// without a folder it is the one in plugins again
+	let settings = j.config_dir.join(SETTINGS_FILE);
+	fs::write(&settings, "jot.plugin('a')").unwrap();
+	j.source(&settings);
+	assert!(j.cmd.contains("not this one"), "{}", j.cmd);
+}
+
 // Enter in the command bar, with this answer to a question
 fn reply(j: &mut Jot, text: &str) {
 	j.mode = Mode::Edit;
@@ -189,7 +249,7 @@ fn a_plugin_that_cannot_be_loaded_is_reported_and_the_rest_goes_on() {
 	j.run(":fine");
 	assert_eq!(j.cmd, "yes");
 	j.run(":plugin");
-	assert!(text(&j).contains("bad  not loaded\n") && text(&j).contains("gone: settings.lua names this plugin") && text(&j).contains("good  :fine"), "{}", text(&j));
+	assert!(text(&j).contains("bad  not loaded\n") && text(&j).contains("gone: there is no folder ") && text(&j).contains("good  :fine"), "{}", text(&j));
 
 	for (settings, says) in [
 		("jot.command('w', 'x')", "usage: jot.command"),
@@ -769,7 +829,7 @@ fn a_plugin_stays_disabled_until_it_is_enabled() {
 	// it names what is not there, and the others run
 	fs::write(k.config_dir.join(SETTINGS_FILE), "jot.plugin('gone') jot.plugin('notes') jot.plugin('a')").unwrap();
 	let said = run(&mut k, &format!(":source {settings}"));
-	assert!(said.starts_with("E: ") && said.contains("settings.lua names this plugin, but there is no folder gone in "), "{said}");
+	assert!(said.starts_with("E: ") && said.contains("there is no folder ") && said.contains("gone"), "{said}");
 	assert_eq!(run(&mut k, ":aa"), "a nil");
 	k.run(":plugin");
 	assert!(text(&k).contains("gone  not loaded") && text(&k).contains("there is no init.lua in "), "{}", text(&k));
@@ -1189,4 +1249,41 @@ fn a_plugin_knows_the_working_folder_and_has_one_for_its_data() {
 	fs::write(j.config_dir.join("data"), "").unwrap();
 	j.run(":count");
 	assert!(j.cmd.starts_with("E: a/init.lua:3: cannot create "), "{}", j.cmd);
+}
+
+#[test]
+fn a_window_shows_a_buffer_with_what_is_not_saved() {
+	let mut j = jot_with("window_buf", "jot.plugin('a')", &[
+		("plugins/a/init.lua", "jot.command('peek', function(arg)\n\
+				local buf = jot.buf()\n\
+				local w = jot.window({ cols = 9, rows = 2 })\n\
+				w:buf(buf, 2)\n\
+				if arg == 'edit' then buf:insert('new ') end\n\
+				if arg == 'again' then buf:insert('new ') w:buf(buf, 99) end\n\
+				if arg == 'file' then w:file(buf.path, 1) end\n\
+				jot.wait(w)\n\
+			end)\n\
+			jot.command('wrong', function() jot.window({}):buf('one.txt') end)"),
+		("one.txt", "one\ntwo"),
+	]);
+	let shown = |j: &mut Jot, arg: &str| {
+		j.run(&format!(":peek {arg}"));
+		let w = &j.plugins.windows.list[0];
+		let r = (w.text(), w.selected);
+		j.close_windows();
+		r
+	};
+	j.ed.insert("a\nb");
+	assert_eq!(shown(&mut j, ""), ("a\nb".to_owned(), Some(1)));                       // without a file
+	(j.dirty, j.ed.changed) = (true, false);
+	j.run(":e one.txt");
+	j.ed.insert("x");
+	assert_eq!(shown(&mut j, ""), ("xone\ntwo".to_owned(), Some(1)));
+	assert_eq!(shown(&mut j, "edit"), ("xone\ntwo".to_owned(), Some(1)));              // as it was at that moment
+	assert_eq!(shown(&mut j, "again"), ("xnew new one\ntwo".to_owned(), Some(1)));     // no further than the last line
+	j.run(":peek file");                                                             // that is still the one on the disk
+	wait_until(&mut j, |j| j.plugins.windows.list[0].text() == "one\ntwo");
+	j.close_windows();
+	j.run(":wrong");
+	assert!(j.cmd.contains("usage: w:buf(jot.buf(), line)"), "{}", j.cmd);
 }

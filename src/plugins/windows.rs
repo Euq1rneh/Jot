@@ -188,7 +188,7 @@ pub struct Win {
 	gap: usize,                  // empty rows between two lines, which the plugin does not have to count
 	pub ed: Editor,
 	pub selected: Option<usize>, // the highlighted line, from 0
-	pub file: Option<PathBuf>,   // what `ed` shows, for its colors and line numbers
+	pub file: Option<PathBuf>,   // the file or buffer that `ed` shows, for its colors and line numbers
 	stamp: Option<Stamp>,        // of that file, when it was read
 	coming: Option<(PathBuf, Option<usize>)>,    // a file that is being read, and the line to highlight
 	newest: Arc<AtomicU64>,      // the number of that, to skip the ones before it
@@ -571,9 +571,26 @@ impl Win {
 			}
 			self.stamp = shown.stamp;
 		}
-		// asked for the same again, it stays scrolled where the user put it
-		if fresh || self.selected != line.map(|l| l - 1) {
-			self.select(line.map(|l| l - 1), true);
+		self.go_to(line, fresh);
+	}
+
+	// w:buf: `buf` is a snapshot of the buffer, and `path` says which colors it has
+	fn show_buf(&mut self, buf: Buffer, path: PathBuf, line: Option<usize>) {
+		let fresh = self.file.is_none() || !self.ed.buf.same_text(&buf);
+		(self.coming, self.stamp) = (None, None);        // a w:file after this has to read the file
+		self.ed.colors.clear();
+		if fresh {
+			self.ed.load(buf);
+		}
+		self.file = Some(path);
+		self.go_to(line, fresh);
+	}
+
+	// Highlights this line, from 1, of a file or a buffer. Asked for the same again, it stays scrolled where the user put it.
+	fn go_to(&mut self, line: Option<usize>, fresh: bool) {
+		let line = line.map(|l| l - 1);
+		if fresh || self.selected != line {
+			self.select(line, true);
 		}
 	}
 }
@@ -901,6 +918,7 @@ impl Jot {
 			"size" => return Ok(format!("{} {}", place.cols, place.rows)),
 			"text" => return Ok(self.plugins.windows.list[i].text()),
 			"file" => self.read_for_window(i, self.resolve(b), n.get(0).map(|l| l.max(1) as usize)),
+			"buf" => self.buffer_for_window(i, b, n.get(0).map(|l| l.max(1) as usize))?,
 			"external" => {
 				let w = &mut self.plugins.windows.list[i];
 				w.external = Some(External { size: w.external_size(self.plugins.windows.size), opened: false, resize: false });
@@ -975,6 +993,15 @@ impl Jot {
 				wake.now();
 			}
 		});
+	}
+
+	// w:buf: the text of the buffer with the number `id` as it is now, also what is not saved
+	fn buffer_for_window(&mut self, win: usize, id: &str, line: Option<usize>) -> Result<(), String> {
+		let i = (0..self.docs.len()).find(|&i| self.doc_id(i).to_string() == id).ok_or("this buffer is closed")?;
+		let path = self.doc_path(i);
+		let buf = self.docs[i].as_ref().map_or(&self.ed.buf, |d| &d.ed.buf).snapshot();
+		self.plugins.windows.list[win].show_buf(buf, path.into(), line);
+		Ok(())
 	}
 
 	// the files that are ready
