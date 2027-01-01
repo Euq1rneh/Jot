@@ -64,13 +64,22 @@ pub struct RawDiag {
 	pub message: String,
 }
 
+// what a completion entry does to the text, in the positions of the text the server was asked about
+pub struct CompEdit {
+	pub at: (usize, usize),                // where the caret was
+	pub range: Option<(usize, usize)>,     // the columns of that line that `insert` replaces; None: the word typed so far
+	pub extra: Vec<RawEdit>,               // changes elsewhere, such as an import
+}
+
 // one entry of a completion answer
+#[derive(Default)]
 pub struct CompItem {
 	pub label: String,       // what the list shows
 	pub insert: String,      // what replaces the word typed so far
 	pub filter: String,      // what the typed letters are compared with
 	pub lower: String,       // ... in lowercase
 	pub snippet: bool,       // insert is a snippet: $1, ${2:name}, $0 (see parse_snippet in editor.rs)
+	pub edit: Option<Box<CompEdit>>,
 	pub kind: char,          // f function, v variable, p field or property, c constant, t type, m module, k keyword...
 }
 
@@ -153,7 +162,7 @@ enum Pending {
 	Definition,
 	Hover { full: bool },
 	Format { path: String, version: i64 },
-	Completion { seq: u64 },
+	Completion { seq: u64, at: (usize, usize) },     // at: the position it was asked for
 	Rename { name: String, basis: Basis },
 	Actions(Basis),
 	Resolve(Basis),        // the rest of a code action that came without its edit
@@ -974,7 +983,7 @@ impl Lsp {
 			Req::Completion { seq } => {
 				let mut p = at;
 				p["context"] = json!({"triggerKind": 1});
-				s.request("textDocument/completion", p, Pending::Completion { seq });
+				s.request("textDocument/completion", p, Pending::Completion { seq, at: pos });
 			}
 			Req::Definition => s.request("textDocument/definition", at, Pending::Definition),
 			Req::Hover { full } => s.request("textDocument/hover", at, Pending::Hover { full }),
@@ -1161,7 +1170,7 @@ fn locations(v: &Value) -> Vec<Loc> {
 
 // CompletionItem[] or {items}: sorted the way the server asked for, at most MAX_ITEMS of them (not cut before the typed
 // word has chosen: a server may leave the filtering to the client)
-fn completions(v: &Value) -> Vec<CompItem> {
+fn completions(v: &Value, at: (usize, usize)) -> Vec<CompItem> {
 	let list = if v.is_array() { v } else { &v["items"] };
 	let mut items: Vec<(String, CompItem)> = list.as_array().into_iter().flatten().filter_map(|i| {
 		let label = i["label"].as_str()?.to_owned();
@@ -1170,10 +1179,17 @@ fn completions(v: &Value) -> Vec<CompItem> {
 		let filter = text(&i["filterText"]).unwrap_or_else(|| label.clone());
 		let sort = text(&i["sortText"]).unwrap_or_else(|| label.clone());
 		let lower = filter.to_lowercase();
-		Some((sort, CompItem { label, insert, filter, lower, kind: comp_kind(i["kind"].as_u64().unwrap_or(0)), snippet: i["insertTextFormat"].as_u64() == Some(2) }))
+		Some((sort, CompItem { label, insert, filter, lower, edit: comp_edit(i, at), kind: comp_kind(i["kind"].as_u64().unwrap_or(0)), snippet: i["insertTextFormat"].as_u64() == Some(2) }))
 	}).collect();
 	items.sort_by(|a, b| a.0.cmp(&b.0));
 	items.into_iter().take(MAX_ITEMS).map(|(_, i)| i).collect()
+}
+
+fn comp_edit(item: &Value, at: (usize, usize)) -> Option<Box<CompEdit>> {
+	// around the caret and on its line, as the protocol wants it
+	let range = text_edit(&item["textEdit"]).map(|e| (e.start, e.end)).filter(|(a, b)| a.0 == at.0 && b.0 == at.0 && a.1 <= at.1 && at.1 <= b.1);
+	let extra: Vec<RawEdit> = item["additionalTextEdits"].as_array().into_iter().flatten().filter_map(text_edit).collect();
+	(range.is_some() || !extra.is_empty()).then(|| Box::new(CompEdit { at, range: range.map(|(a, b)| (a.1, b.1)), extra }))
 }
 
 fn text_edit(e: &Value) -> Option<RawEdit> {
@@ -1250,7 +1266,7 @@ fn digest(msg: Value, asked: &Asked) -> Said {
 			let text = hover_text(&r["contents"]);
 			if text.trim().is_empty() { Event::Message("no hover information".to_owned()) } else { Event::Hover { text, full } }
 		}
-		Some(Pending::Completion { seq }) => Event::Completion { seq, items: completions(r) },
+		Some(Pending::Completion { seq, at }) => Event::Completion { seq, items: completions(r, at) },
 		Some(Pending::Format { path, version }) => {
 			let edits = r.as_array().into_iter().flatten().filter_map(text_edit).collect();
 			Event::Format { path, version, edits }

@@ -151,6 +151,10 @@ the third line
 Tab with nothing selected (or inside one line) goes to the next stop.
 Backspace in front of the text takes a whole level away.
 :set autoindent makes Enter keep the indentation of the line you were on.
+Enter can also indent the way the language does, with a file in its language pack ([syntax highlighting](*syntax*)).
+
+A closing bracket typed first on its line goes back to where its block starts, and so does a closing word, such as end, else or until in Lua.
+Jot knows those words for Lua, Python, Ruby, shell scripts, fish, Elixir, Julia and Vim script.
 
 How wide a level is, and whether it is made of tabs or spaces, is set with the options of Neovim:
 
@@ -290,11 +294,21 @@ A pack is a folder in the grammars folder of Jot's folder ([section 9](*config*)
 	grammars/rust/manifest.jot     ext rs rsx    (the file extensions, or whole file names like Makefile)
 	grammars/rust/rust.dll         the compiled grammar (.so on Linux, .dylib on macOS, any name)
 	grammars/rust/highlights.scm   the highlight query, which says what is a keyword, a string...
+	grammars/rust/indents.scm      how lines are indented (may be left out, see below)
 
 manifest.jot may also say: lib parser.dll and symbol tree_sitter_rust, when the file or the function has another name.
 
 Drop a folder in while Jot is running: it is found within a couple of seconds, and loaded only when you open a file that needs it.
 Take it away and it is not used any more.
+
+With an indents.scm, Enter indents the new line the way the language does.
+It can also name closing words, for the languages whose words Jot does not know.
+Enter between a pair that Jot closed, {}, puts the } on a line of its own.
+This needs no :set autoindent; how wide a level is comes from shiftwidth and tabstop, and :set nosyntax turns it off.
+Grammars come without this file. Take it from nvim-treesitter on GitHub, in runtime/queries/rust.
+When its first line says "; inherits: c", put the text of that language's indents.scm in front of it.
+It has to fit the version of the grammar: when it does not, Jot says so, and only the colors are used.
+Without the file, Enter does what :set autoindent says.
 
 	:syntax                 list the packs and the one this file uses (a pack that failed to load says why)
 	:syntax reload          look at the folder at once
@@ -914,7 +928,7 @@ Large files ([section 17](*large-files*)) are never followed.
 A rust file with no Cargo.toml above it is analysed on its own.
 :set nolsp turns it all off.
 A language server is a program that Jot runs, so only name ones you trust.
-Not there yet: the completion list has no imports or documentation.
+Not there yet: the completion list has no documentation, and adds an import only when the server sends it with the list.
 
 
 19.3 Completion *lsp-completion*

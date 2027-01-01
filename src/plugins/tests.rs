@@ -673,6 +673,51 @@ fn file_exists_is_true_for_files_only() {
 }
 
 #[test]
+fn json_goes_both_ways() {
+	let mut j = jot_go("json", r#"local J = jot.json
+		local function same(value, text) assert(J.encode(value) == text, J.encode(value)) end
+		same({ b = { 1, 4 / 2, 0.5 }, a = 'é"\n', c = false }, '{"a":"é\\"\\n","b":[1,2,0.5],"c":false}')
+		same({ {}, J.empty_dict(), J.null }, '[[],{},null]')
+		same({ 'x', nil, 'y' }, '["x",null,"y"]')
+		same({ [10] = 1 }, '[null,null,null,null,null,null,null,null,null,1]')
+		same({ 'x', [3] = 'y', n = 1 }, '{"1":"x","3":"y","n":1}')
+		same({ [0] = 'x' }, '{"0":"x"}')
+		for _, text in ipairs({ '[]', '{}', 'null', '"x"', '[1,null,{"a":{},"b":[]}]', '-9223372036854775808', ('['):rep(127) .. (']'):rep(127) }) do
+			same(J.decode(text), text)
+		end
+		local d = J.decode('{ "list": [5, 6], "none": null, "big": 1e300 }')
+		assert(#d.list == 2 and d.list[1] == 5 and math.type(d.list[1]) == 'integer' and d.none == J.null and d.big == 1e300)
+		d = J.decode('{}')
+		d.x = 1
+		same(d, '{"x":1}')
+		local loop = {}
+		loop[1] = loop
+		for _, bad in ipairs({ loop, { [11] = 1 }, { [math.maxinteger] = 1 }, print or type, 0 / 0, 1 / 0, '\xff', { ['\xff'] = 1 }, { [true] = 1 } }) do assert(not pcall(J.encode, bad)) end
+		for _, bad in ipairs({ '', '{', '[1,]', '1 2', '"\xff"', ('['):rep(200) }) do assert(not pcall(J.decode, bad)) end
+		if arg == 'none' then J.encode() end
+		if arg == 'bad' then J.decode('[1,') end
+		jot.print('fine')"#, &[]);
+	j.run(":go");
+	assert_eq!(j.cmd, "fine");
+	j.run(":go none");
+	assert!(j.cmd.starts_with("E: a/init.lua:") && j.cmd.contains("usage: jot.json.encode("), "{}", j.cmd);
+	j.run(":go bad");
+	assert!(j.cmd.starts_with("E: a/init.lua:") && j.cmd.contains("jot.json.decode: EOF") && j.cmd.contains("line 1 column 3"), "{}", j.cmd);
+}
+
+#[test]
+fn the_json_examples_of_the_tutor_work() {
+	let code = |tag: &str| crate::TUTOR.split(&format!("*{tag}*\n")).nth(1).unwrap().split("\nIn Neovim").next().unwrap().lines().filter(|l| l.starts_with('\t')).collect::<Vec<_>>().join("\n");
+	let mut j = jot_with("json-tutor", "jot.plugin('a')", &[("plugins/a/init.lua", &format!("{}\n{}", code("jot-json-encode"), code("jot-json-decode")))]);
+	for (cmd, want) in [("remember Ann", "I know Ann"), ("remember Bob", "I know Ann, Bob"), (r#"age {"name": "Ann", "age": 30}"#, "Ann is 30")] {
+		j.run(&format!(":{cmd}"));
+		assert_eq!(j.cmd, want);
+	}
+	j.run(":age Ann");
+	assert!(j.cmd.contains("that is not JSON: jot.json.decode: expected value at line 1 column 1"), "{}", j.cmd);
+}
+
+#[test]
 fn a_plugin_is_loaded_again_on_request() {
 	let mut j = jot_with("reload", "jot.plugin('a', { word = 'hi' })", &[
 		("plugins/a/init.lua", "local o = ...\njot.on('save', function() jot.print('old') end)\njot.map('f5', function() end)\njot.command('old', function() jot.sleep(0.05) jot.print('late') end)"),

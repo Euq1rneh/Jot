@@ -19,11 +19,13 @@ use regex::Regex;
 use crate::buffer::{Buffer, EditKind};
 use crate::links;
 use crate::rgb;
-use crate::lsp::CompItem;
+use crate::blocks::Blocks;
+use crate::lsp::{CompEdit, CompItem};
 use crate::syntax::{self, Grammar, Palette, Syntax};
 use crate::wake::Wake;
 
 const MATCH_LIMIT: usize = 50_000;   // how many chars to scan for a bracket's partner
+const CLOSER_LINES: usize = 10_000;           // lines looked at above a closing word for the start of its block
 const TOP_PAD: f32 = 5.0;             // space above the first line and below the last
 const LONG_LINE: usize = 4000;        // longer lines are only laid out around the visible part
 const LONG_MARGIN: usize = 200;       // extra columns laid out on each side of the visible part
@@ -67,7 +69,7 @@ impl Indent {
 		}
 	}
 
-	fn width(&self, text: &str) -> usize {
+	pub fn width(&self, text: &str) -> usize {
 		text.chars().fold(0, |w, c| if c == '\t' { (w / self.tabstop + 1) * self.tabstop } else { w + 1 })
 	}
 
@@ -82,7 +84,7 @@ impl Indent {
 	}
 }
 
-fn is_blank(c: char) -> bool {
+pub fn is_blank(c: char) -> bool {
 	c == ' ' || c == '\t'
 }
 
@@ -327,6 +329,13 @@ impl SnippetParser {
 	}
 }
 
+// a line whose closing word moved it: the blanks it had and the ones it has now
+struct Moved {
+	line: usize,
+	from: String,
+	to: String,
+}
+
 // the placeholders of an inserted snippet, while Tab walks through them
 struct Snippet {
 	stops: Vec<(usize, usize)>,   // char ranges, in the order Tab visits them
@@ -407,6 +416,8 @@ pub struct Editor {
 	pub diagnostics: Vec<Diag>,     // from the language server, sorted by position; drawn as a line under the range
 	pub diag_colors: Option<[Rgba; 4]>, // error, warning, information, hint; None = not drawn
 	pub match_color: Option<Rgba>,  // paint the bracket at the caret and its partner with this color
+	pub blocks: Option<&'static Blocks>, // the words that close blocks in this file
+	moved: Option<Moved>,                // the line a closing word moved last
 	pub match_pairs: Vec<(char, char)>, // the brackets that match (opener != closer); empty = none
 	pub relative: Option<bool>,    // gutter shows distances from the caret line; Some(true) = the caret line keeps its real number
 	pub syntax_palette: Option<Palette>, // colors for syntax highlighting; None = off
@@ -915,6 +926,8 @@ impl Editor {
 			diagnostics: Vec::new(),
 			diag_colors: None,
 			match_color: None,
+			blocks: None,
+			moved: None,
 			match_pairs: Vec::new(),
 			relative_range: None,
 			syntax_palette: None,
@@ -1097,6 +1110,7 @@ impl Editor {
 			}
 		}
 		self.type_text(text);
+		self.indent_closer();
 	}
 
 	// Auto-pairing of one typed char; true when it did the typing itself.
@@ -1153,20 +1167,112 @@ impl Editor {
 	fn insert_newline(&mut self) {
 		let mut text = self.buf.newline().to_owned();
 		let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
+		if self.newline_by_syntax(a, b) {
+			return;
+		}
 		if self.autoindent {
-			// the blanks at the start of the line, as far as the caret (Enter inside the indent keeps only what is left of it)
-			let mut i = self.buf.line_to_char(self.buf.line_col(a).0);
-			let mut old = String::new();
-			while i < a {
-				match self.buf.char_at(i) {
-					Some(c) if is_blank(c) => old.push(c),
-					_ => break,
-				}
-				i = self.buf.next_idx(i);
-			}
-			text += &self.indent.blanks(0, self.indent.width(&old));
+			text += &self.indent.blanks(0, self.indent_before(a));
 		}
 		self.replace_range(a, b, &text, EditKind::Other);
+	}
+
+	// how wide the blanks at the start of the line are, as far as `idx` (Enter inside the indent keeps only what is left of it)
+	fn indent_before(&self, idx: usize) -> usize {
+		let mut i = self.buf.line_to_char(self.buf.line_col(idx).0);
+		let mut old = String::new();
+		while i < idx {
+			match self.buf.char_at(i) {
+				Some(c) if is_blank(c) => old.push(c),
+				_ => break,
+			}
+			i = self.buf.next_idx(i);
+		}
+		self.indent.width(&old)
+	}
+
+	// The columns where the lines after the one of `a` are to start (or that line too, when `text` has no line break), if
+	// `text` replaces [a, b). None when the language has no indents.scm.
+	fn syntax_indents(&self, a: usize, b: usize, text: &str) -> Option<Vec<Option<usize>>> {
+		let (s, mut r) = (self.syntax.as_ref()?, self.buf.rope()?.clone());
+		let (pre, row, breaks) = (syntax::pre(&r, a, b), self.buf.line_col(a).0, text.matches('\n').count());
+		r.remove(a..b);
+		r.insert(a, text);
+		s.indents(&r, pre, text.len(), row + breaks.min(1)..row + breaks + 1, self.indent)
+	}
+
+	// Enter with the indents.scm of the language; false when it has none. Between a pair, "{|}", the closer gets a line of
+	// its own. The blanks behind the caret go, as in Neovim.
+	fn newline_by_syntax(&mut self, a: usize, mut b: usize) -> bool {
+		if self.buf.read_only() || self.readonly {
+			return false;
+		}
+		while self.buf.char_at(b).is_some_and(is_blank) {
+			b = self.buf.next_idx(b);
+		}
+		let (open, close) = (self.buf.char_before(a), self.buf.char_at(b));
+		let pair = self.pairs.iter().any(|&(o, c)| o != c && open == Some(o) && close == Some(c));
+		let nl = self.buf.newline();
+		let Some(columns) = self.syntax_indents(a, b, &nl.repeat(1 + pair as usize)) else { return false };
+		let above = self.indent_before(a);
+		let lines: Vec<String> = columns.iter().map(|c| nl.to_owned() + &self.indent.blanks(0, c.unwrap_or(above))).collect();
+		self.replace_range(a, b, &lines.concat(), EditKind::Other);
+		self.caret = a + self.buf.units(&lines[0]);
+		self.anchor = self.caret;
+		true
+	}
+
+	// Something was typed. When the line has only a closing bracket or word so far, it goes back to where its block starts.
+	// A word that goes on ("end" to "endpoint") takes the line to where it was.
+	fn indent_closer(&mut self) {
+		let moved = self.moved.take();
+		let (head, caret, line) = (self.line_before(self.caret), self.caret, self.buf.line_col(self.caret).0);
+		let closer = head.trim_start_matches(is_blank);
+		let blanks = &head[..head.len() - closer.len()];
+		let word = !closer.is_empty() && closer.chars().all(is_word) && !self.buf.char_at(caret).is_some_and(is_word);
+		if !word && !matches!(closer, "}" | ")" | "]") {
+			return;
+		}
+		let was = moved.filter(|m| m.line == line && m.to == blanks).map_or(blanks.to_owned(), |m| m.from);
+		let column = if word { self.word_column(closer, line, &was) } else { self.bracket_column() };
+		let new = column.map_or(was.clone(), |c| self.indent.blanks(0, c));
+		if new != blanks {
+			let (start, tail) = (caret - self.buf.units(&head), self.buf.units(closer));
+			self.replace_range(start, caret - tail, &new, EditKind::Other);
+			self.caret += tail;
+			self.anchor = self.caret;
+		}
+		if new != was && self.extra.is_empty() {
+			self.moved = Some(Moved { line, from: was, to: new });
+		}
+	}
+
+	// where the line goes whose first char is the closing bracket before the caret
+	fn bracket_column(&self) -> Option<usize> {
+		if let Some(columns) = self.syntax_indents(self.caret, self.caret, "") {
+			return columns[0];
+		}
+		let (_, open) = self.bracket_match().filter(|m| self.buf.next_idx(m.0) == self.caret)?;
+		Some(self.indent_before(open))
+	}
+
+	// Where a line goes that has only `word`, and started with the blanks `was` before it was one that closes: to the line
+	// above that is less far in, unless the line right above opens the block or is further in. For a language that is not in
+	// blocks.rs its indents.scm is asked, which is often wrong about a block that is not finished.
+	fn word_column(&self, word: &str, line: usize, was: &str) -> Option<usize> {
+		let Some(blocks) = self.blocks else {
+			return self.syntax.as_ref()?.word_indent(self.buf.rope()?, line, word, self.indent);
+		};
+		if !blocks.closes(word) {
+			return None;
+		}
+		let here = self.indent.width(was);
+		let mut above = (line.saturating_sub(CLOSER_LINES)..line).rev().map(|l| self.buf.line_text(l)).filter(|t| !t.trim().is_empty())
+			.map(|t| (self.indent.width(&t[..t.len() - t.trim_start_matches(is_blank).len()]), t));
+		let (width, text) = above.next()?;
+		if width != here || blocks.opens(&text) {
+			return Some(width.min(here));
+		}
+		above.find(|l| l.0 < here).map(|l| l.0)
 	}
 	
 	// Ctrl+/ : comment the selected lines (or the caret's line) with `tok`, or uncomment them when they all are already.
@@ -1493,7 +1599,7 @@ impl Editor {
 
 	// The same in the command bar and the windows of plugins, for all that is typed from `start` to the caret.
 	pub fn open_texts(&mut self, texts: Vec<String>, start: usize) {
-		let items = texts.into_iter().map(|t| CompItem { lower: t.to_lowercase(), label: t.clone(), filter: t.clone(), insert: t, snippet: false, kind: ' ' }).collect();
+		let items = texts.into_iter().map(|t| CompItem { lower: t.to_lowercase(), label: t.clone(), filter: t.clone(), insert: t, kind: ' ', ..CompItem::default() }).collect();
 		self.comp = Some(Completion { items, shown: Vec::new(), sel: 0, start, any: true, menu: false });
 		self.comp_refresh();
 		// only one can be meant
@@ -1508,7 +1614,7 @@ impl Editor {
 
 	// Open a list at the caret that is only there to pick from: `picked` gets the number of the entry.
 	pub fn open_menu(&mut self, entries: impl Iterator<Item = (char, String)>) {
-		let items: Vec<CompItem> = entries.map(|(kind, label)| CompItem { label, insert: String::new(), filter: String::new(), lower: String::new(), snippet: false, kind }).collect();
+		let items: Vec<CompItem> = entries.map(|(kind, label)| CompItem { label, kind, ..CompItem::default() }).collect();
 		self.picked = None;
 		self.comp = (!items.is_empty()).then(|| Completion { shown: (0..items.len()).collect(), items, sel: 0, start: self.caret, any: false, menu: true });
 	}
@@ -1526,8 +1632,24 @@ impl Editor {
 			return;
 		};
 		let low = prefix.to_lowercase();
+		// an entry that replaces more than the word is compared with all of that too: "na for "name", @med for @media
+		let mut wide: HashMap<usize, (String, String)> = HashMap::new();
+		for item in self.comp.iter().flat_map(|c| &c.items) {
+			if let Some((_, from)) = item.edit.as_ref().and_then(|e| e.range.map(|r| (e, r.0))) {
+				wide.entry(from).or_insert_with(|| {
+					let line = self.buf.line_col(self.caret).0;
+					let text = self.buf.slice_string(self.buf.idx_from_lsp(line, from).min(self.caret), self.caret);
+					(text.to_lowercase(), text)
+				});
+			}
+		}
 		if let Some(c) = &mut self.comp {
-			c.shown = (0..c.items.len()).filter(|&i| c.items[i].lower.starts_with(&low) && c.items[i].filter != prefix).take(MAX_SHOWN).collect();   // an exact match has nothing left to add
+			let fits = |i: &CompItem| {
+				let wide = i.edit.as_ref().and_then(|e| wide.get(&e.range?.0));
+				(i.lower.starts_with(&low) || wide.is_some_and(|w| i.lower.starts_with(&w.0)))
+					&& i.filter != prefix && wide.is_none_or(|w| i.filter != w.1)      // an exact match has nothing left to add
+			};
+			c.shown = (0..c.items.len()).filter(|&i| fits(&c.items[i])).take(MAX_SHOWN).collect();
 			c.sel = 0;
 			if c.shown.is_empty() {
 				self.comp = None;
@@ -1545,18 +1667,69 @@ impl Editor {
 		if c.start > self.caret {
 			return;
 		}
-		let (caret, item) = (self.caret, &c.items[i]);
-		if !item.snippet {
-			return self.replace_range(c.start, caret, &item.insert.clone(), EditKind::Other);
-		}
-		let (text, stops, fin) = parse_snippet(&if self.indent.expandtab { item.insert.replace('\t', &" ".repeat(self.indent.level())) } else { item.insert.clone() });
+		let item = &c.items[i];
 		self.snippet = None;
-		self.replace_range(c.start, caret, &text, EditKind::Other);
-		let fin = c.start + fin.unwrap_or(text.chars().count());
+		let (a, b, extra) = item.edit.as_ref().map_or((c.start, self.caret, Vec::new()), |e| self.comp_place(e, c.start));
+		let insert = self.fit_lines(&item.insert, self.indent_before(a));
+		self.buf.begin_step();
+		let mut moved = 0;
+		for (from, to, text) in extra.iter().rev() {      // the last first: the ones before it do not move
+			self.replace_range(*from, *to, text, EditKind::Other);
+			if *to <= a {
+				moved += self.buf.units(text) as isize - (to - from) as isize;
+			}
+		}
+		let (a, b) = ((a as isize + moved) as usize, (b as isize + moved) as usize);
+		if item.snippet {
+			self.insert_snippet(a, b, &insert);
+		} else {
+			self.replace_range(a, b, &insert, EditKind::Other);
+			self.indent_closer();
+		}
+		self.buf.end_step();
+	}
+
+	// What an entry replaces, and its changes elsewhere in text order. What was typed since the server was asked moved
+	// everything behind the caret on that line.
+	fn comp_place(&self, e: &CompEdit, word: usize) -> (usize, usize, Vec<(usize, usize, String)>) {
+		let typed = self.buf.lsp_position(self.caret).1 as isize - e.at.1 as isize;
+		let idx = |(line, col): (usize, usize)| {
+			let col = if line == e.at.0 && col >= e.at.1 { (col as isize + typed).max(0) as usize } else { col };
+			self.buf.idx_from_lsp(line, col)
+		};
+		let (a, b) = match e.range {
+			Some((a, b)) => (self.buf.idx_from_lsp(e.at.0, a).min(self.caret), idx((e.at.0, b)).max(self.caret)),
+			None => (word, self.caret),
+		};
+		let mut extra: Vec<_> = e.extra.iter().map(|x| (idx(x.start), idx(x.end), self.fit_newlines(&x.text))).collect();
+		extra.retain(|x| x.0 <= x.1 && (x.1 <= a || x.0 >= b));
+		extra.sort_by_key(|x| (x.0, x.1));
+		(a, b, extra)
+	}
+
+	// The text of an entry as this file has it: its line endings, and the lines after the first as far in as the line it
+	// goes on, `base`. A tab in front of them is one level.
+	fn fit_lines(&self, text: &str, base: usize) -> String {
+		let lines = text.lines().enumerate().map(|(i, l)| {
+			let rest = l.trim_start_matches(is_blank);
+			if i == 0 || rest.is_empty() {
+				return if i == 0 { l.to_owned() } else { String::new() };
+			}
+			let width: usize = l[..l.len() - rest.len()].chars().map(|c| if c == '\t' { self.indent.level() } else { 1 }).sum();
+			self.indent.blanks(0, base + width) + rest
+		});
+		let end = if text.ends_with('\n') { self.buf.newline() } else { "" };
+		lines.collect::<Vec<_>>().join(self.buf.newline()) + end
+	}
+
+	fn insert_snippet(&mut self, a: usize, b: usize, src: &str) {
+		let (text, stops, fin) = parse_snippet(&if self.indent.expandtab { src.replace('\t', &" ".repeat(self.indent.level())) } else { src.to_owned() });
+		self.replace_range(a, b, &text, EditKind::Other);
+		let fin = a + fin.unwrap_or(text.chars().count());
 		if stops.is_empty() {
 			self.move_to(fin, false);
 		} else {
-			self.snippet = Some(Snippet { stops: stops.into_iter().map(|(a, b)| (c.start + a, c.start + b)).collect(), cur: 0, fin });
+			self.snippet = Some(Snippet { stops: stops.into_iter().map(|(x, y)| (a + x, a + y)).collect(), cur: 0, fin });
 			self.snippet_select(0);
 		}
 	}

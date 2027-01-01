@@ -12,6 +12,7 @@ mod folder;
 mod mapped;
 mod panel;
 mod plugins;
+mod blocks;
 mod syntax;
 mod terminal;
 mod view;
@@ -123,6 +124,7 @@ const GRAMMARS_README: &str = "Language packs for syntax highlighting. One folde
   grammars/rust/manifest.jot     ext rs                       (extensions or whole file names, e.g. ext Makefile)
   grammars/rust/rust.dll         the compiled grammar         (.so on Linux, .dylib on macOS; any name)
   grammars/rust/highlights.scm   the highlight query          (in the grammar's queries/ folder)
+  grammars/rust/indents.scm      how lines are indented       (optional; from nvim-treesitter, runtime/queries/rust)
 
 manifest.jot may also say:  lib parser.dll   symbol tree_sitter_rust
 :syntax lists what was found and what is used for the current file. set nosyntax turns it all off.

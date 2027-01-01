@@ -1,4 +1,5 @@
 use super::*;
+use crate::lsp::RawEdit;
 
 fn ed(text: &str) -> Editor {
 	let mut e = Editor::new();
@@ -1317,7 +1318,7 @@ fn diagnostics_are_found_by_caret_and_walked_in_order() {
 #[test]
 fn a_long_answer_is_narrowed_by_the_typed_word_before_it_is_cut() {
 	// a server like Godot's sends everything in reach and leaves the filtering to the client
-	let item = |l: String| CompItem { label: l.clone(), insert: l.clone(), lower: l.to_lowercase(), filter: l, kind: 'f', snippet: false };
+	let item = |l: String| CompItem { label: l.clone(), insert: l.clone(), lower: l.to_lowercase(), filter: l, kind: 'f', ..CompItem::default() };
 	let mut items: Vec<CompItem> = (0..3000).map(|i| item(format!("alpha{i:04}"))).collect();
 	items.push(item("math_things".to_owned()));            // far past any cut of the first 500
 	let mut e = ed("let x = math_");
@@ -1334,7 +1335,7 @@ fn a_long_answer_is_narrowed_by_the_typed_word_before_it_is_cut() {
 
 #[test]
 fn the_completion_list_filters_walks_and_inserts() {
-	let item = |l: &str| CompItem { label: format!("{l}()"), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', snippet: false };
+	let item = |l: &str| CompItem { label: format!("{l}()"), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', ..CompItem::default() };
 	let mut e = ed("let x = fo");
 	e.jump_to(e.buf.len_chars());
 	assert_eq!(e.word_start(), 8);
@@ -1405,7 +1406,7 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 		(quads(&out, bg), quads(&out, sel))
 	};
 	frame(&mut e, true);
-	let items = (0..30).map(|i| CompItem { label: format!("fo{i}"), insert: format!("fo{i}"), filter: format!("fo{i}"), lower: format!("fo{i}"), kind: 'f', snippet: false }).collect();
+	let items = (0..30).map(|i| CompItem { label: format!("fo{i}"), insert: format!("fo{i}"), filter: format!("fo{i}"), lower: format!("fo{i}"), kind: 'f', ..CompItem::default() }).collect();
 	assert!(e.open_completion(items, 8));
 	assert_eq!(frame(&mut e, true), (1, 1));       // the list and its selected row
 	for _ in 0..12 {
@@ -1416,7 +1417,7 @@ fn the_completion_list_is_painted_and_goes_when_the_editor_loses_the_keyboard(cx
 	assert_eq!(frame(&mut e, true), (0, 0));
 	assert!(e.comp.is_none());
 	e.extra.clear();
-	let items = vec![CompItem { label: "foo".into(), insert: "foo".into(), filter: "foo".into(), lower: "foo".into(), kind: 'f', snippet: false }];
+	let items = vec![CompItem { label: "foo".into(), insert: "foo".into(), filter: "foo".into(), lower: "foo".into(), kind: 'f', ..CompItem::default() }];
 	assert!(e.open_completion(items, 8));
 	frame(&mut e, false);                            // the keyboard went to the command bar
 	assert!(e.comp.is_none());
@@ -1451,7 +1452,7 @@ fn the_list_of_a_low_box_uses_the_whole_window(cx: &mut gpui::TestAppContext) {
 fn enter_on_the_completion_list_inserts_and_adds_no_line() {
 	let mut e = ed("let x = fo");
 	e.jump_to(10);
-	let item = |l: &str| CompItem { label: l.to_owned(), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', snippet: false };
+	let item = |l: &str| CompItem { label: l.to_owned(), insert: l.to_owned(), filter: l.to_owned(), lower: l.to_lowercase(), kind: 'f', ..CompItem::default() };
 	assert!(e.open_completion(vec![item("foo"), item("food")], 8));
 	press(&mut e, "down", NONE);
 	press(&mut e, "enter", NONE);
@@ -1475,7 +1476,7 @@ fn snippets_are_read_the_way_servers_write_them() {
 
 #[test]
 fn tab_walks_through_the_parameters_of_an_inserted_function() {
-	let item = |insert: &str| CompItem { label: "func(…)".to_owned(), insert: insert.to_owned(), filter: "func".to_owned(), lower: "func".to_owned(), kind: 'f', snippet: true };
+	let item = |insert: &str| CompItem { label: "func(…)".to_owned(), insert: insert.to_owned(), filter: "func".to_owned(), lower: "func".to_owned(), kind: 'f', snippet: true, ..CompItem::default() };
 	let mut e = ed("let x = fu");
 	e.jump_to(10);
 	assert!(e.open_completion(vec![item("func(${1:alpha}, ${2:b})$0")], 8));
@@ -1695,4 +1696,192 @@ fn undo_and_redo_keep_the_colors() {
 		assert_eq!(got, colors(&mut Syntax::new(g.clone()), e.buf.rope().unwrap()));
 		assert_eq!(got == first, back);
 	}
+}
+
+// The entry `insert`, which replaces the columns `range` of line `at.0`, asked for at `at`
+fn edit_item(filter: &str, insert: &str, at: (usize, usize), range: (usize, usize), extra: Vec<RawEdit>) -> CompItem {
+	let edit = Some(Box::new(CompEdit { at, range: Some(range), extra }));
+	CompItem { label: filter.to_owned(), insert: insert.to_owned(), filter: filter.to_owned(), lower: filter.to_lowercase(), kind: 'f', edit, ..CompItem::default() }
+}
+
+#[test]
+fn a_completion_replaces_what_the_server_says() {
+	// (the text, the caret, what is typed while the server thinks, filter, insert, range, the result)
+	for (src, at, typed, filter, insert, range, want) in [
+		("#include <vect>", 14, "", "vector>", "vector>", (10, 15), "#include <vector>"),     // the > of the pair goes
+		("#include <ve>", 12, "ct", "vector>", "vector>", (10, 13), "#include <vector>"),
+		("  \"\"", 3, "", "\"name\"", "\"name\": ", (2, 4), "  \"name\": "),                    // and both quotes
+		("  \"na\"", 5, "", "\"name\"", "\"name\": ", (2, 6), "  \"name\": "),
+		("@med", 4, "i", "@media", "@media", (0, 4), "@media"),
+		("é𝄞 foo-ba!", 10, "", "foo-bar", "foo-bar", (4, 10), "é𝄞 foo-bar!"),                   // columns are UTF-16
+	] {
+		let mut e = ed(src);
+		e.jump_to(e.buf.idx_from_lsp(0, at));
+		let start = e.word_start();
+		text(&mut e, typed);
+		assert!(e.open_completion(vec![edit_item(filter, insert, (0, at), range, Vec::new())], start), "{src}");
+		press(&mut e, "enter", NONE);
+		assert_eq!(doc(&e), want);
+		press(&mut e, "z", CMD);
+		assert_ne!(doc(&e), want);
+	}
+	// what does not go on from all that is replaced is not offered
+	let mut e = ed("\"xy\"");
+	e.jump_to(3);
+	assert!(!e.open_completion(vec![edit_item("\"name\"", "", (0, 3), (0, 4), Vec::new())], 1));
+}
+
+#[test]
+fn a_completion_makes_its_changes_elsewhere_in_the_same_step() {
+	let edit = |start, end, text: &str| RawEdit { start, end, text: text.to_owned() };
+	let mut e = ed("x\n\tfoo.db;\n");
+	e.jump_to(9);
+	let extra = vec![edit((1, 1), (1, 5), ""), edit((0, 0), (0, 0), "use a;\n"), edit((1, 7), (1, 8), "!")];
+	let mut item = edit_item("dbg", "dbg(${1:foo})", (1, 7), (5, 7), extra);
+	item.snippet = true;
+	assert!(e.open_completion(vec![item], 7));
+	press(&mut e, "tab", NONE);
+	assert_eq!(doc(&e), "use a;\nx\n\tdbg(foo)!\n");
+	assert_eq!(e.selected_text().as_deref(), Some("foo"));
+	press(&mut e, "z", CMD);
+	assert_eq!(doc(&e), "x\n\tfoo.db;\n");
+}
+
+#[test]
+fn a_completion_of_several_lines_lines_up() {
+	for (src, spaces, want) in [
+		("\tfo", false, "\tfor {\n\t\tx\n\n\t}"),
+		("    fo", true, "    for {\n        x\n\n    }"),
+		("a\r\n\tfo", false, "a\r\n\tfor {\r\n\t\tx\r\n\r\n\t}"),
+	] {
+		for body in ["for {\n\t$1x\n\n}", "for {\n    $1x\n\n}"] {
+			let mut e = ed(src);
+			e.indent.expandtab = spaces;
+			e.jump_to(e.buf.len_chars());
+			let item = CompItem { insert: body.to_owned(), filter: "for".to_owned(), lower: "for".to_owned(), snippet: true, ..CompItem::default() };
+			assert!(e.open_completion(vec![item], e.word_start()));
+			press(&mut e, "enter", NONE);
+			assert_eq!(doc(&e), want);
+			assert_eq!(e.buf.char_at(e.caret), Some('x'));
+		}
+	}
+}
+
+// Rust code with a small indents.scm; the caret is at the |
+fn rust_at(src: &str, pairs: bool) -> Editor {
+	let query = r#"[(block) (arguments) (match_block)] @indent.begin ["}" ")"] @indent.branch [(string_literal) (block_comment)] @indent.auto"#;
+	let g = Grammar::new("rust", tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap();
+	let mut e = if pairs { paired(&src.replace('|', "")) } else { ed(&src.replace('|', "")) };
+	e.set_grammar(Some(Arc::new(g.with_indents("rust", query))));
+	while e.syntax.as_ref().unwrap().busy() {
+		let r = e.buf.rope().unwrap().clone();
+		e.syntax.as_mut().unwrap().update(&r, 0..r.len_bytes(), &Wake::default());
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	e.jump_to(src.chars().position(|c| c == '|').unwrap());
+	e
+}
+
+fn with_caret(e: &Editor) -> String {
+	e.buf.slice_string(0, e.caret) + "|" + &e.buf.slice_string(e.caret, e.buf.len_chars())
+}
+
+#[test]
+fn enter_indents_as_the_query_says() {
+	for (src, pairs, want) in [
+		("fn a() {|}", true, "fn a() {\n\t|\n}"),                               // the closer goes to its own line
+		("fn a() {\n\tb();|\n}", true, "fn a() {\n\tb();\n\t|\n}"),
+		("fn a() {\n\tif b {|\n\t}\n}", false, "fn a() {\n\tif b {\n\t\t|\n\t}\n}"),
+		("fn a() {\n\tb();|   c();\n}", false, "fn a() {\n\tb();\n\t|c();\n}"),     // the blanks behind the caret go
+		("fn a() {\n  \"x|y\";\n}", false, "fn a() {\n  \"x\n  |y\";\n}"),          // @indent.auto: as the line above
+		("fn a() {}|", false, "fn a() {}\n|"),
+	] {
+		let mut e = rust_at(src, pairs);
+		press(&mut e, "enter", NONE);
+		assert_eq!(with_caret(&e), want);
+		press(&mut e, "z", CMD);
+		assert_eq!(doc(&e), src.replace('|', ""), "one undo step");
+	}
+	// spaces and the width of a level come from the options
+	let mut e = rust_at("fn a() {|}", true);
+	(e.indent.expandtab, e.indent.shiftwidth) = (true, 2);
+	press(&mut e, "enter", NONE);
+	assert_eq!(with_caret(&e), "fn a() {\n  |\n}");
+	// without a query it is autoindent or nothing, as ever
+	let mut e = rust_at("\tfn a() {|}", true);
+	e.set_grammar(None);
+	press(&mut e, "enter", NONE);
+	assert_eq!(with_caret(&e), "\tfn a() {\n|}");
+}
+
+#[test]
+fn a_closing_bracket_goes_back_a_level() {
+	let mut e = rust_at("fn a() {\n\tif b {\n\t\tc();\n\t\t|\n}", false);
+	text(&mut e, "}");
+	assert_eq!(with_caret(&e), "fn a() {\n\tif b {\n\t\tc();\n\t}|\n}");
+	let mut e = rust_at("fn a() {\n\t\tb(|;\n}", false);
+	text(&mut e, ")");                                // not the first thing on its line: nothing moves
+	assert_eq!(with_caret(&e), "fn a() {\n\t\tb()|;\n}");
+}
+
+// what is there after `word` is typed at the end of `src`, in a file of that name
+fn closed(file: &str, src: &str, word: &str) -> String {
+	let mut e = ed(src);
+	e.blocks = crate::blocks::of(file);
+	e.match_pairs = vec![('(', ')'), ('{', '}')];
+	e.jump_to(e.buf.len_chars());
+	word.chars().for_each(|c| text(&mut e, &c.to_string()));
+	assert_eq!(e.caret, e.buf.len_chars());
+	doc(&e)[src.trim_end_matches(is_blank).len()..].to_owned()
+}
+
+#[test]
+fn closing_words_go_back_to_the_start_of_their_block() {
+	for (file, src, word, want) in [
+		("a.lua", "function f()\n\tif a then\n\t\tx()\n\t\t", "end", "\tend"),
+		("a.lua", "function f()\n\tif a then\n\t\tx()\n\tend\n\t", "end", "end"),          // the block before it is closed
+		("a.lua", "function f()\n\tif a then\n\t", "end", "\tend"),                        // an empty block
+		("a.lua", "function f()\n\tif a then return end\n\t", "end", "end"),
+		("a.lua", "function f()\n\tif a then\n\t\tx()\n\t", "end", "\tend"),               // taken back by hand already
+		("a.lua", "\tif a then\n\t\tx()\n\t\t", "elseif", "\telseif"),
+		("a.lua", "\tx()\n\t\ty()\n\t\t", "endpoint", "\t\tendpoint"),                     // another word: back again
+		("a.lua", "\tx()\n\t\ty()\n\t\tz.", "end", "end"),                                     // not the first thing
+		("a.py", "def f():\n    if a:\n        x()\n        ", "else", "\telse"),
+		("a.rb", "class A\n  def b\n    x if y\n    ", "end", "  end"),
+		("a.sh", "if a; then\n\tx\n\t", "fi", "fi"),
+		("a.c", "\tint a;\n\t\tx();\n\t\t", "end", "\t\tend"),                              // no such word in C
+		("a.c", "int f() {\n\tx();\n\t", "}", "}"),
+		("a.c", "\tf(a,\n\t\tb\n\t\t", ")", "\t)"),
+	] {
+		assert_eq!(closed(file, src, word), want, "{file} {src:?} {word}");
+	}
+	assert!(crate::blocks::of("/x/Gemfile").is_some() && crate::blocks::of("C:\\x\\a.LUA").is_some() && crate::blocks::of("lua.txt").is_none());
+}
+
+#[test]
+fn a_completed_closing_word_goes_back_too() {
+	let mut e = ed("if a then\n\ten");
+	e.blocks = crate::blocks::of("a.lua");
+	e.jump_to(13);
+	let item = CompItem { insert: "end".to_owned(), filter: "end".to_owned(), lower: "end".to_owned(), ..CompItem::default() };
+	assert!(e.open_completion(vec![item], 11));
+	press(&mut e, "enter", NONE);
+	assert_eq!(with_caret(&e), "if a then\nend|");
+	press(&mut e, "z", CMD);
+	assert_eq!(doc(&e), "if a then\n\ten");
+}
+
+#[test]
+fn an_indents_file_can_name_closing_words() {
+	let query = r#"[(block) (if_expression)] @indent.begin "else" @indent.branch"#;
+	let mut e = rust_at("fn a() {\n\tif b {\n\t\tc();\n\t}\n\t\t| {}\n}", false);
+	let g = Grammar::new("rust", tree_sitter_rust::LANGUAGE.into(), "", None).unwrap();
+	e.set_grammar(Some(Arc::new(g.with_indents("rust", query))));
+	while e.syntax.as_ref().unwrap().busy() {
+		let r = e.buf.rope().unwrap().clone();
+		e.syntax.as_mut().unwrap().update(&r, 0..r.len_bytes(), &Wake::default());
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	"else".chars().for_each(|c| text(&mut e, &c.to_string()));
+	assert_eq!(with_caret(&e), "fn a() {\n\tif b {\n\t\tc();\n\t}\n\telse| {}\n}");
 }

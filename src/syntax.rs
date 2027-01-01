@@ -4,6 +4,7 @@
 //   grammars/rust/manifest.jot     ext rs                      (one or more extensions or whole file names)
 //   grammars/rust/rust.dll|.so     the compiled grammar        (`tree-sitter build -o rust.so`; any name, first one found)
 //   grammars/rust/highlights.scm   the highlight query         (ships with every grammar, in queries/)
+//   grammars/rust/indents.scm      the indentation query       (optional; the files of nvim-treesitter, see syntax/indent.rs)
 //
 // manifest.jot, all optional except `ext`:  `ext rs rsx`   `lib parser.so`   `symbol tree_sitter_rust`
 // The symbol defaults to tree_sitter_<folder name, '-' as '_'>. Lines are `key value...`, `#` starts a comment.
@@ -17,7 +18,7 @@
 // dll is locked until Jot exits; no injections (a language inside another).
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -27,10 +28,14 @@ use gpui::{Font, Rgba, TextRun};
 use libloading::{Library, Symbol};
 use ropey::Rope;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, TextProvider, Tree};
+use tree_sitter::{InputEdit, Language, ParseOptions, ParseState, Parser, Point, Query, QueryCursor, TextProvider, Tree};
 use tree_sitter_language::LanguageFn;
 
+use crate::editor::Indent;
 use crate::wake::Wake;
+
+mod indent;
+use indent::Indents;
 
 pub const MAX_BYTES: usize = 16 << 20;     // bigger texts are not highlighted (a 10 MB file takes a few seconds to parse the first time, in the background)
 const MARGIN: usize = 64 << 10;           // bytes colored beyond the screen on each side, so scrolling rarely has to wait for a query
@@ -38,6 +43,8 @@ pub const MAX_VISIBLE: usize = 1 << 20;        // bytes on screen worth coloring
 const RESCAN: Duration = Duration::from_secs(2);
 const MANIFEST: &str = "manifest.jot";
 const QUERY: &str = "highlights.scm";
+const INDENTS: &str = "indents.scm";
+const KEY_TIME: Duration = Duration::from_millis(30);      // the longest a key press waits for a parse; then the line is indented like the one above
 pub const LIB_EXT: &str = if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
 
 // The colors a theme gives. Capture names of a query ("function.method", "string.escape") use the color of the
@@ -72,6 +79,8 @@ pub struct Grammar {
 	lang: Language,
 	query: Query,
 	groups: Vec<u8>,            // capture index -> group_of
+	indents: Option<Indents>,   // from indents.scm
+	warning: Option<String>,    // indents.scm cannot be used; the colors can
 	_lib: Option<Library>,      // last: it must outlive `lang` and `query`
 }
 
@@ -80,7 +89,15 @@ impl Grammar {
 		Parser::new().set_language(&lang).map_err(|e| format!("{name}: {e} (build the grammar with the tree-sitter version Jot uses)"))?;
 		let query = Query::new(&lang, query_src).map_err(|e| format!("{name}: {QUERY}: {e}"))?;
 		let groups = query.capture_names().iter().map(|c| group_of(c)).collect();
-		Ok(Self { lang, query, groups, _lib: lib })
+		Ok(Self { lang, query, groups, indents: None, warning: None, _lib: lib })
+	}
+
+	pub fn with_indents(mut self, name: &str, src: &str) -> Self {
+		match Indents::new(&self.lang, src) {
+			Ok(i) => self.indents = Some(i),
+			Err(e) => self.warning = Some(format!("{name}: {INDENTS}: {e}")),
+		}
+		self
 	}
 }
 
@@ -92,15 +109,18 @@ struct Pack {
 	lib: PathBuf,
 	symbol: String,
 	query: PathBuf,
+	indents: PathBuf,
 }
 
-type Packs = HashMap<String, (Pack, [Option<SystemTime>; 3])>;     // folder name -> pack and its modified times
+type Stamp = [Option<SystemTime>; 4];      // modified times of manifest, highlight query, library and indentation query
+
+type Packs = HashMap<String, (Pack, Stamp)>;     // folder name -> pack and its modified times
 
 #[derive(Default)]
 pub struct Registry {
 	dir: PathBuf,
 	packs: HashMap<String, Pack>,                    // folder name -> pack
-	stamps: HashMap<String, [Option<SystemTime>; 3]>, // folder name -> modified times of manifest, query and library
+	stamps: HashMap<String, Stamp>,                 // folder name -> modified times
 	by_ext: HashMap<String, String>,                 // extension or file name, lowercase -> folder name
 	loaded: HashMap<String, Arc<Grammar>>,
 	failed: HashMap<String, String>,                 // tried once and did not load; tried again when the pack changes
@@ -114,7 +134,7 @@ fn modified(p: &Path) -> Option<SystemTime> {
 	std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-fn read_pack(dir: &Path, name: &str) -> Option<(Pack, [Option<SystemTime>; 3])> {
+fn read_pack(dir: &Path, name: &str) -> Option<(Pack, Stamp)> {
 	let manifest = dir.join(MANIFEST);
 	let text = std::fs::read_to_string(&manifest).ok()?;
 	let (mut exts, mut lib, mut symbol) = (Vec::new(), None, format!("tree_sitter_{}", name.replace('-', "_")));
@@ -136,9 +156,9 @@ fn read_pack(dir: &Path, name: &str) -> Option<(Pack, [Option<SystemTime>; 3])> 
 		libs.sort();
 		libs.into_iter().next()
 	})?;
-	let query = dir.join(QUERY);
-	let stamp = [modified(&manifest), modified(&query), modified(&lib)];
-	Some((Pack { exts, lib, symbol, query }, stamp))
+	let (query, indents) = (dir.join(QUERY), dir.join(INDENTS));
+	let stamp = [modified(&manifest), modified(&query), modified(&lib), modified(&indents)];
+	Some((Pack { exts, lib, symbol, query, indents }, stamp))
 }
 
 fn load(name: &str, p: &Pack) -> Result<Grammar, String> {
@@ -150,7 +170,11 @@ fn load(name: &str, p: &Pack) -> Result<Grammar, String> {
 			let f: Symbol<unsafe extern "C" fn() -> *const ()> = lib.get(p.symbol.as_bytes()).map_err(|_| format!("{name}: {} has no symbol {} (set `symbol` in {MANIFEST})", p.lib.display(), p.symbol))?;
 			Language::new(LanguageFn::from_raw(*f))
 		};
-		Grammar::new(name, lang, &src, Some(lib))
+		let g = Grammar::new(name, lang, &src, Some(lib))?;
+		Ok(match std::fs::read_to_string(&p.indents) {
+			Ok(src) => g.with_indents(name, &src),
+			Err(_) => g,
+		})
 	}
 }
 
@@ -210,7 +234,10 @@ impl Registry {
 		for (name, made) in done {
 			self.loading.remove(&name);
 			match made {
-				Ok(g) => { self.loaded.insert(name, Arc::new(g)); }
+				Ok(g) => {
+					self.errors.extend(g.warning.clone());
+					self.loaded.insert(name, Arc::new(g));
+				}
 				Err(e) => {
 					self.errors.push(e.clone());
 					self.failed.insert(name, e);
@@ -337,6 +364,15 @@ pub fn pre(r: &Rope, a: usize, b: usize) -> Pre {
 	Pre { start, old_end, start_pos: point(r, start), old_end_pos: point(r, old_end) }
 }
 
+// the edit that `p` describes, which put `new_len` bytes there; `r` is the text after it
+fn input_edit(r: &Rope, p: Pre, new_len: usize) -> InputEdit {
+	let new_end = p.start + new_len;
+	InputEdit {
+		start_byte: p.start, old_end_byte: p.old_end, new_end_byte: new_end,
+		start_position: p.start_pos, old_end_position: p.old_end_pos, new_end_position: point(r, new_end),
+	}
+}
+
 struct Chunks<'a>(&'a Rope);
 
 impl<'a> TextProvider<&'a [u8]> for Chunks<'a> {
@@ -346,14 +382,16 @@ impl<'a> TextProvider<&'a [u8]> for Chunks<'a> {
 	}
 }
 
-fn parse(p: &mut Parser, r: &Rope, old: Option<&Tree>) -> Option<Tree> {
+// None when it is not done by `until`
+fn parse(p: &mut Parser, r: &Rope, old: Option<&Tree>, until: Option<Instant>) -> Option<Tree> {
+	let mut late = |_: &ParseState| if until.is_some_and(|t| Instant::now() > t) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
 	p.parse_with_options(&mut |byte, _| {
 		if byte >= r.len_bytes() {
 			return "";
 		}
 		let (chunk, start, _, _) = r.chunk_at_byte(byte);
 		&chunk[byte - start..]
-	}, old, None)
+	}, old, Some(ParseOptions::new().progress_callback(&mut late)))
 }
 
 // One group id per byte of `range`. A capture of a later pattern of the query wins over an earlier one,
@@ -423,11 +461,7 @@ impl Syntax {
 
 	// the text was edited as `pre` says and now has `new_len` bytes there; `r` is the text after the edit
 	pub fn edited(&mut self, r: &Rope, pre: Pre, new_len: usize) {
-		let new_end = pre.start + new_len;
-		let e = InputEdit {
-			start_byte: pre.start, old_end_byte: pre.old_end, new_end_byte: new_end,
-			start_position: pre.start_pos, old_end_position: pre.old_end_pos, new_end_position: point(r, new_end),
-		};
+		let e = input_edit(r, pre, new_len);
 		if let Some(t) = &mut self.tree {
 			t.edit(&e);
 		}
@@ -436,6 +470,32 @@ impl Syntax {
 			self.behind.push(e);
 		}
 		self.dirty = true;
+	}
+
+	// The columns where `rows` are to start once an edit is made: `r`, `pre` and `new_len` as in `edited`, which is not
+	// called yet. A None in the list: where the line above starts. None for all: there is no indents.scm, or no tree in time.
+	pub fn indents(&self, r: &Rope, pre: Pre, new_len: usize, rows: Range<usize>, indent: Indent) -> Option<Vec<Option<usize>>> {
+		let indents = self.g.indents.as_ref()?;
+		let mut tree = self.tree.clone()?;
+		tree.edit(&input_edit(r, pre, new_len));
+		let tree = self.parse_now(r, &tree)?;
+		Some(rows.map(|row| indents.column(&tree, r, row, indent)).collect())
+	}
+
+	// The column for `row`, which has only `word` so far, if the word closes something there. None: it does not.
+	pub fn word_indent(&self, r: &Rope, row: usize, word: &str, indent: Indent) -> Option<usize> {
+		let indents = self.g.indents.as_ref()?;
+		if !indents.names(word) {
+			return None;
+		}
+		indents.word_column(&self.parse_now(r, self.tree.as_ref()?)?, r, row, indent)
+	}
+
+	// the tree of `r`, from one that followed the edits; None when it takes too long for a key press
+	fn parse_now(&self, r: &Rope, old: &Tree) -> Option<Tree> {
+		let mut parser = Parser::new();
+		parser.set_language(&self.g.lang).ok()?;
+		parse(&mut parser, r, Some(old), Some(Instant::now() + KEY_TIME))
 	}
 
 	// the text changed in a way that was not followed edit by edit: nothing is known about it until it is parsed again
@@ -485,7 +545,7 @@ impl Syntax {
 		self.behind.clear();
 		let (dirty, trash) = (std::mem::replace(&mut self.dirty, false), std::mem::take(&mut self.trash));
 		std::thread::spawn(move || {
-			let tree = if dirty { parse(&mut parser, &rope, old.as_ref()) } else { old.clone() };
+			let tree = if dirty { parse(&mut parser, &rope, old.as_ref(), None) } else { old.clone() };
 			let hl = match &tree {
 				Some(t) => Hl { base: window.start, groups: query_colors(&g, t, &rope, window.clone()) },
 				None => Hl::default(),

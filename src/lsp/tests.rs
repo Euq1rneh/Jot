@@ -382,7 +382,7 @@ fn starting_a_server_does_not_make_the_caller_wait() {
 #[test]
 fn a_big_completion_answer_is_not_cut_at_a_few_hundred() {
 	let list: Vec<Value> = (0..3000).map(|i| json!({"label": format!("item{i:04}")})).collect();
-	assert_eq!(completions(&json!({"isIncomplete": false, "items": list})).len(), 3000);
+	assert_eq!(completions(&json!({"isIncomplete": false, "items": list}), (0, 0)).len(), 3000);
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn a_server_can_name_what_marks_its_projects_root() {
 #[test]
 fn long_answers_are_ready_before_the_ui_sees_them() {
 	let asked = Asked::default();
-	locked(&asked).extend([(1, Pending::Completion { seq: 5 }), (2, Pending::Init), (3, Pending::Format { path: P.to_owned(), version: 1 })]);
+	locked(&asked).extend([(1, Pending::Completion { seq: 5, at: (0, 0) }), (2, Pending::Init), (3, Pending::Format { path: P.to_owned(), version: 1 })]);
 	let Said::Event(Event::Completion { seq: 5, items }) = digest(json!({"id": 1, "result": [{"label": "Foo", "kind": 3}]}), &asked) else { panic!("completion") };
 	assert_eq!((items[0].lower.as_str(), items[0].kind), ("foo", 'f'));
 	let many: Vec<Value> = (0..MAX_DIAGNOSTICS as u64 + 10).rev().map(|l| json!({"range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 1}}, "message": "m"})).collect();
@@ -545,4 +545,17 @@ fn long_answers_are_ready_before_the_ui_sees_them() {
 	assert!(matches!(digest(json!({"id": 3, "error": {"code": 1}}), &asked), Said::Msg(_)));
 	assert!(matches!(digest(json!({"id": 3, "method": "workspace/configuration"}), &asked), Said::Msg(_)));
 	assert_eq!(locked(&asked).len(), 2);
+}
+
+#[test]
+fn a_completion_says_what_it_replaces() {
+	let range = |a: usize, b: usize| json!({"start": {"line": 2, "character": a}, "end": {"line": 2, "character": b}});
+	let got = completions(&json!([
+		{"label": "a", "textEdit": {"newText": "aa", "range": range(3, 6)}, "additionalTextEdits": [{"newText": "", "range": range(0, 1)}]},
+		{"label": "b", "textEdit": {"newText": "bb", "range": range(6, 9)}},
+		{"label": "c"}]), (2, 5));
+	let edit = got[0].edit.as_ref().unwrap();
+	assert_eq!((edit.at, edit.range, edit.extra.len()), ((2, 5), Some((3, 6)), 1));
+	assert!(got[1].edit.is_none() && got[1].insert == "bb", "a range that is not around the caret is not used");
+	assert!(got[2].edit.is_none());
 }

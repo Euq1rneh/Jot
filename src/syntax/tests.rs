@@ -327,3 +327,19 @@ fn packs_color_their_language() {
 	}
 	assert!(bad.is_empty() && reg.errors.is_empty(), "{bad:?} {:?}", reg.errors);
 }
+
+#[test]
+fn an_indents_file_that_does_not_fit_leaves_the_colors() {
+	let lang: Language = tree_sitter_rust::LANGUAGE.into();
+	let new = || Grammar::new("rust", lang.clone(), tree_sitter_rust::HIGHLIGHTS_QUERY, None).unwrap();
+	let g = new().with_indents("rust", "(no_such_node) @indent.begin");
+	assert!(g.indents.is_none() && g.warning.unwrap().starts_with("rust: indents.scm: "));
+	// a condition that Jot does not know turns its pattern off, and the others work
+	let g = new().with_indents("rust", r#"((block) @indent.begin (#odd? @indent.begin)) ((arguments) @indent.begin (#not-kind-eq? @indent.begin "block"))"#);
+	let r = Rope::from_str("fn a() {\nb(\n1);\n}\n");
+	let mut p = Parser::new();
+	p.set_language(&lang).unwrap();
+	let t = parse(&mut p, &r, None, None).unwrap();
+	let at = |row| g.indents.as_ref().unwrap().column(&t, &r, row, Indent::default());
+	assert_eq!((at(1), at(2)), (Some(0), Some(4)));
+}

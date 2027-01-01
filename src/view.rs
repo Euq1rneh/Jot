@@ -167,6 +167,7 @@ impl Jot {
 		self.ed.link_color = self.theme.link;
 		self.ed.autoindent = self.autoindent;
 		self.ed.indent = self.indent;
+		self.ed.blocks = crate::blocks::of(&self.filename);
 		self.ed.cursorline = self.cursorline.then_some(self.theme.cursorline);
 		self.ed.match_color = self.matchbracket.then_some(self.theme.matchbracket);
 		self.ed.diag_colors = self.lsp_on.then_some(self.theme.diag);

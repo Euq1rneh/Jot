@@ -21,6 +21,7 @@ use mlua::{Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value, VmStat
 
 use crate::lsp::ServerDef;
 
+mod json;
 pub mod migrate;
 
 const HOST: &str = "jot.host";
@@ -83,7 +84,7 @@ pub fn new_lua() -> Lua {
 			None => Ok(Some("the jot functions cannot be used here".to_owned())),      // servers.lua, languages.lua
 		})?;
 		let takes_value = lua.create_table_from(TAKES_VALUE.iter().map(|n| (*n, true)))?;
-		let dispatch: Function = lua.load(include_str!("config/prelude.lua")).set_name("@prelude.lua").call((host, takes_value))?;
+		let dispatch: Function = lua.load(include_str!("config/prelude.lua")).set_name("@prelude.lua").call((host, takes_value, json::table(&lua)?))?;
 		lua.set_named_registry_value(DISPATCH, dispatch)?;
 		Ok::<_, mlua::Error>(lua)
 	};

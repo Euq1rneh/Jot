@@ -3,7 +3,7 @@
 -- for comes back the same way, with a \0 in front.
 -- The second half is for code that runs later: plugins, and the functions that a file gives to jot.map and jot.command.
 -- Every such call is a coroutine, so it can wait for a program or an answer while Jot goes on (plugins.rs).
-local host, takes_value = ...
+local host, takes_value, json = ...
 local load, os_all = load, os
 local create, resume, status, yield, running, yieldable = coroutine.create, coroutine.resume, coroutine.status, coroutine.yield, coroutine.running, coroutine.isyieldable
 local coroutine_close = coroutine.close
@@ -177,6 +177,23 @@ function jot.merge(defaults, opts)
 		all[k] = named(v) and named(all[k]) and jot.merge(all[k], v) or v
 	end
 	return all
+end
+
+-- a value as JSON text, and back (vim.json in Neovim). config/json.rs does the work.
+jot.json = { null = json.null, empty_dict = json.empty_dict }
+
+function jot.json.encode(value)
+	if value == nil then error('usage: jot.json.encode({ name = "Ann" })', 2) end
+	local text, err = json.encode(value)
+	if err then error("jot.json.encode: " .. err, 2) end
+	return text
+end
+
+function jot.json.decode(text)
+	if type(text) ~= "string" then error("usage: jot.json.decode('{ \"name\": \"Ann\" }')", 2) end
+	local value, err = json.decode(text)
+	if err then error("jot.json.decode: " .. err, 2) end
+	return value
 end
 
 -- What Tab fills in, from { complete = ... }: "dir" (folders), "file" (folders and files), a table of texts, or a function
